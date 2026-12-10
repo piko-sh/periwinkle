@@ -1,0 +1,42 @@
+package dagorder_pwk
+
+import (
+	"bytes"
+	"reflect"
+	"testing"
+
+	"piko.sh/periwinkle/wire"
+)
+
+func TestOwnedIntermediatesOfADAGFollowTheirOwners(t *testing.T) {
+	shared := &Node{Label: "shared", A: &One{Tag: "shared one", Leaf: &Leaf{Name: "shared leaf"}}}
+	value := Doc{
+		Top: &Node{
+			Label: "top",
+			A:     &One{Tag: "a", Leaf: &Leaf{Name: "a leaf"}, Back: shared},
+			B:     &Two{Tag: "b", One: &One{Tag: "b one", Leaf: &Leaf{Name: "b one leaf"}}, Leaf: &Leaf{Name: "b leaf"}, Back: shared},
+			Kids:  []*Node{shared},
+		},
+		Nodes: []*Node{shared, {Label: "other", B: &Two{Tag: "other b", One: &One{Tag: "other one"}, Leaf: &Leaf{Name: "other leaf"}}}},
+	}
+	frame, err := EncodeDoc(nil, &value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	strictLimits := wire.DefaultVerifyLimits(wire.WithStrictCanonical())
+	if err := VerifyDoc(frame, &strictLimits); err != nil {
+		t.Fatalf("strict verification: %v", err)
+	}
+	view, err := OpenDoc(frame, nil)
+	if err != nil {
+		t.Fatalf("compatible verification: %v", err)
+	}
+	decoded := view.Decode()
+	if !reflect.DeepEqual(decoded, value) {
+		t.Fatalf("decoded %#v", decoded)
+	}
+	again, err := EncodeDoc(nil, &decoded)
+	if err != nil || !bytes.Equal(frame, again) {
+		t.Fatalf("encoding the decoded value again gave other bytes: %v", err)
+	}
+}

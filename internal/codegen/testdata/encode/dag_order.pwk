@@ -1,0 +1,34 @@
+package dagorder_pwk
+
+schema dagorder
+
+type Leaf record {
+	Name string
+}
+
+type One record {
+	Tag  string
+	Leaf ?Leaf
+	Back ?Node
+}
+
+type Two record {
+	Tag  string
+	One  ?One
+	Leaf ?Leaf
+	Back ?Node
+}
+
+@dag
+type Node record {
+	Label string
+	A     ?One
+	B     ?Two
+	Kids  []Node
+}
+
+@root
+type Doc record {
+	Top   ?Node
+	Nodes []Node
+}

@@ -1,0 +1,56 @@
+package encoderules_pwk
+
+import (
+	"bytes"
+	"errors"
+	"testing"
+
+	"piko.sh/periwinkle/wire"
+)
+
+func TestInternIndexFollowsRecordTables(t *testing.T) {
+	doc := Doc{Tags: []Tag{TagText{Value: "\xff"}}, Items: []Item{{Text: "\xfe"}}, Name: "ok"}
+	_, err := EncodeDoc(nil, &doc)
+	invalid, ok := errors.AsType[*wire.InvalidUTF8Error](err)
+	if !ok {
+		t.Fatalf("encoding invalid UTF-8 gave %v", err)
+	}
+	if invalid.InternIndex != 2 || invalid.Length != 1 {
+		t.Fatalf("intern index %d and length %d, want the []Tag element interned after the root record", invalid.InternIndex, invalid.Length)
+	}
+}
+
+func TestUnknownOpenEnumValueIsReadButNotWritten(t *testing.T) {
+	frame, err := EncodeDoc(nil, &Doc{Mood: MoodSad})
+	if err != nil {
+		t.Fatal(err)
+	}
+	section, err := OpenDocSection(frame, RootDocSectionID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	position := bytes.IndexByte(section.Bytes(), byte(MoodSad))
+	if position < 0 {
+		t.Fatal("enum byte not found")
+	}
+	section.Bytes()[position] = 7
+	strictLimits := wire.DefaultVerifyLimits(wire.WithStrictCanonical())
+	if err := VerifyDoc(frame, &strictLimits); !errors.Is(err, wire.ErrInvalidValue) {
+		t.Fatalf("strict verification of an unknown open enum value gave %v", err)
+	}
+	view, err := OpenDoc(frame, nil)
+	if err != nil {
+		t.Fatalf("compatible verification rejected an unknown open enum value: %v", err)
+	}
+	decoded := view.Decode()
+	if decoded.Mood != Mood(7) || decoded.Mood.Valid() {
+		t.Fatalf("decoded mood %d", decoded.Mood)
+	}
+	if _, err := EncodeDoc(nil, &decoded); !errors.Is(err, wire.ErrInvalidValue) {
+		t.Fatalf("encoding an unknown open enum value gave %v", err)
+	}
+	decoded.Mood = MoodHappy
+	if _, err := EncodeDoc(nil, &decoded); err != nil {
+		t.Fatalf("encoding after mapping to a declared member: %v", err)
+	}
+}

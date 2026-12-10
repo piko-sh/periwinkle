@@ -1,0 +1,299 @@
+// Copyright 2026 PolitePixels Limited
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// This project stands against fascism, authoritarianism, and all forms of
+// oppression. We built this to empower people, not to enable those who would
+// strip others of their rights and dignity.
+
+package opt_pwk
+
+import (
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"reflect"
+	"testing"
+
+	"piko.sh/periwinkle/wire"
+)
+
+func TestRecordQueueAllocations(t *testing.T) {
+	allocations := func(count int) float64 {
+		message := Envelope{Tags: make([]Tag, count)}
+		return testing.AllocsPerRun(10, func() {
+			if _, err := EncodeEnvelope(nil, &message); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+	for _, counts := range [][2]int{{64, 256}, {257, 1024}} {
+		small, large := allocations(counts[0]), allocations(counts[1])
+		if large > small {
+			t.Fatalf("growing from %d to %d records raised allocations from %g to %g", counts[0], counts[1], small, large)
+		}
+	}
+}
+
+func TestDirectRecordSliceEncoding(t *testing.T) {
+	message := Envelope{Tags: []Tag{{Key: "second", Value: "B"}, {Key: "first", Value: "A"}}}
+	var encoder EnvelopeEncoder
+	storage := make([]byte, 0, 1024)
+	encode := func() []byte {
+		frame, err := encoder.Encode(storage[:0], &message)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return frame
+	}
+	frame := bytes.Clone(encode())
+	if allocs := testing.AllocsPerRun(10, func() { encode() }); allocs != 0 {
+		t.Fatalf("warm encode allocated %g times", allocs)
+	}
+	limits := wire.DefaultVerifyLimits(wire.WithStrictCanonical())
+	view, err := OpenEnvelope(frame, &limits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(view.Decode().Tags, message.Tags) {
+		t.Fatal("decoded tags differ from the input order")
+	}
+	message.Tags[0].Value = "\xff"
+	if got, err := encoder.Encode(nil, &message); got != nil || !errors.Is(err, wire.ErrInvalidUTF8) {
+		t.Fatalf("invalid tag value returned %x, %v", got, err)
+	}
+	message.Tags[0].Value = "B"
+	if !bytes.Equal(encode(), frame) {
+		t.Fatal("reusing the encoder changed the frame")
+	}
+	message.Tags = nil
+	empty, err := OpenEnvelope(encode(), &limits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(empty.Decode().Tags) != 0 {
+		t.Fatal("the encoder retained an earlier slice")
+	}
+}
+
+func TestOpenCloneVerifiesSaltAndChecksum(t *testing.T) {
+	salt := []byte("tenant")
+	message := Envelope{Title: "original"}
+	frame, err := EncodeEnvelope(nil, &message, wire.WithFingerprintSalt(salt), wire.WithChecksum(true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	limits := wire.DefaultVerifyLimits(wire.WithStrictCanonical(), wire.WithRequireChecksum(true))
+	identity := NewEnvelopeIdentity(salt)
+	view, err := OpenEnvelopeCloneWithIdentity(frame, &limits, identity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenEnvelopeClone(frame, &limits); !errors.Is(err, wire.ErrSchemaMismatch) {
+		t.Fatalf("missing salt returned %v", err)
+	}
+	frame[len(frame)-1] ^= 1
+	rejected, err := OpenEnvelopeClone(frame, &limits)
+	if !errors.Is(err, wire.ErrChecksumMismatch) || !reflect.ValueOf(rejected).IsZero() {
+		t.Fatalf("a corrupt frame returned a partial view or the wrong error: %v", err)
+	}
+	clear(frame)
+	if view.Title() != message.Title {
+		t.Fatal("the cloned view retained the input buffer")
+	}
+}
+
+func TestStringReferenceFailureOrder(t *testing.T) {
+	message := Envelope{Tags: make([]Tag, 267)}
+	message.Tags[0] = Tag{Key: "key", Value: "value"}
+	frame, err := EncodeEnvelope(nil, &message)
+	if err != nil {
+		t.Fatal(err)
+	}
+	strictLimits := wire.DefaultVerifyLimits(wire.WithStrictCanonical())
+	view, err := OpenEnvelope(frame, &strictLimits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	table := view.sections[pwkSlot_Tag]
+	for index := table.Count; index > 0; index-- {
+		offset := table.Offset + (index-1)*table.Stride
+		for _, position := range []uint32{offset+4, offset, offset+12} {
+			want := wire.ErrBoundsViolation
+			if position == offset+12 {
+				want = wire.ErrNonCanonical
+			}
+			binary.LittleEndian.PutUint32(frame[position:], ^uint32(0))
+			for _, limits := range []wire.VerifyLimits{wire.DefaultVerifyLimits(), wire.DefaultVerifyLimits(wire.WithStrictCanonical())} {
+				diagnostic, err := VerifyEnvelopeDetailed(frame, &limits)
+				if !errors.Is(err, want) || diagnostic.Phase != wire.PhaseRecords ||
+					diagnostic.RecordIndex != index-1 || diagnostic.ByteOffset != uint64(position) {
+					t.Fatalf("mode %v, record %d, byte %d returned %+v, %v", limits.Mode, index-1, position, diagnostic, err)
+				}
+				rejected, err := OpenEnvelope(frame, &limits)
+				if !errors.Is(err, want) || !reflect.DeepEqual(rejected, EnvelopeView{}) {
+					t.Fatalf("mode %v returned a partial view or the wrong error: %v", limits.Mode, err)
+				}
+			}
+		}
+	}
+}
+
+func TestInlineStringDedupAndSpillBoundaries(t *testing.T) {
+	counts := []int{0, 1, 2, 15, 16, 17, 64, 65}
+	var encoder EnvelopeEncoder
+	limits := wire.DefaultVerifyLimits()
+	limits.Mode = wire.VerifyStrictCanonical
+	limits.RequireChecksum = true
+
+	for _, uniqueCount := range counts {
+		tags := make([]Tag, 0, uniqueCount)
+		for index := uniqueCount - 1; index >= 0; index-- {
+			tags = append(tags, Tag{
+				Key:   fmt.Sprintf("k%03d", index),
+				Value: "shared",
+			})
+		}
+		dto := Envelope{
+			Title:  "alpha",
+			Region: "eu-west",
+			Status: StatusActive,
+			Tags:   tags,
+			Note:   "hello",
+			Code:   42,
+		}
+		if uniqueCount == 0 {
+			dto = Envelope{Status: StatusPending}
+		}
+
+		wireBytes, err := encoder.EncodeWithOptions(nil, &dto, wire.EncodeOptions{Checksum: true})
+		if err != nil {
+			t.Fatalf("count=%d EncodeWithOptions failed: %v", uniqueCount, err)
+		}
+		if encoder.stringTable.Len() != 0 || encoder.stringTable.SlabLength() != 2 {
+			t.Fatalf("count=%d encoder retained state after EncodeWithOptions", uniqueCount)
+		}
+
+		viaVariadic, err := EncodeEnvelope(nil, &dto, wire.WithChecksum(true))
+		if err != nil {
+			t.Fatalf("count=%d EncodeEnvelope failed: %v", uniqueCount, err)
+		}
+		if !bytes.Equal(wireBytes, viaVariadic) {
+			t.Fatalf("count=%d EncodeWithOptions diverged from EncodeEnvelope", uniqueCount)
+		}
+
+		view, err := OpenEnvelope(wireBytes, &limits)
+		if err != nil {
+			diagnostic, _ := VerifyEnvelopeDetailed(wireBytes, &limits)
+			t.Fatalf("count=%d OpenEnvelope failed: %v (diagnostic=%+v)", uniqueCount, err, diagnostic)
+		}
+		decoded := view.Decode()
+		if decoded.Title != dto.Title || decoded.Region != dto.Region || decoded.Note != dto.Note || decoded.Code != dto.Code {
+			t.Fatalf("count=%d decoded root mismatch: got %+v want %+v", uniqueCount, decoded, dto)
+		}
+		if len(decoded.Tags) != len(dto.Tags) {
+			t.Fatalf("count=%d decoded tags len=%d want=%d", uniqueCount, len(decoded.Tags), len(dto.Tags))
+		}
+		for index := range dto.Tags {
+			if decoded.Tags[index] != dto.Tags[index] {
+				t.Fatalf("count=%d tag[%d]=%+v want=%+v", uniqueCount, index, decoded.Tags[index], dto.Tags[index])
+			}
+			standalone := view.TagsAt(index).Decode()
+			if standalone != dto.Tags[index] {
+				t.Fatalf("count=%d standalone tag[%d]=%+v want=%+v", uniqueCount, index, standalone, dto.Tags[index])
+			}
+		}
+	}
+}
+
+func TestWarmEncodeDecodeAndAppendInspectJSON(t *testing.T) {
+	dto := Envelope{
+		Title:  "order-01",
+		Region: "uk-south",
+		Status: StatusDone,
+		Note:   "settled",
+		Code:   99,
+	}
+
+	var encoder EnvelopeEncoder
+	destination := make([]byte, 0, 512)
+	wireBytes, err := encoder.EncodeWithOptions(destination[:0], &dto, wire.EncodeOptions{Checksum: true})
+	if err != nil {
+		t.Fatalf("warm-up encode failed: %v", err)
+	}
+
+	encodeAllocs := testing.AllocsPerRun(20, func() {
+		var encodeErr error
+		wireBytes, encodeErr = encoder.EncodeWithOptions(wireBytes[:0], &dto, wire.EncodeOptions{Checksum: true})
+		if encodeErr != nil {
+			t.Fatal(encodeErr)
+		}
+	})
+	if encodeAllocs != 0 {
+		t.Fatalf("warm EncodeWithOptions allocs = %v, want 0", encodeAllocs)
+	}
+
+	limits := wire.DefaultVerifyLimits()
+	view, err := OpenEnvelope(wireBytes, &limits)
+	if err != nil {
+		t.Fatalf("OpenEnvelope failed: %v", err)
+	}
+	// Decode copies all root strings in one allocation.
+	decodeAllocs := testing.AllocsPerRun(20, func() {
+		dec := view.Decode()
+		if dec.Title != "order-01" || dec.Note != "settled" {
+			t.Fatalf("unexpected decoded values: %+v", dec)
+		}
+	})
+	if decodeAllocs != 1 {
+		t.Fatalf("root Decode allocs = %v, want 1", decodeAllocs)
+	}
+
+	wantJSON, err := InspectEnvelopeJSON(wireBytes, &limits)
+	if err != nil {
+		t.Fatalf("InspectEnvelopeJSON failed: %v", err)
+	}
+	gotNil, err := AppendInspectEnvelopeJSON(nil, wireBytes, &limits, 0)
+	if err != nil {
+		t.Fatalf("AppendInspectEnvelopeJSON(nil) failed: %v", err)
+	}
+	if !bytes.Equal(gotNil, wantJSON) {
+		t.Fatalf("AppendInspectEnvelopeJSON mismatch:\ngot:  %s\nwant: %s", gotNil, wantJSON)
+	}
+
+	prefix := []byte("prefix:")
+	withPrefix, err := AppendInspectEnvelopeJSON(append([]byte(nil), prefix...), wireBytes, &limits, 0)
+	if err != nil {
+		t.Fatalf("AppendInspectEnvelopeJSON(prefix) failed: %v", err)
+	}
+	if !bytes.HasPrefix(withPrefix, prefix) || !bytes.Equal(withPrefix[len(prefix):], wantJSON) {
+		t.Fatalf("prefix corrupted: %s", withPrefix)
+	}
+
+	if _, err := AppendInspectEnvelopeJSON(nil, wireBytes, &limits, 16); err != wire.ErrLimitExceeded {
+		t.Fatalf("expected ErrLimitExceeded for tiny limit, got %v", err)
+	}
+
+	jsonDestination := make([]byte, 0, len(wantJSON)+64)
+	appendAllocs := testing.AllocsPerRun(20, func() {
+		var jsonErr error
+		jsonDestination, jsonErr = AppendInspectEnvelopeJSON(jsonDestination[:0], wireBytes, &limits, 0)
+		if jsonErr != nil {
+			t.Fatal(jsonErr)
+		}
+	})
+	if appendAllocs != 0 {
+		t.Fatalf("warm AppendInspectEnvelopeJSON allocs = %v, want 0", appendAllocs)
+	}
+}

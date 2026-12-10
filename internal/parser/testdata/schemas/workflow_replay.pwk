@@ -1,0 +1,83 @@
+// Copyright 2026 PolitePixels Limited
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// This project stands against fascism, authoritarianism, and all forms of
+// oppression. We built this to empower people, not to enable those who would
+// strip others of their rights and dignity.
+
+package replay_pwk
+
+schema workflow_replay
+
+@open
+type EventType enum uint8 {
+	WorkflowStarted   = 0
+	ActivityScheduled = 1
+	ActivityCompleted = 2
+	ActivityFailed    = 3
+	TimerStarted      = 4
+	TimerFired        = 5
+	SignalReceived    = 6
+	MarkerRecorded    = 7
+	ContinueAsNew     = 8
+	WorkflowCompleted = 9
+	WorkflowFailed    = 10
+}
+
+@open
+type WorkflowStatus enum uint8 {
+	Running            = 0
+	Sleeping           = 1
+	Compensating       = 2
+	Compensated        = 3
+	CompensationFailed = 4
+	ForceAborted       = 5
+	Completed          = 6
+	Failed             = 7
+	Cancelled          = 8
+}
+
+type Event record {
+	TimestampNS  int64
+	Seq          int64
+	RefSeq       int64
+	RunID        string
+	Name         string
+	ErrorMessage string
+	Payload      []byte
+	EventType    EventType
+}
+
+type EventBatch record {
+	RunID           string
+	ExpectedLastSeq int64
+	Events          []Event
+}
+
+@root
+type RunSnapshot record {
+	CreatedAtNS  int64
+	FinishedAtNS ?int64
+	RunID        string
+	JobID        string
+	Kind         string
+	Queue        string
+	TenantID     string
+	Status       WorkflowStatus
+	LastError    string
+	Result       []byte
+	LastSeq      int64
+	Events       []Event
+	PendingBatch ?EventBatch
+}

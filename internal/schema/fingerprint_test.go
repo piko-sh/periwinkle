@@ -1,0 +1,162 @@
+// Copyright 2026 PolitePixels Limited
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// This project stands against fascism, authoritarianism, and all forms of
+// oppression. We built this to empower people, not to enable those who would
+// strip others of their rights and dignity.
+
+package schema
+
+import (
+	"math"
+	"math/rand/v2"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+
+	"piko.sh/periwinkle/wire"
+)
+
+func TestFingerprintsRefuseTypesDeeperThanTheLimit(t *testing.T) {
+	t.Parallel()
+	nested := TypeExpression{Kind: TypeScalar, Scalar: ScalarU8}
+	for range 3 {
+		element := nested
+		nested = TypeExpression{Kind: TypeArray, ArrayLength: 1, Element: &element}
+	}
+
+	testCases := []struct {
+		name  string
+		depth int
+		ok    bool
+	}{
+		{name: "limit below the nesting is refused", depth: 2},
+		{name: "limit equal to the nesting is accepted", depth: 3, ok: true},
+		{name: "limit above the nesting is accepted", depth: 4, ok: true},
+	}
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+			definition := &Schema{
+				Records: []RecordDeclaration{{Name: "Root", IsRoot: true, Fields: []FieldDeclaration{{Name: "Value", Type: nested}}}},
+				Limits:  WorkLimits{MaxTypeDepth: testCase.depth},
+			}
+			issue, ok := computeFingerprints(definition)
+			require.Equal(t, testCase.ok, ok)
+			if testCase.ok {
+				require.NotZero(t, definition.Fingerprint)
+				require.NotEmpty(t, definition.CanonicalASTBytes)
+				return
+			}
+			require.Equal(t, CodeLimit, issue.Code)
+			require.Zero(t, definition.Fingerprint)
+			require.Zero(t, definition.CompatibilityID)
+			require.Nil(t, definition.CanonicalASTBytes)
+			require.Nil(t, definition.LineageASTBytes)
+		})
+	}
+}
+
+func TestLineageFingerprintRefusesStructsNestedDeeperThanTheLimit(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name  string
+		depth int
+		ok    bool
+	}{
+		{name: "limit below the nesting is refused", depth: 1},
+		{name: "limit equal to the nesting is accepted", depth: 2, ok: true},
+	}
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+			definition := &Schema{
+				Structs: []StructDeclaration{
+					{Name: "Outer", Fields: []StructField{{Name: "Inner", Type: TypeExpression{Kind: TypeNamed, Name: "Inner"}}}},
+					{Name: "Inner", Fields: []StructField{{Name: "Leaf", Type: TypeExpression{Kind: TypeScalar, Scalar: ScalarU8}}}},
+				},
+				Records: []RecordDeclaration{{Name: "Root", IsRoot: true, Fields: []FieldDeclaration{{Name: "Value", Type: TypeExpression{Kind: TypeNamed, Name: "Outer"}}}}},
+				Limits:  WorkLimits{MaxTypeDepth: testCase.depth},
+			}
+			_, ok := computeFingerprints(definition)
+			require.Equal(t, testCase.ok, ok)
+		})
+	}
+}
+
+func TestASTWriterWriteLengthFlagsOverflow(t *testing.T) {
+	t.Parallel()
+
+	var writer astWriter
+	writer.writeLength(0)
+	require.False(t, writer.overflow)
+	require.Equal(t, []byte{0, 0, 0, 0}, writer.buffer)
+
+	writer.writeLength(-1)
+	require.False(t, writer.overflow)
+	require.Equal(t, []byte{0, 0, 0, 0, 0, 0, 0, 0}, writer.buffer)
+
+	writer.writeLength(42)
+	require.False(t, writer.overflow)
+	require.Equal(t, []byte{0, 0, 0, 0, 0, 0, 0, 0, 42, 0, 0, 0}, writer.buffer)
+
+	if uint64(math.MaxInt) <= math.MaxUint32 {
+		return
+	}
+	before := len(writer.buffer)
+	overflowLength := uint64(math.MaxUint32) + 1
+	writer.writeLength(int(overflowLength))
+	require.True(t, writer.overflow)
+	require.Len(t, writer.buffer, before)
+}
+
+func TestSchemaIdentityMatchesWireWithoutSalt(t *testing.T) {
+	t.Parallel()
+	random := rand.New(rand.NewPCG(1, 2))
+	for size := range 300 {
+		data := make([]byte, size)
+		for index := range data {
+			data[index] = byte(random.Uint32())
+		}
+		requireIdentityMatchesWire(t, data)
+	}
+
+	definition := &Schema{
+		Name:    "probe",
+		Package: "probe",
+		Records: []RecordDeclaration{{Name: "Root", IsRoot: true, Fields: []FieldDeclaration{
+			{Name: "Value", Type: TypeExpression{Kind: TypeScalar, Scalar: ScalarU32}},
+			{Name: "Text", Type: TypeExpression{Kind: TypeString}},
+		}}},
+	}
+	require.Empty(t, probeResolve(definition))
+	require.Equal(t, wire.SaltedFingerprint(definition.CanonicalASTBytes, nil), definition.Fingerprint)
+	require.Equal(t, wire.SaltedCompatibilityID(definition.LineageASTBytes, nil), definition.CompatibilityID)
+	require.NotEqual(t, definition.Fingerprint, wire.SaltedFingerprint(definition.CanonicalASTBytes, []byte("salt")))
+}
+
+func FuzzSchemaIdentityMatchesWireWithoutSalt(f *testing.F) {
+	f.Add([]byte{})
+	f.Add([]byte("PWK canonical"))
+	f.Fuzz(requireIdentityMatchesWire)
+}
+
+func requireIdentityMatchesWire(t *testing.T, data []byte) {
+	t.Helper()
+	require.Equal(t, wire.SaltedFingerprint(data, nil), fingerprintOf(data))
+	require.Equal(t, wire.SaltedFingerprint(data, []byte{}), fingerprintOf(data))
+	require.Equal(t, wire.SaltedCompatibilityID(data, nil), compatibilityIDOf(data))
+	require.Equal(t, wire.SaltedCompatibilityID(data, []byte{}), compatibilityIDOf(data))
+}

@@ -1,0 +1,40 @@
+package readings
+
+import (
+	"testing"
+
+	"piko.sh/periwinkle/wire"
+)
+
+func TestEncodeIntoBuffer(t *testing.T) {
+	batch := Batch{Samples: make([]Sample, 1024)}
+	for index := range batch.Samples {
+		batch.Samples[index] = Sample{ID: uint64(index), Count: uint64(index + 1)}
+	}
+	storage := make([]byte, 0, 32<<10)
+	var frame []byte
+	allocations := testing.AllocsPerRun(20, func() {
+		var err error
+		frame, err = EncodeBatch(storage[:0], &batch)
+		if err != nil {
+			t.Fatal(err)
+		}
+	})
+	if allocations != 0 {
+		t.Fatalf("encoding a plain slice allocated %g times", allocations)
+	}
+	strictLimits := wire.DefaultVerifyLimits(wire.WithStrictCanonical())
+	view, err := OpenBatch(frame, &strictLimits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded := view.Decode()
+	if len(decoded.Samples) != len(batch.Samples) {
+		t.Fatal("the batch length changed")
+	}
+	for index, sample := range batch.Samples {
+		if decoded.Samples[index] != sample {
+			t.Fatalf("sample %d changed", index)
+		}
+	}
+}

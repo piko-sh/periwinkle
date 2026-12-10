@@ -1,0 +1,16 @@
+package sorted_pwk
+schema sorted_doc
+
+@sorted_by(Key)
+@id(10)
+type Entry record {
+	Key  string
+	Note string
+	Raw  []byte
+}
+
+@root
+type Catalogue record {
+	Items []Entry
+	Name  string
+}

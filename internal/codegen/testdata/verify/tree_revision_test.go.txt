@@ -1,0 +1,48 @@
+package consumer
+
+import (
+	"testing"
+
+	"piko.sh/periwinkle/wire"
+	"pwktestconsumer/newrev"
+	"pwktestconsumer/oldrev"
+)
+
+func TestTreeRevisionsReadEachOther(t *testing.T) {
+	compatible := wire.DefaultVerifyLimits(wire.WithMaxDepth(3))
+	oldFrame, err := oldrev.EncodeDoc(nil, &oldrev.Doc{Tree: &oldrev.Node{
+		Label: "root",
+		Kids:  map[string]oldrev.Node{"a": {Label: "kid", Kids: map[string]oldrev.Node{"b": {Label: "grandchild"}}}},
+		Next:  &oldrev.Node{Label: "next"},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	newView, err := newrev.OpenDoc(oldFrame, &compatible)
+	if err != nil {
+		t.Fatalf("the new revision rejects a frame that uses the deprecated map: %v", err)
+	}
+	if decoded := newView.Decode(); decoded.Tree == nil || decoded.Tree.Next == nil || decoded.Tree.Next.Label != "next" {
+		t.Fatalf("the new revision decodes %+v", decoded.Tree)
+	}
+
+	extra := make([]newrev.Node, 20)
+	for index := range extra {
+		extra[index] = newrev.Node{Label: "extra", Extra: []newrev.Node{{Label: "nested"}}}
+	}
+	newFrame, err := newrev.EncodeDoc(nil, &newrev.Doc{Tree: &newrev.Node{Label: "root", Extra: extra, Next: &newrev.Node{Label: "next"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldView, err := oldrev.OpenDoc(newFrame, &compatible)
+	if err != nil {
+		t.Fatalf("the old revision rejects a frame with more nodes it does not know than MaxDepth: %v", err)
+	}
+	if decoded := oldView.Decode(); decoded.Tree == nil || decoded.Tree.Next == nil || decoded.Tree.Next.Label != "next" {
+		t.Fatalf("the old revision decodes %+v", decoded.Tree)
+	}
+	shallow := wire.DefaultVerifyLimits(wire.WithMaxDepth(1))
+	if _, err := oldrev.OpenDoc(newFrame, &shallow); err == nil {
+		t.Fatal("a tree two levels deep passed MaxDepth 1")
+	}
+}

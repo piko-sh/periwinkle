@@ -1,0 +1,584 @@
+// Copyright 2026 PolitePixels Limited
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// This project stands against fascism, authoritarianism, and all forms of
+// oppression. We built this to empower people, not to enable those who would
+// strip others of their rights and dignity.
+
+package codegen
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"go/ast"
+	"go/format"
+	"go/parser"
+	"go/token"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"piko.sh/periwinkle/internal/compatibility"
+	pwkparser "piko.sh/periwinkle/internal/parser"
+	"piko.sh/periwinkle/internal/schema"
+)
+
+const (
+	childGoTimeout    = 10 * time.Minute
+	childGoProcessors = "2"
+)
+
+var (
+	childGoSlots = make(chan struct{}, childGoJobs())
+)
+
+func generate(definition *schema.Schema, options Options) ([]GeneratedFile, error) {
+	return GenerateContext(context.Background(), definition, options)
+}
+
+func generateLineage(revisions []schema.LineageRevision, options Options) ([]GeneratedFile, error) {
+	return GenerateLineageContext(context.Background(), revisions, options)
+}
+
+func schemaFixtureNames(t *testing.T) []string {
+	t.Helper()
+	directory := filepath.Join(repositoryRoot(t), "internal", "parser", "testdata", "schemas")
+	entries, err := os.ReadDir(directory)
+	require.NoError(t, err)
+	var names []string
+	for _, entry := range entries {
+		if !entry.IsDir() && filepath.Ext(entry.Name()) == ".pwk" {
+			names = append(names, entry.Name())
+		}
+	}
+	require.NotEmpty(t, names, "no schema fixtures in %s", directory)
+	return names
+}
+
+func repositoryRoot(t testing.TB) string {
+	t.Helper()
+	workingDirectory, err := os.Getwd()
+	require.NoError(t, err)
+	return filepath.Clean(filepath.Join(workingDirectory, "..", ".."))
+}
+
+func testdataSource(t testing.TB, elements ...string) []byte {
+	t.Helper()
+	source, err := os.ReadFile(filepath.Join(append([]string{"testdata"}, elements...)...))
+	require.NoError(t, err)
+	return source
+}
+
+func copyTestdataFile(t testing.TB, destination string, elements ...string) {
+	t.Helper()
+	require.NoError(t, os.WriteFile(destination, testdataSource(t, elements...), 0o600))
+}
+
+func loadAndVetFixture(t testing.TB, filename string) *schema.Schema {
+	t.Helper()
+	path := filepath.Join(repositoryRoot(t), "internal", "parser", "testdata", "schemas", filename)
+	source, err := os.ReadFile(path)
+	require.NoError(t, err)
+	definition, diagnostics := pwkparser.Parse(filename, source)
+	require.Empty(t, diagnostics, "parse failed for %s: %v", filename, diagnostics)
+	vetDiagnostics := compatibility.Vet(definition)
+	require.Empty(t, vetDiagnostics, "vet failed for %s: %v", filename, vetDiagnostics)
+	return definition
+}
+
+func parseAndVetInline(t *testing.T, source string) *schema.Schema {
+	t.Helper()
+	definition, diagnostics := pwkparser.Parse("inline.pwk", []byte(source))
+	require.Empty(t, diagnostics, "parse failed: %v", diagnostics)
+	vetDiagnostics := compatibility.Vet(definition)
+	require.Empty(t, vetDiagnostics, "vet failed: %v", vetDiagnostics)
+	return definition
+}
+
+func parseInline(t *testing.T, source string) *schema.Schema {
+	t.Helper()
+	definition, diagnostics := pwkparser.Parse("inline.pwk", []byte(source))
+	require.Empty(t, diagnostics, "parse failed: %v", diagnostics)
+	return definition
+}
+
+func createTempConsumerModule(t *testing.T) string {
+	t.Helper()
+	directory := t.TempDir()
+	writeConsumerModule(t, directory, "pwktestconsumer")
+	return directory
+}
+
+func writeConsumerModule(t *testing.T, directory, modulePath string) {
+	t.Helper()
+	require.NoError(t, os.MkdirAll(directory, 0o750))
+	moduleSource := "module " + modulePath + "\n\ngo 1.27.0\n\nrequire piko.sh/periwinkle v0.0.0\n\nreplace piko.sh/periwinkle => " + strconv.Quote(repositoryRoot(t)) + "\n"
+	require.NoError(t, os.WriteFile(filepath.Join(directory, "go.mod"), []byte(moduleSource), 0o600))
+}
+
+func writeGeneratedPackage(t *testing.T, moduleDirectory, subdirectory string, files []GeneratedFile) string {
+	t.Helper()
+	packageDirectory := filepath.Join(moduleDirectory, subdirectory)
+	require.NoError(t, os.MkdirAll(packageDirectory, 0o750))
+	for _, file := range files {
+		require.NoError(t, os.WriteFile(filepath.Join(packageDirectory, file.Name), file.Content, 0o600))
+	}
+	return packageDirectory
+}
+
+func assertValidGeneratedFile(t *testing.T, file GeneratedFile) {
+	t.Helper()
+	text := string(file.Content)
+	require.True(t, strings.HasPrefix(text, "// Code generated by periwinkle v"+GeneratorVersion+". DO NOT EDIT.\n"),
+		"%s missing generated header", file.Name)
+	require.NotContains(t, text, "//nolint", "%s must not contain //nolint", file.Name)
+
+	fileSet := token.NewFileSet()
+	parsed, err := parser.ParseFile(fileSet, file.Name, file.Content, parser.ImportsOnly)
+	require.NoError(t, err, "go/parser failed on %s", file.Name)
+	for _, importSpecification := range parsed.Imports {
+		importPath, unquoteErr := strconv.Unquote(importSpecification.Path.Value)
+		require.NoError(t, unquoteErr)
+		if importPath == schema.WireImportPath || importPath == schema.DigestImportPath {
+			continue
+		}
+		require.False(t, strings.Contains(importPath, "."),
+			"%s imports forbidden non-stdlib package %q", file.Name, importPath)
+	}
+}
+
+func childGoJobs() int {
+	if value, err := strconv.Atoi(os.Getenv("PWK_TEST_GO_JOBS")); err == nil && value > 0 {
+		return value
+	}
+	return max(1, runtime.NumCPU()/4)
+}
+
+func childGoArguments(arguments []string) []string {
+	if len(arguments) == 0 {
+		return arguments
+	}
+	switch arguments[0] {
+	case "build", "test", "vet":
+		limited := make([]string, 0, len(arguments)+2)
+		limited = append(limited, arguments[0], "-p", childGoProcessors)
+		return append(limited, arguments[1:]...)
+	default:
+		return arguments
+	}
+}
+
+func runGoCommand(t *testing.T, directory string, arguments ...string) string {
+	t.Helper()
+	childGoSlots <- struct{}{}
+	defer func() { <-childGoSlots }()
+
+	timeoutCause := fmt.Errorf("child go command ran longer than %s", childGoTimeout)
+	commandContext, cancel := context.WithTimeoutCause(t.Context(), childGoTimeout, timeoutCause)
+	defer cancel()
+	command := exec.CommandContext(commandContext, "go", childGoArguments(arguments)...)
+	command.Dir = directory
+	command.Env = append(os.Environ(), "GOWORK=off", "GOMEMLIMIT=256MiB", "GOMAXPROCS="+childGoProcessors)
+	output, err := command.CombinedOutput()
+	require.NoError(t, context.Cause(commandContext), "go %s stopped early:\n%s", strings.Join(arguments, " "), string(output))
+	require.NoError(t, err, "go %s failed:\n%s", strings.Join(arguments, " "), string(output))
+	return string(output)
+}
+
+func runGoTest(t *testing.T, directory string, arguments ...string) string {
+	t.Helper()
+	commandArguments := make([]string, 0, len(arguments)+2)
+	commandArguments = append(commandArguments, "test")
+	if strconv.IntSize == 64 && !testing.Short() {
+		commandArguments = append(commandArguments, "-race")
+	}
+	commandArguments = append(commandArguments, arguments...)
+	return runGoCommand(t, directory, commandArguments...)
+}
+
+func TestGeneratedSchemaConsumers(t *testing.T) {
+	moduleDirectory := createTempConsumerModule(t)
+
+	for _, name := range schemaFixtureNames(t) {
+		definition := loadAndVetFixture(t, name)
+		files, err := generate(definition, Options{EmitTests: true})
+		require.NoError(t, err, "Generate failed for %s", name)
+		require.Len(t, files, 2)
+		for _, file := range files {
+			assertValidGeneratedFile(t, file)
+		}
+		writeGeneratedPackage(t, moduleDirectory, definition.Package, files)
+	}
+
+	runGoCommand(t, moduleDirectory, "vet", "./...")
+	runGoCommand(t, moduleDirectory, "vet", "-tags", "safe", "./...")
+	if fieldAlignmentTool, lookupErr := exec.LookPath("fieldalignment"); lookupErr == nil {
+		runGoCommand(t, moduleDirectory, "vet", "-vettool="+fieldAlignmentTool, "./...")
+	}
+	runGoTest(t, moduleDirectory, "-count=1", "./...")
+	if !testing.Short() {
+		runGoTest(t, moduleDirectory, "-tags", "safe", "-count=1", "./...")
+	}
+}
+
+func TestGeneratedSchemasFreshAndFuzzSmoke(t *testing.T) {
+	moduleDirectory := createTempConsumerModule(t)
+
+	for _, name := range schemaFixtureNames(t) {
+		definition := loadAndVetFixture(t, name)
+		first, err := generate(definition, Options{EmitTests: true})
+		require.NoError(t, err)
+		second, err := generate(definition, Options{EmitTests: true})
+		require.NoError(t, err)
+		require.Len(t, second, len(first))
+		for index := range first {
+			require.Equal(t, first[index].Name, second[index].Name)
+			require.True(t, bytes.Equal(first[index].Content, second[index].Content),
+				"non-deterministic codegen output for %s/%s", name, first[index].Name)
+		}
+		writeGeneratedPackage(t, moduleDirectory, definition.Package, first)
+	}
+	writeMultiRootPackages(t, moduleDirectory, Options{EmitTests: true})
+
+	if testing.Short() {
+		return
+	}
+
+	smokePackages := []struct {
+		packageName string
+		root        string
+	}{
+		{"./bytecode_pwk", "CompiledFileSet"},
+		{"./searchindex_pwk", "SearchIndex"},
+		{"./telemetry_pwk", "TelemetryBatch"},
+		{"./ast_pwk", "TemplateAST"},
+		{"./" + multiRootTelemetryPackage, "TelemetryBatch"},
+		{"./" + multiRootTelemetryPackage, "IngestAck"},
+		{"./" + multiRootTemplatePackage, "TemplateAST"},
+		{"./" + multiRootTemplatePackage, "AnnotatedTemplate"},
+	}
+	fuzzArguments := []string{"test", "-fuzztime=1s"}
+	if strconv.IntSize < 64 {
+		fuzzArguments = append(fuzzArguments, "-parallel=1")
+	}
+	for _, testCase := range smokePackages {
+		runGoCommand(t, moduleDirectory, append(append([]string{}, fuzzArguments...), "-fuzz=^FuzzVerify"+testCase.root+"NoPanicAndZeroAlloc$", testCase.packageName)...)
+		runGoCommand(t, moduleDirectory, append(append([]string{}, fuzzArguments...), "-fuzz=^Fuzz"+testCase.root+"BijectivityNonMalleability$", testCase.packageName)...)
+		runGoCommand(t, moduleDirectory, append(append([]string{}, fuzzArguments...), "-fuzz=^Fuzz"+testCase.root+"DecodeIntoReuse$", testCase.packageName)...)
+		runGoCommand(t, moduleDirectory, append(append([]string{}, fuzzArguments...), "-fuzz=^Fuzz"+testCase.root+"BuilderReuse$", testCase.packageName)...)
+		runGoCommand(t, moduleDirectory, append(append([]string{}, fuzzArguments...), "-fuzz=^Fuzz"+testCase.root+"CanonicalEncode$", testCase.packageName)...)
+	}
+}
+
+func TestCompilerInlineEscapeAndBCEGate(t *testing.T) {
+	moduleDirectory := createTempConsumerModule(t)
+
+	for _, name := range []string{"bytecode.pwk", "search_index.pwk"} {
+		definition := loadAndVetFixture(t, name)
+		files, err := generate(definition, Options{EmitTests: false})
+		require.NoError(t, err)
+		writeGeneratedPackage(t, moduleDirectory, definition.Package, files)
+	}
+
+	bytecodeOutput := runGoCommand(t, moduleDirectory, "build", "-gcflags=-m=2 -d=ssa/check_bce/debug=1", "./bytecode_pwk")
+	searchOutput := runGoCommand(t, moduleDirectory, "build", "-gcflags=-m=2 -d=ssa/check_bce/debug=1", "./searchindex_pwk")
+
+	assertInlineCosts(t, bytecodeOutput, []string{
+		"OpenCompiledFileSetTrusted",
+		"VerifyCompiledFileSet",
+		"VerifyCompiledFileSetDetailed",
+		"InstructionView.Opcode",
+		"InstructionView.A",
+		"InstructionView.B",
+		"InstructionView.C",
+		"TypeDescriptorView.Kind",
+		"TypeDescriptorView.NameReference",
+		"TypeDescriptorView.ParamsAt",
+		"TypeDescriptorView.ResultsAt",
+		"CompiledFunctionView.StringConstantsAt",
+		"CompiledFunctionView.StringConstantsPinnedAt",
+		"CompiledFunctionView.MethodTableValueAt",
+		"RegisterKind.Valid",
+		"pwkVerifyStruct_UpvalueDescriptor",
+		"(*CompiledFileSetView).StringBytes",
+	})
+	assertInlineCosts(t, searchOutput, []string{
+		"OpenSearchIndexTrusted",
+		"VerifySearchIndex",
+		"VerifySearchIndexDetailed",
+		"PostingView.DocumentID",
+		"PostingView.TermFrequency",
+		"PostingView.FieldID",
+		"TermView.TextReference",
+		"(*SearchIndexView).StringBytes",
+	})
+
+	assertNoBoundsChecks(t, filepath.Join(moduleDirectory, "bytecode_pwk"), "bytecode_pwk.go", bytecodeOutput, []string{
+		"InstructionView.Opcode",
+		"InstructionView.A",
+		"TypeDescriptorView.Kind",
+		"TypeDescriptorView.NameReference",
+	})
+	assertNoBoundsChecks(t, filepath.Join(moduleDirectory, "searchindex_pwk"), "search_index_pwk.go", searchOutput, []string{
+		"PostingView.DocumentID",
+		"PostingView.TermFrequency",
+		"TermView.TextReference",
+	})
+
+	assert.NotContains(t, bytecodeOutput, "moved to heap: view")
+	assert.NotContains(t, bytecodeOutput, "moved to heap: sections")
+	assert.NotContains(t, searchOutput, "moved to heap: view")
+	assert.NotContains(t, searchOutput, "moved to heap: sections")
+	for _, method := range []string{
+		"wire.(*DecodeArena[go.shape.uint8]).Copy",
+		"wire.(*BlobWriter).Finish",
+		"wire.PutScalarVector[go.shape.uint32]",
+		"wire.ReadVerifiedScalarVector[go.shape.uint32]",
+	} {
+		assert.True(t, strings.Contains(bytecodeOutput, "inlining call to "+method), "expected an inline call to %s", method)
+	}
+	assert.NotContains(t, bytecodeOutput, "moved to heap: rootStringReferences")
+	assert.NotContains(t, searchOutput, "moved to heap: rootStringReferences")
+}
+
+func assertInlineCosts(t *testing.T, output string, symbols []string) {
+	t.Helper()
+	inlineCostPattern := regexp.MustCompile(`can inline ([^\s]+) with cost (\d+)`)
+	found := make(map[string]int)
+	for _, match := range inlineCostPattern.FindAllStringSubmatch(output, -1) {
+		cost, err := strconv.Atoi(match[2])
+		require.NoError(t, err)
+		found[match[1]] = cost
+	}
+	for _, symbol := range symbols {
+		cost, ok := found[symbol]
+		require.True(t, ok, "expected %s to be inlineable", symbol)
+		assert.Less(t, cost, 80, "expected %s inline cost < 80, got %d", symbol, cost)
+	}
+}
+
+func assertNoBoundsChecks(t *testing.T, directory, filename, output string, methods []string) {
+	t.Helper()
+	source, err := os.ReadFile(filepath.Join(directory, filename))
+	require.NoError(t, err)
+	locations := methodBodyLines(t, source, methods)
+	pattern := regexp.MustCompile(regexp.QuoteMeta(filename) + `:(\d+):\d+: Found Is(?:Slice)?InBounds`)
+	for _, match := range pattern.FindAllStringSubmatch(output, -1) {
+		line, err := strconv.Atoi(match[1])
+		require.NoError(t, err)
+		if method, found := locations[line]; found {
+			assert.Failf(t, "unexpected bounds check", "%s at %s", method, match[0])
+		}
+	}
+}
+
+func methodBodyLines(t *testing.T, source []byte, methods []string) map[int]string {
+	t.Helper()
+	fileSet := token.NewFileSet()
+	file, err := parser.ParseFile(fileSet, "", source, parser.SkipObjectResolution)
+	require.NoError(t, err)
+	selected := make(map[string]bool, len(methods))
+	for _, method := range methods {
+		selected[method] = false
+	}
+	lines := make(map[int]string)
+	for _, declaration := range file.Decls {
+		function, ok := declaration.(*ast.FuncDecl)
+		if !ok || function.Recv == nil || function.Body == nil {
+			continue
+		}
+		receiver := function.Recv.List[0].Type
+		if pointer, ok := receiver.(*ast.StarExpr); ok {
+			receiver = pointer.X
+		}
+		owner, ok := receiver.(*ast.Ident)
+		if !ok {
+			continue
+		}
+		method := owner.Name + "." + function.Name.Name
+		if _, wanted := selected[method]; !wanted {
+			continue
+		}
+		selected[method] = true
+		end := fileSet.Position(function.Body.End()).Line
+		for line := fileSet.Position(function.Body.Pos()).Line; line <= end; line++ {
+			lines[line] = method
+		}
+	}
+	for _, method := range methods {
+		require.True(t, selected[method], "method %s missing from generated code", method)
+	}
+	return lines
+}
+
+func TestMethodBodyLines(t *testing.T) {
+	t.Parallel()
+	const source = `package sample
+type View struct { data []byte }
+func (view *View) Read() byte {
+	return view.data[0]
+}
+func (view View) Other() byte { return view.data[1] }
+`
+	lines := methodBodyLines(t, []byte(source), []string{"View.Read"})
+	require.Equal(t, "View.Read", lines[4])
+	require.NotContains(t, lines, 6)
+}
+
+func formatWithoutComments(t *testing.T, name string, source []byte) []byte {
+	t.Helper()
+	fileSet := token.NewFileSet()
+	file, err := parser.ParseFile(fileSet, name, source, 0)
+	require.NoError(t, err, "parse %s", name)
+	var output bytes.Buffer
+	require.NoError(t, format.Node(&output, fileSet, file), "format %s", name)
+	var compact bytes.Buffer
+	for line := range strings.SplitSeq(output.String(), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		compact.WriteString(line)
+		compact.WriteByte('\n')
+	}
+	return compact.Bytes()
+}
+
+func TestEmitRocqDirectivesCorpus(t *testing.T) {
+	moduleDirectory := createTempConsumerModule(t)
+
+	for _, name := range schemaFixtureNames(t) {
+		definition := loadAndVetFixture(t, name)
+
+		defaultFiles, err := generate(definition, Options{
+			EmitTests:       true,
+			EmitJSONInspect: true,
+		})
+		require.NoError(t, err, "default Generate failed for %s", name)
+		require.Len(t, defaultFiles, 3)
+
+		for _, file := range defaultFiles {
+			assertValidGeneratedFile(t, file)
+			require.NotContains(t, string(file.Content), "//rocq:",
+				"default generation for %s/%s must emit zero //rocq: comments", name, file.Name)
+		}
+
+		optInFiles, err := generate(definition, Options{
+			EmitTests:          true,
+			EmitJSONInspect:    true,
+			EmitRocqDirectives: true,
+		})
+		require.NoError(t, err, "opt-in Generate failed for %s", name)
+		require.Len(t, optInFiles, len(defaultFiles))
+
+		for index := range optInFiles {
+			assertValidGeneratedFile(t, optInFiles[index])
+			require.Equal(t, defaultFiles[index].Name, optInFiles[index].Name)
+			require.Equal(t,
+				string(formatWithoutComments(t, defaultFiles[index].Name, defaultFiles[index].Content)),
+				string(formatWithoutComments(t, optInFiles[index].Name, optInFiles[index].Content)),
+				"opt-in EmitRocqDirectives must not alter executable Go AST for %s/%s", name, optInFiles[index].Name,
+			)
+		}
+
+		assertNoEncodingJSONImport(t, optInFiles[:2])
+
+		mainText := string(optInFiles[0].Content)
+		assert.Contains(t, mainText, "//rocq:noimport encoding/json,reflect,unsafe scope=direct")
+		assert.Contains(t, mainText, "//rocq:no-narrowing package")
+		assert.Contains(t, mainText, "//rocq:allocates 0 except=indirect via=wire.GrowFrameOutput,wire.SaltedHeaderIDs")
+		assert.Contains(t, mainText, "//rocq:nopanic")
+
+		jsonText := string(optInFiles[1].Content)
+		assert.Contains(t, jsonText, "//rocq:noimport encoding/json,reflect,unsafe scope=direct")
+		assert.Contains(t, jsonText, "claim=P-LINEAGE-CANONICAL")
+
+		writeGeneratedPackage(t, moduleDirectory, definition.Package, optInFiles)
+	}
+
+	runGoCommand(t, moduleDirectory, "vet", "./...")
+	runGoCommand(t, moduleDirectory, "vet", "-tags", "safe", "./...")
+	if fieldAlignmentTool, lookupErr := exec.LookPath("fieldalignment"); lookupErr == nil {
+		runGoCommand(t, moduleDirectory, "vet", "-vettool="+fieldAlignmentTool, "./...")
+	}
+	runGoTest(t, moduleDirectory, "-count=1", "./...")
+	if !testing.Short() {
+		runGoTest(t, moduleDirectory, "-tags", "safe", "-count=1", "./...")
+	}
+}
+
+func TestGeneratedCodeConstantExistsInWire(t *testing.T) {
+	wireDirectory := filepath.Join(repositoryRoot(t), "wire")
+	entries, err := os.ReadDir(wireDirectory)
+	require.NoError(t, err)
+	fileSet := token.NewFileSet()
+	found := false
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || filepath.Ext(name) != ".go" || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		parsed, parseErr := parser.ParseFile(fileSet, filepath.Join(wireDirectory, name), nil, parser.SkipObjectResolution)
+		require.NoError(t, parseErr)
+		for _, declaration := range parsed.Decls {
+			general, ok := declaration.(*ast.GenDecl)
+			if !ok || general.Tok != token.CONST {
+				continue
+			}
+			for _, specification := range general.Specs {
+				value, valueOK := specification.(*ast.ValueSpec)
+				if !valueOK {
+					continue
+				}
+				for _, constantName := range value.Names {
+					if constantName.Name == generatedCodeConstant {
+						found = true
+					}
+				}
+			}
+		}
+	}
+	require.True(t, found, "package wire does not declare %s", generatedCodeConstant)
+}
+
+func TestGeneratedCodeReferencesVersionLockOnce(t *testing.T) {
+	definition := parseAndVetInline(t, `
+package lock_pwk
+
+schema lock
+
+@root
+type Root record {
+	Name string
+}
+`)
+	files, err := generate(definition, Options{EmitTests: true, EmitJSONInspect: true})
+	require.NoError(t, err)
+	reference := "wire." + generatedCodeConstant
+	total := 0
+	for _, file := range files {
+		total += strings.Count(string(file.Content), reference)
+	}
+	assert.Equal(t, 1, total, "the generated package must reference %s exactly once", reference)
+	assert.True(t, strings.HasPrefix(string(files[0].Content), "// Code generated by periwinkle v"+GeneratorVersion+". DO NOT EDIT.\n"))
+}

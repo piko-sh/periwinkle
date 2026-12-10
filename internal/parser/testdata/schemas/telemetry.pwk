@@ -1,0 +1,192 @@
+// Copyright 2026 PolitePixels Limited
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// This project stands against fascism, authoritarianism, and all forms of
+// oppression. We built this to empower people, not to enable those who would
+// strip others of their rights and dignity.
+
+package telemetry_pwk
+
+schema telemetry
+
+type KV record {
+	Key   string
+	Value string
+}
+
+type AnalyticsEvent record {
+	Kind            string
+	TimestampMs     int64
+	Hostname        string
+	URL             string
+	Path            string
+	MatchedPattern  string
+	Method          string
+	StatusCode      int32
+	DurationMs      int64
+	Referrer        string
+	UserAgent       string
+	ClientIP        string
+	Locale          string
+	UserID          string
+	ActionName      string
+	EventName       string
+	RevenueAmount   string
+	RevenueCurrency string
+	Properties      []KV
+}
+
+type WatchdogEvent record {
+	EventType   string
+	Priority    int32
+	Message     string
+	TimestampMs int64
+	Fields      []KV
+}
+
+type LogLine record {
+	TimestampMs int64
+	Level       string
+	Logger      string
+	Message     string
+	TraceID     string
+	SpanID      string
+	Fields      []KV
+}
+
+type Span record {
+	TraceID    string
+	SpanID     string
+	ParentID   string
+	Service    string
+	Operation  string
+	Kind       string
+	StartMs    int64
+	DurationUs int64
+	Status     string
+	Attributes []KV
+}
+
+type MetricPoint record {
+	Name        string
+	Kind        string
+	TimestampMs int64
+	Value       float64
+	Unit        string
+	Labels      []KV
+}
+
+type ErrorEvent record {
+	Fingerprint     string
+	Type            string
+	Value           string
+	Culprit         string
+	Level           string
+	TimestampMs     int64
+	Release         string
+	Environment     string
+	UserID          string
+	Handled         bool
+	StackJSON       string
+	BreadcrumbsJSON string
+	Context         []KV
+}
+
+type ProfileMeta record {
+	ProfileType     string
+	TimestampMs     int64
+	Reason          string
+	SizeBytes       int64
+	ContentEncoding string
+	BlobRef         string
+	Fields          []KV
+	Blob            []byte
+}
+
+type WorkerEvent record {
+	EventID    string
+	RunID      string
+	ParentID   string
+	Category   string
+	Queue      string
+	Worker     string
+	Status     string
+	Attempt    int32
+	TsMs       int64
+	DurationMs int64
+	Error      string
+	Attrs      []KV
+}
+
+type QueryStat record {
+	Connection string
+	Statement  string
+	Operation  string
+	Status     string
+	Error      string
+	TsMs       int64
+	DurationMs int64
+	Rows       int64
+	Calls      int64
+	Attrs      []KV
+}
+
+type EmailEvent record {
+	MessageID string
+	Provider  string
+	Template  string
+	Recipient string
+	Subject   string
+	Event     string
+	Status    string
+	Error     string
+	TsMs      int64
+	Attrs     []KV
+}
+
+@root
+type TelemetryBatch record {
+	SiteID         string
+	APIKey         string
+	Source         string
+	SentAtMs       int64
+	Seq            int64
+	Analytics      []AnalyticsEvent
+	Watchdog       []WatchdogEvent
+	Logs           []LogLine
+	Spans          []Span
+	Metrics        []MetricPoint
+	Errors         []ErrorEvent
+	Profiles       []ProfileMeta
+	Workers        []WorkerEvent
+	QueryStats     []QueryStat
+	Emails         []EmailEvent
+	InstanceID     string           @since(1)
+	Hostname       string           @since(1)
+	ServiceName    string           @since(1)
+	ServiceVersion string           @since(1)
+	Environment    string           @since(1)
+	Region         string           @since(1)
+	StartedAtMs    int64            @since(1)
+	PID            int32            @since(1)
+}
+
+@root
+@since(2)
+type IngestAck record {
+	OK      bool
+	Frames  int64
+	Events  int64
+	Message string
+}

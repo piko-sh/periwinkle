@@ -1,0 +1,31 @@
+package treeedges_pwk
+
+schema treeedges
+
+type Leaf record {
+	Name string
+}
+
+type Branch union {
+	Node Node = 1
+	Leaf Leaf = 2
+}
+
+@tree
+type Node record {
+	Label string
+	Kids  []Node
+	Alt   ?Branch
+	Alts  []Branch
+	Named map[string]Node
+	Leaf  ?Leaf
+}
+
+@root
+type Doc record {
+	Pick   ?Branch
+	Picks  []Branch
+	Top    ?Node
+	Nodes  []Node
+	Leaves []Leaf
+}

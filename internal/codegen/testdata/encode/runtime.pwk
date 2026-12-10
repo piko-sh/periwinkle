@@ -1,0 +1,35 @@
+package runtime_pwk
+
+schema runtime
+
+type Tile struct {
+	Colours [2][3]uint16
+}
+
+type Link union {
+	Child Vertex = 1
+	Text string = 2
+}
+
+@dag
+type Vertex record {
+	Next ?Vertex
+	Links []Link
+	Labels map[string][]Vertex
+}
+
+@root
+type Frame record {
+	Label string
+	Data []byte
+	Tile Tile
+	Cells [2][2]uint32
+	Rows [][3]uint16
+	Pairs map[string][2]uint16
+	Tags map[string][]string
+	Codes map[string]?uint32
+	Aliases map[string]?string
+	Head ?Vertex
+	Starts []Link
+	Parts [][]byte
+}

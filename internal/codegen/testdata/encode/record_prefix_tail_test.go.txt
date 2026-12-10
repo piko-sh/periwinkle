@@ -1,0 +1,89 @@
+package records_pwk
+
+import (
+	"encoding/binary"
+	"errors"
+	"testing"
+
+	"piko.sh/periwinkle/wire"
+)
+
+func checkFault(t *testing.T, frame []byte, sectionID uint16, record, offset uint32, want error) {
+	t.Helper()
+	for _, limits := range []wire.VerifyLimits{
+		wire.DefaultVerifyLimits(),
+		wire.DefaultVerifyLimits(wire.WithStrictCanonical()),
+	} {
+		diagnostic, err := VerifyRootDetailed(frame, &limits)
+		if !errors.Is(err, want) || diagnostic.Phase != wire.PhaseRecords ||
+			diagnostic.SectionID != sectionID || diagnostic.RecordIndex != record ||
+			diagnostic.ByteOffset != uint64(offset) {
+			t.Fatalf("mode %v: got %+v, %v, want section %d record %d offset %d with %v",
+				limits.Mode, diagnostic, err, sectionID, record, offset, want)
+		}
+	}
+}
+
+func TestRecordPrefixTail(t *testing.T) {
+	const (
+		count  = 183
+		stride = 24
+	)
+	items := make([]Item, count)
+	for index := range items {
+		items[index] = Item{ID: uint64(index + 1), Name: "name", Label: "label", Code: 7}
+	}
+	frame, err := EncodeRoot(nil, &Root{Items: items})
+	if err != nil {
+		t.Fatal(err)
+	}
+	limits := wire.DefaultVerifyLimits()
+	if err := VerifyRoot(frame, &limits); err != nil {
+		t.Fatal(err)
+	}
+	section, err := wire.OpenSection(frame, pwkSectionID_Item, &limits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if section.Descriptor.RecordStride != stride {
+		t.Fatalf("record stride is %d, want %d", section.Descriptor.RecordStride, stride)
+	}
+	const earlier = count - 2
+
+	base := section.Descriptor.ByteOffset
+	const laterLabel = (count-1)*stride + 12
+	binary.LittleEndian.PutUint32(section.Data[laterLabel:], 3)
+	checkFault(t, frame, pwkSectionID_Item, count-1, base+laterLabel, wire.ErrBoundsViolation)
+
+	const earlierName = earlier*stride + 8
+	binary.LittleEndian.PutUint32(section.Data[earlierName:], 3)
+	checkFault(t, frame, pwkSectionID_Item, earlier, base+earlierName, wire.ErrBoundsViolation)
+
+	const earlierPad = earlier*stride + 20
+	section.Data[earlierPad] = 1
+	checkFault(t, frame, pwkSectionID_Item, earlier, base+earlierPad, wire.ErrNonCanonical)
+}
+
+func TestPartialWordPadding(t *testing.T) {
+	const count = 67
+	items := make([]PartialItem, count)
+	for index := range items {
+		items[index] = PartialItem{Name: "partial", Data: [5]uint8{1, 2, 3, 4, 5}}
+	}
+	frame, err := EncodeRoot(nil, &Root{PartialItems: items})
+	if err != nil {
+		t.Fatal(err)
+	}
+	limits := wire.DefaultVerifyLimits()
+	if err := VerifyRoot(frame, &limits); err != nil {
+		t.Fatal(err)
+	}
+	section, err := wire.OpenSection(frame, pwkSectionID_PartialItem, &limits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const pad = (count-1)*16 + 9
+	section.Data[pad+6] = 1
+	checkFault(t, frame, pwkSectionID_PartialItem, count-1, section.Descriptor.ByteOffset+pad,
+		wire.ErrNonCanonical)
+}

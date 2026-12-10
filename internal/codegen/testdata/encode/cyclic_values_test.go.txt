@@ -1,0 +1,97 @@
+package cyclic_pwk
+
+import (
+	"errors"
+	"os"
+	"runtime/metrics"
+	"testing"
+	"time"
+
+	"piko.sh/periwinkle/wire"
+)
+
+// heapCap limits live heap growth if the encoder misses a cycle.
+const heapCap = 256 << 20
+
+func cyclicValues() map[string]func() *Doc {
+	return map[string]func() *Doc{
+		"tree pointer": func() *Doc { node := &Node{}; node.Parent = node; return &Doc{Tree: node} },
+		"tree slice": func() *Doc {
+			nodes := make([]Node, 1)
+			nodes[0].Kids = nodes
+			return &Doc{Tree: &Node{Kids: nodes}}
+		},
+		"tree map": func() *Doc {
+			children := map[string]Node{}
+			children["a"] = Node{Children: children}
+			return &Doc{Tree: &Node{Children: children}}
+		},
+		"tree map through an owned record": func() *Doc {
+			children := map[string]Node{}
+			children["a"] = Node{Entries: []Entry{{More: children}}}
+			return &Doc{Tree: &Node{Children: children}}
+		},
+		"tree map shared by two nodes": func() *Doc {
+			leaves := map[string]Node{"x": {}}
+			return &Doc{Tree: &Node{Children: map[string]Node{"a": {Children: leaves}, "b": {Children: leaves}}}}
+		},
+		"tree union": func() *Doc { node := &Node{}; node.Arm = ArmNode{Value: node}; return &Doc{Tree: node} },
+		"tree union through an owned record": func() *Doc {
+			node := &Node{}
+			node.Arm = ArmEntry{Value: &Entry{Back: node}}
+			return &Doc{Tree: node}
+		},
+		"tree owned slice": func() *Doc { node := &Node{}; node.Entries = []Entry{{Back: node}}; return &Doc{Tree: node} },
+		"dag pointer":      func() *Doc { vertex := &Vertex{}; vertex.Next = vertex; return &Doc{Graph: vertex} },
+		"dag map": func() *Doc {
+			vertex := &Vertex{ByName: map[string]*Vertex{}}
+			vertex.ByName["a"] = vertex
+			return &Doc{Graph: vertex}
+		},
+		"dag shared": func() *Doc { vertex := &Vertex{}; vertex.Peer = &Peer{Back: vertex}; return &Doc{Graph: vertex} },
+		"dag slice":  func() *Doc { vertex := &Vertex{}; vertex.Kids = []*Vertex{vertex}; return &Doc{Graph: vertex} },
+	}
+}
+
+func watchHeap(done <-chan struct{}) {
+	samples := []metrics.Sample{{Name: "/memory/classes/heap/objects:bytes"}}
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-done:
+			return
+		case <-ticker.C:
+			metrics.Read(samples)
+			if samples[0].Value.Uint64() > heapCap {
+				os.Stderr.WriteString("encoding a cyclic value grew the heap past the cap\n")
+				os.Exit(2)
+			}
+		}
+	}
+}
+
+func TestEncoderRejectsCyclicValues(t *testing.T) {
+	done := make(chan struct{})
+	defer close(done)
+	go watchHeap(done)
+	var encoder DocEncoder
+	for name, build := range cyclicValues() {
+		value := build()
+		if _, err := EncodeDoc(nil, value); !errors.Is(err, wire.ErrCycleOrDAGBomb) {
+			t.Fatalf("%s: got %v, want ErrCycleOrDAGBomb", name, err)
+		}
+		if _, err := encoder.Encode(nil, value); !errors.Is(err, wire.ErrCycleOrDAGBomb) {
+			t.Fatalf("%s: a reused encoder got %v, want ErrCycleOrDAGBomb", name, err)
+		}
+		if allocations := testing.AllocsPerRun(5, func() { _, _ = encoder.Encode(nil, value) }); allocations > 4 {
+			t.Fatalf("%s: rejecting the value allocates %v times", name, allocations)
+		}
+	}
+	tree := &Doc{Tree: &Node{Children: map[string]Node{"a": {Children: map[string]Node{"b": {}}}}}}
+	for range 2 {
+		if _, err := encoder.Encode(nil, tree); err != nil {
+			t.Fatalf("a tree of maps after a rejected value: %v", err)
+		}
+	}
+}

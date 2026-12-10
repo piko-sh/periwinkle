@@ -1,0 +1,138 @@
+// Copyright 2026 PolitePixels Limited
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package telemetry_pwk
+
+import (
+	"fmt"
+	"testing"
+
+	"piko.sh/periwinkle/wire"
+)
+
+var telemetryBreakdownSink []byte
+
+func buildWhiteboxTelemetryFixture() *TelemetryBatch {
+	logs := make([]LogLine, 512)
+	for index := range logs {
+		logs[index] = LogLine{
+			TimestampMs: 1765334400000 + int64(index),
+			Level:       "INFO",
+			Logger:      "http.router",
+			Message:     fmt.Sprintf("handled request %05d in worker pool", index),
+			TraceID:     fmt.Sprintf("tr-%016x", index),
+			SpanID:      fmt.Sprintf("sp-%08x", index),
+			Fields:      []KV{{Key: "status", Value: "200"}, {Key: "worker", Value: fmt.Sprintf("w%02d", index%16)}},
+		}
+	}
+	spans := make([]Span, 256)
+	for index := range spans {
+		spans[index] = Span{
+			TraceID:    fmt.Sprintf("tr-%016x", index),
+			SpanID:     fmt.Sprintf("sp-%08x", index),
+			Service:    "edge",
+			Operation:  "template.render",
+			Kind:       "INTERNAL",
+			StartMs:    1765334400000 + int64(index),
+			DurationUs: 250,
+			Status:     "OK",
+			Attributes: []KV{{Key: "cache", Value: "hit"}},
+		}
+	}
+	return &TelemetryBatch{
+		SiteID:      "site-main",
+		APIKey:      "pk_live_0001",
+		Source:      "api-server",
+		SentAtMs:    1765334400000,
+		Seq:         1,
+		Logs:        logs,
+		Spans:       spans,
+		InstanceID:  "inst-01",
+		ServiceName: "edge",
+	}
+}
+
+func BenchmarkTelemetryEncoderBreakdown(b *testing.B) {
+	dto := buildWhiteboxTelemetryFixture()
+	var encoder TelemetryBatchEncoder
+	rootStrRefs := newPlanReferences(encoder.pwkPlan)
+	buffer, err := encoder.Encode(nil, dto)
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	b.Run("ResetAndPlan", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			encoder.Reset()
+			if err := encoder.pwkPlan(dto, rootStrRefs); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+
+	b.Run("PlanAndFinaliseStrings", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			encoder.Reset()
+			if err := encoder.pwkPlan(dto, rootStrRefs); err != nil {
+				b.Fatal(err)
+			}
+			encoder.stringTable.Finalise()
+		}
+	})
+
+	b.Run("WriteFrame_NoCRC", func(b *testing.B) {
+		encoder.Reset()
+		if err := encoder.pwkPlan(dto, rootStrRefs); err != nil {
+			b.Fatal(err)
+		}
+		encoder.stringTable.Finalise()
+		b.SetBytes(int64(len(buffer)))
+		b.ReportAllocs()
+		for b.Loop() {
+			var frameErr error
+			buffer, frameErr = encoder.pwkWriteFrame(buffer[:0], dto, rootStrRefs, nil, wire.EncodeOptions{})
+			if frameErr != nil {
+				b.Fatal(frameErr)
+			}
+			telemetryBreakdownSink = buffer
+		}
+	})
+
+	b.Run("WriteFrame_WithCRC", func(b *testing.B) {
+		encoder.Reset()
+		if err := encoder.pwkPlan(dto, rootStrRefs); err != nil {
+			b.Fatal(err)
+		}
+		encoder.stringTable.Finalise()
+		b.SetBytes(int64(len(buffer)))
+		b.ReportAllocs()
+		for b.Loop() {
+			var frameErr error
+			buffer, frameErr = encoder.pwkWriteFrame(buffer[:0], dto, rootStrRefs, nil, wire.EncodeOptions{Checksum: true})
+			if frameErr != nil {
+				b.Fatal(frameErr)
+			}
+			telemetryBreakdownSink = buffer
+		}
+	})
+}
+
+// newPlanReferences creates the string reference array required by the encoder.
+//
+// Returns *Slots which holds the references shared by the plan and frame writer.
+func newPlanReferences[Root, Slots any](_ func(*Root, *Slots) error) *Slots {
+	return new(Slots)
+}

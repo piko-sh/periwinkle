@@ -1,0 +1,25 @@
+package encoderules_pwk
+
+schema encoderules
+
+@open
+type Mood enum uint8 {
+	Happy = 0
+	Sad   = 1
+}
+
+type Tag union {
+	Text string = 1
+}
+
+type Item record {
+	Text string
+}
+
+@root
+type Doc record {
+	Tags  []Tag
+	Items []Item
+	Name  string
+	Mood  Mood
+}

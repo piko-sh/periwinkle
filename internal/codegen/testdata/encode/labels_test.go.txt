@@ -1,0 +1,68 @@
+package labels
+
+import (
+	"bytes"
+	"errors"
+	"reflect"
+	"testing"
+
+	"piko.sh/periwinkle/wire"
+)
+
+func TestOnlyChildStrings(t *testing.T) {
+	var encoder ListEncoder
+	storage := make([]byte, 0, 32<<10)
+	for _, count := range []int{512, 513, 1} {
+		value := List{Words: make([]Word, count)}
+		for i := range value.Words {
+			value.Words[i].Text = []string{"", "pear", "apple"}[i%3]
+		}
+		frame, err := encoder.Encode(storage[:0], &value)
+		if err != nil { t.Fatal(err) }
+		strictLimits := wire.DefaultVerifyLimits(wire.WithStrictCanonical())
+		view, err := OpenList(frame, &strictLimits)
+		if err != nil { t.Fatal(err) }
+		if !reflect.DeepEqual(view.Decode(), value) { t.Fatalf("wrong references for %d words", count) }
+		if count <= 512 {
+			allocs := testing.AllocsPerRun(20, func() {
+				if _, err := EncodeList(storage[:0], &value); err != nil { t.Fatal(err) }
+			})
+			if allocs != 0 { t.Fatalf("fresh encoder allocated %v times for %d words", allocs, count) }
+		}
+	}
+}
+
+func TestStackAndSpill(t *testing.T) {
+	var encoder CatalogueEncoder
+	storage := make([]byte, 0, 32<<10)
+	words := []string{"zebra", "oak", "", "leaf"}
+	for _, sizes := range [][2]int{{128, 256}, {129, 256}, {128, 257}, {500, 500}, {1, 1}, {0, 0}} {
+		value := Catalogue{Name: "tree"}
+		for i := range sizes[0] {
+			value.Pairs = append(value.Pairs, Pair{Key: words[i%4], Value: words[(i+1)%4]})
+		}
+		for i := range sizes[1] {
+			value.Labels = append(value.Labels, Label{Text: words[(i+2)%4]})
+		}
+		frame, err := encoder.Encode(storage[:0], &value)
+		if err != nil { t.Fatal(err) }
+		strictLimits := wire.DefaultVerifyLimits(wire.WithStrictCanonical())
+		view, err := OpenCatalogue(frame, &strictLimits)
+		if err != nil { t.Fatal(err) }
+		if !reflect.DeepEqual(view.Decode(), value) { t.Fatalf("wrong references for %v", sizes) }
+		fresh, err := EncodeCatalogue(nil, &value)
+		if err != nil || !bytes.Equal(fresh, frame) { t.Fatalf("reused encoder differed for %v: %v", sizes, err) }
+		if sizes[0] <= 128 && sizes[1] <= 256 {
+			allocs := testing.AllocsPerRun(20, func() {
+				if _, err := EncodeCatalogue(storage[:0], &value); err != nil { t.Fatal(err) }
+			})
+			if allocs != 0 { t.Fatalf("fresh encoder allocated %v times for %v", allocs, sizes) }
+		}
+	}
+	bad := Catalogue{Name: "valid", Pairs: []Pair{{Key: "\xff", Value: "\xfe"}}}
+	_, err := encoder.Encode(storage[:0], &bad)
+	detail, ok := errors.AsType[*wire.InvalidUTF8Error](err)
+	if !ok || detail.InternIndex != 2 {
+		t.Fatalf("expected the first invalid string in input order, got %v", err)
+	}
+}

@@ -1,0 +1,55 @@
+package consumer
+
+import (
+	"encoding/binary"
+	"errors"
+	"testing"
+
+	"piko.sh/periwinkle/wire"
+	"pwktestconsumer/own"
+)
+
+func mutate(t *testing.T, start, count uint32) []byte {
+	t.Helper()
+	frame, err := own.EncodeRoot(nil, &own.Root{First: []own.Kid{{X: 1}, {X: 2}}, Second: []own.Kid{{X: 3}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	section, err := own.OpenRootSection(frame, own.RootRootSectionID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record := section.Bytes()
+	binary.LittleEndian.PutUint32(record[8:12], start)
+	binary.LittleEndian.PutUint32(record[12:16], count)
+	partial, ok := section.RootAt(0)
+	if !ok {
+		t.Fatal("root record missing")
+	}
+	if gotStart, gotCount, _ := partial.SecondRange(); gotStart != start || gotCount != count {
+		t.Fatalf("rewrote the wrong field: %d %d", gotStart, gotCount)
+	}
+	return frame
+}
+
+func TestSkippedEntriesPassOnlyInCompatibleMode(t *testing.T) {
+	frame := mutate(t, 0, 0)
+	if _, err := own.OpenRoot(frame, nil); err != nil {
+		t.Fatalf("compatible mode rejects a skipped record: %v", err)
+	}
+	strict := wire.DefaultVerifyLimits(wire.WithStrictCanonical())
+	if err := own.VerifyRoot(frame, &strict); !errors.Is(err, wire.ErrNonCanonical) {
+		t.Fatalf("strict mode accepts a skipped record: %v", err)
+	}
+}
+
+func TestOverlappingEntriesFailInBothModes(t *testing.T) {
+	for _, start := range []uint32{0, 1} {
+		frame := mutate(t, start, 1)
+		for _, limits := range []wire.VerifyLimits{wire.DefaultVerifyLimits(), wire.DefaultVerifyLimits(wire.WithStrictCanonical())} {
+			if err := own.VerifyRoot(frame, &limits); !errors.Is(err, wire.ErrNonCanonical) {
+				t.Fatalf("slice starting at %d shares a record but verification returned %v", start, err)
+			}
+		}
+	}
+}

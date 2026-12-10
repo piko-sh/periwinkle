@@ -1,0 +1,47 @@
+{
+  "section_kinds": {
+    "SectionKindBlobSlab": 3,
+    "SectionKindFixedVector": 4,
+    "SectionKindRecordTable": 1,
+    "SectionKindStringSlab": 2
+  },
+  "section_ids": {
+    "SectionIDBlobSlab": 1,
+    "SectionIDFirstSchema": 2,
+    "SectionIDReservedMax": 65535,
+    "SectionIDStringSlab": 0
+  },
+  "reviewed": "63a30086738eb7826249cd3a7d501a945f532892",
+  "schema": "periwinkle-rh.wire-layout/1",
+  "recorded_by": "periwinkle-rh record-facts",
+  "magic": "PWK1",
+  "allowed_unsafe_files": [
+    "wire/string_unsafe.go"
+  ],
+  "packages": [
+    ".",
+    "internal/archtest",
+    "internal/codegen",
+    "internal/compatibility",
+    "internal/parser",
+    "internal/schema",
+    "wire",
+    "wire/digest"
+  ],
+  "stdlib_only_packages": [
+    "internal/archtest",
+    "internal/schema",
+    "wire"
+  ],
+  "align_mask": 7,
+  "max_wire_bytes_v1": 2147483640,
+  "header_size": 48,
+  "short_header_size": 24,
+  "section_desc_size": 16,
+  "word_size": 8,
+  "format_version_v1": 1,
+  "flag_has_checksum": 1,
+  "flag_compact_root": 2,
+  "flag_short_header": 4,
+  "section_flag_offsets16": 1
+}

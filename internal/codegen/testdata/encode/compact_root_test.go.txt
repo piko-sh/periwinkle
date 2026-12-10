@@ -1,0 +1,338 @@
+package compactprobe
+
+import (
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"reflect"
+	"testing"
+
+	"piko.sh/periwinkle/wire"
+)
+
+func TestCompactRootRoundTrip(t *testing.T) {
+	input := Sample{ID: 42, Score: new(uint32(5)), Mode: ModeOn, Active: true}
+	salt := []byte("compact-root")
+	identity := NewSampleIdentity(salt)
+	for _, checksum := range []bool{false, true} {
+		ordinary, err := EncodeSample(nil, &input, wire.WithFingerprintSalt(salt), wire.WithChecksum(checksum))
+		if err != nil {
+			t.Fatal(err)
+		}
+		header, err := wire.ParseHeader(ordinary)
+		if err != nil || header.SectionCount != 1 || header.Flags&wire.FlagCompactRoot != 0 {
+			t.Fatalf("ordinary header = %+v, error %v", header, err)
+		}
+		descriptor, err := wire.ParseSectionDescriptor(ordinary[wire.HeaderSize:])
+		if err != nil {
+			t.Fatal(err)
+		}
+		limits := wire.DefaultVerifyLimits(wire.WithStrictCompactRoot(), wire.WithRequireChecksum(checksum), wire.WithMaxRecordsTotal(1))
+		var encoder SampleEncoder
+		scratch := bytes.Repeat([]byte{0xfd}, 3+len(ordinary))
+		output, err := encoder.EncodeWithIdentity(scratch[:3], &input, identity, wire.EncodeOptions{
+			CompactRoot: true, Checksum: checksum, Limits: &limits,
+		})
+		if err != nil || &output[0] != &scratch[0] || !bytes.Equal(output[:3], []byte{0xfd, 0xfd, 0xfd}) {
+			t.Fatalf("compact encode did not preserve supplied storage and prefix: %v", err)
+		}
+		frame := output[3:]
+		strictDirectory := wire.DefaultVerifyLimits(wire.WithStrictCanonical(), wire.WithRequireChecksum(checksum))
+		if err := VerifySampleWithIdentity(frame, &strictDirectory, identity); !errors.Is(err, wire.ErrNonCanonical) {
+			t.Fatalf("strict directory reader accepted compact bytes: %v", err)
+		}
+		if err := VerifySampleWithIdentity(ordinary, &limits, identity); !errors.Is(err, wire.ErrNonCanonical) {
+			t.Fatalf("strict compact reader accepted a directory: %v", err)
+		}
+		fresh, err := EncodeSample(nil, &input, wire.WithFingerprintSalt(salt), wire.WithChecksum(checksum), wire.WithCompactRoot(true))
+		if err != nil || !bytes.Equal(fresh, frame) {
+			t.Fatalf("compact option produces different bytes: %v", err)
+		}
+		flags := wire.FlagCompactRoot
+		if checksum {
+			flags |= wire.FlagHasChecksum
+		}
+		compact, err := OpenSampleHeader(frame, &limits)
+		if err != nil || compact.Flags != flags || compact.SectionCount != 0 ||
+			compact.TotalByteLength != uint32(len(frame)) || compact.RootSectionID != RootSampleSectionID ||
+			compact.SchemaFingerprint != header.SchemaFingerprint || compact.SchemaCompatibilityID != header.SchemaCompatibilityID {
+			t.Fatalf("compact header = %+v, error %v", compact, err)
+		}
+		if len(frame) != wire.HeaderSize+int(descriptor.RecordStride) || len(ordinary)-len(frame) != 16 ||
+			!bytes.Equal(frame[wire.HeaderSize:], ordinary[descriptor.ByteOffset:]) {
+			t.Fatalf("compact root payload differs from the ordinary root: %d and %d bytes", len(frame), len(ordinary))
+		}
+		if _, err := OpenSample(frame, &limits); !errors.Is(err, wire.ErrSchemaMismatch) {
+			t.Fatalf("unsalted open of salted compact frame: %v", err)
+		}
+		view, err := OpenSampleWithIdentity(frame, &limits, identity)
+		if err != nil || !reflect.DeepEqual(view.Decode(), input) {
+			t.Fatalf("full compact view: %v", err)
+		}
+		trusted, err := OpenSampleTrusted(frame)
+		if err != nil || trusted.ID() != input.ID || trusted.Mode() != input.Mode || trusted.Active() != input.Active {
+			t.Fatalf("trusted compact view: %v", err)
+		}
+		if allocations := testing.AllocsPerRun(10, func() {
+			_, _ = OpenSampleWithIdentity(frame, &limits, identity)
+			_, _ = OpenSampleTrusted(frame)
+		}); allocations != 0 {
+			t.Fatalf("full and trusted compact open allocated %g times", allocations)
+		}
+		directory, err := OpenSampleDirectoryWithIdentity(frame, &limits, identity)
+		if err != nil {
+			t.Fatal(err)
+		}
+		section, err := directory.Section(RootSampleSectionID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		direct, err := OpenSampleSectionWithIdentity(frame, RootSampleSectionID, &limits, identity)
+		if err != nil || direct.Count() != 1 || direct.Kind() != wire.SectionKindRecordTable ||
+			direct.Stride() != descriptor.RecordStride || !bytes.Equal(section.Bytes(), direct.Bytes()) {
+			t.Fatalf("compact section metadata: count %d, stride %d, error %v", direct.Count(), direct.Stride(), err)
+		}
+		record, ok := section.SampleAt(0)
+		if !ok {
+			t.Fatal("compact section has no root record")
+		}
+		if id := record.ID(); id != input.ID {
+			t.Fatalf("partial root ID = %d", id)
+		}
+		raw, ok := section.RecordBytesAt(0)
+		if !ok || &raw[0] != &frame[wire.HeaderSize] || cap(raw) != len(raw) {
+			t.Fatal("compact section did not borrow exactly the root bytes")
+		}
+		if _, err := directory.Section(RootSeriesSectionID); !errors.Is(err, wire.ErrInvalidDirectory) {
+			t.Fatalf("absent compact section: %v", err)
+		}
+		cloned, err := OpenSampleCloneWithIdentity(frame, &limits, identity)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if checksum {
+			frame[wire.HeaderSize] ^= 1
+			diagnostic, err := VerifySampleDetailed(frame, &limits)
+			if !errors.Is(err, wire.ErrChecksumMismatch) || diagnostic.Phase != wire.PhaseChecksum {
+				t.Fatalf("compact checksum corruption: %+v, %v", diagnostic, err)
+			}
+		}
+		clear(frame)
+		if !reflect.DeepEqual(cloned.Decode(), input) {
+			t.Fatal("cloned compact view still borrows the input")
+		}
+	}
+}
+
+func TestCompactRootRejectsMalformed(t *testing.T) {
+	input := Sample{ID: 42, Mode: ModeOn}
+	frame, err := EncodeSample(nil, &input, wire.WithCompactRoot(true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	strict := wire.DefaultVerifyLimits(wire.WithStrictCompactRoot())
+	input.Mode = ModeOff
+	other, err := EncodeSample(nil, &input, wire.WithCompactRoot(true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	modeOffset := wire.HeaderSize
+	for modeOffset < len(frame) && frame[modeOffset] == other[modeOffset] {
+		modeOffset++
+	}
+	if modeOffset == len(frame) {
+		t.Fatal("encoded enum values have the same root bytes")
+	}
+	other[modeOffset] = 255
+	diagnostic, err := VerifySampleDetailed(other, &strict)
+	if !errors.Is(err, wire.ErrInvalidValue) || diagnostic.Phase != wire.PhaseRecords ||
+		diagnostic.SectionID != RootSampleSectionID || diagnostic.ByteOffset != uint64(modeOffset) {
+		t.Fatalf("compact enum diagnostic: %+v, %v", diagnostic, err)
+	}
+	for _, options := range [][]wire.VerifyOption{
+		{wire.WithMaxBytes(uint64(len(frame)-1))},
+		{wire.WithMaxRecordStride(1)},
+	} {
+		limits := wire.DefaultVerifyLimits(options...)
+		if err := VerifySample(frame, &limits); !errors.Is(err, wire.ErrLimitExceeded) {
+			t.Fatalf("compact verify limit: %v", err)
+		}
+		if _, err := OpenSampleDirectory(frame, &limits); !errors.Is(err, wire.ErrLimitExceeded) {
+			t.Fatalf("compact directory limit: %v", err)
+		}
+		_, err := EncodeSample(nil, &input, wire.WithCompactRoot(true), wire.WithEncodeLimits(limits))
+		if !errors.Is(err, wire.ErrLimitExceeded) {
+			t.Fatalf("compact encode limit: %v", err)
+		}
+	}
+	// Sections and root ID are adjacent 16-bit fields in the fixed header.
+	const totalLengthOffset = 8
+	const countOffset = 12
+	const rootIDOffset = 14
+	missingRecord := bytes.Clone(frame[:wire.HeaderSize])
+	binary.LittleEndian.PutUint32(missingRecord[totalLengthOffset:], uint32(len(missingRecord)))
+	wrongRoot := bytes.Clone(frame)
+	binary.LittleEndian.PutUint16(wrongRoot[rootIDOffset:], RootSeriesSectionID)
+	extraSection := bytes.Clone(frame)
+	binary.LittleEndian.PutUint16(extraSection[countOffset:], 1)
+	for _, corrupt := range [][]byte{missingRecord, wrongRoot, extraSection, frame[:len(frame)-1]} {
+		if _, err := OpenSample(corrupt, &strict); err == nil {
+			t.Fatal("verified opener accepted malformed compact structure")
+		}
+		if _, err := OpenSampleDirectory(corrupt, &strict); err == nil {
+			t.Fatal("partial directory accepted malformed compact structure")
+		}
+		if _, err := OpenSampleTrusted(corrupt); err == nil {
+			t.Fatal("trusted opener accepted malformed compact structure")
+		}
+	}
+}
+
+func TestVariableRootKeepsDirectory(t *testing.T) {
+	for _, value := range []Series{{}, {Label: "ordinary", Values: []uint32{7, 8}}} {
+		ordinary, err := EncodeSeries(nil, &value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		frame, err := EncodeSeriesWithOptions(nil, &value, wire.EncodeOptions{CompactRoot: true})
+		if err != nil || !bytes.Equal(frame, ordinary) {
+			t.Fatalf("variable root did not fall back to identical ordinary bytes: %v", err)
+		}
+		header, err := wire.ParseHeader(frame)
+		if err != nil || header.SectionCount == 0 || header.Flags&wire.FlagCompactRoot != 0 {
+			t.Fatalf("variable root header = %+v, error %v", header, err)
+		}
+	}
+}
+
+func TestShortHeaderAndCompactRoot(t *testing.T) {
+	input := Sample{ID: 99, Score: new(uint32(7)), Mode: ModeOn, Active: true}
+	salt := []byte("short-header")
+	identity := NewSampleIdentity(salt)
+
+	ordinary, err := EncodeSample(nil, &input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	descriptor, err := wire.ParseSectionDescriptor(ordinary[wire.HeaderSize:])
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := EncodeSample(nil, &input, wire.WithShortHeader(true), wire.WithChecksum(true)); !errors.Is(err, wire.ErrUnsupportedFlags) {
+		t.Fatalf("short header with checksum on fixed root gave %v, want ErrUnsupportedFlags", err)
+	}
+	if _, err := EncodeSeries(nil, &Series{Label: "short"}, wire.WithShortHeader(true), wire.WithChecksum(true)); !errors.Is(err, wire.ErrUnsupportedFlags) {
+		t.Fatalf("short header with checksum on variable root gave %v, want ErrUnsupportedFlags", err)
+	}
+
+	for _, compact := range []bool{false, true} {
+		for _, salted := range []bool{false, true} {
+			options := []wire.EncodeOption{wire.WithShortHeader(true), wire.WithCompactRoot(compact)}
+			if salted {
+				options = append(options, wire.WithFingerprintSalt(salt))
+			}
+			frame, err := EncodeSample(nil, &input, options...)
+			if err != nil {
+				t.Fatalf("compact=%t salted=%t encode: %v", compact, salted, err)
+			}
+			wantLen := wire.ShortHeaderSize + wire.SectionDescriptorSize + int(descriptor.RecordStride)
+			wantFlags := wire.FlagShortHeader
+			if compact {
+				wantLen = wire.ShortHeaderSize + int(descriptor.RecordStride)
+				wantFlags |= wire.FlagCompactRoot
+			}
+			if len(frame) != wantLen {
+				t.Fatalf("compact=%t salted=%t length = %d, want %d", compact, salted, len(frame), wantLen)
+			}
+			header, err := wire.ParseHeader(frame)
+			if err != nil || header.Flags != wantFlags || header.RootSectionID != RootSampleSectionID {
+				t.Fatalf("compact=%t salted=%t header = %+v, err = %v", compact, salted, header, err)
+			}
+
+			strictDefault := wire.DefaultVerifyLimits(wire.WithStrictCanonical())
+			strictShort := wire.DefaultVerifyLimits(wire.WithStrictShortHeader())
+			if compact {
+				strictShort = wire.DefaultVerifyLimits(wire.WithStrictShortHeader(), wire.WithStrictCompactRoot())
+			}
+			requireFP := wire.DefaultVerifyLimits(wire.WithRequireFingerprint())
+
+			verify := func(buf []byte, limits *wire.VerifyLimits) error {
+				if salted {
+					return VerifySampleWithIdentity(buf, limits, identity)
+				}
+				return VerifySample(buf, limits)
+			}
+			openView := func(buf []byte, limits *wire.VerifyLimits) (SampleView, error) {
+				if salted {
+					return OpenSampleWithIdentity(buf, limits, identity)
+				}
+				return OpenSample(buf, limits)
+			}
+
+			if err := verify(frame, &strictDefault); !errors.Is(err, wire.ErrNonCanonical) {
+				t.Fatalf("compact=%t salted=%t strict without WithStrictShortHeader gave %v", compact, salted, err)
+			}
+			if err := verify(frame, &requireFP); !errors.Is(err, wire.ErrSchemaMismatch) {
+				t.Fatalf("compact=%t salted=%t RequireFingerprint gave %v", compact, salted, err)
+			}
+			if err := verify(frame, &strictShort); err != nil {
+				t.Fatalf("compact=%t salted=%t strict short verify gave %v", compact, salted, err)
+			}
+			view, err := openView(frame, &strictShort)
+			if err != nil || !reflect.DeepEqual(view.Decode(), input) {
+				t.Fatalf("compact=%t salted=%t open/decode: %v", compact, salted, err)
+			}
+			var decoder SampleDecoder
+			var decoded Sample
+			view.DecodeInto(&decoded, &decoder)
+			if !reflect.DeepEqual(decoded, input) {
+				t.Fatalf("compact=%t salted=%t DecodeInto mismatch: %+v", compact, salted, decoded)
+			}
+			trusted, err := OpenSampleTrusted(frame)
+			if err != nil || trusted.ID() != input.ID || trusted.Mode() != input.Mode || trusted.Active() != input.Active {
+				t.Fatalf("compact=%t salted=%t trusted view: %v", compact, salted, err)
+			}
+			if salted {
+				dir, err := OpenSampleDirectoryWithIdentity(frame, &strictShort, identity)
+				if err != nil {
+					t.Fatalf("compact=%t salted directory: %v", compact, err)
+				}
+				sec, err := dir.Section(RootSampleSectionID)
+				if err != nil || sec.Count() != 1 {
+					t.Fatalf("compact=%t salted section: %v", compact, err)
+				}
+			} else {
+				sec, err := OpenSampleSection(frame, RootSampleSectionID, &strictShort)
+				if err != nil || sec.Count() != 1 {
+					t.Fatalf("compact=%t unsalted section: %v", compact, err)
+				}
+			}
+
+			badFlags := bytes.Clone(frame)
+			binary.LittleEndian.PutUint16(badFlags[6:8], wantFlags|wire.FlagHasChecksum)
+			if err := verify(badFlags, nil); !errors.Is(err, wire.ErrUnsupportedFlags) {
+				t.Fatalf("compact=%t salted=%t crafted short+checksum gave %v", compact, salted, err)
+			}
+		}
+	}
+
+	series := Series{Label: "short-var", Values: []uint32{1, 2, 3}}
+	varFrame, err := EncodeSeries(nil, &series, wire.WithShortHeader(true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	strictShort := wire.DefaultVerifyLimits(wire.WithStrictShortHeader())
+	strictFull := wire.DefaultVerifyLimits(wire.WithStrictCanonical())
+	requireFP := wire.DefaultVerifyLimits(wire.WithRequireFingerprint())
+	if err := VerifySeries(varFrame, &strictFull); !errors.Is(err, wire.ErrNonCanonical) {
+		t.Fatalf("variable short frame accepted without WithStrictShortHeader: %v", err)
+	}
+	if err := VerifySeries(varFrame, &requireFP); !errors.Is(err, wire.ErrSchemaMismatch) {
+		t.Fatalf("variable short frame accepted with RequireFingerprint: %v", err)
+	}
+	seriesView, err := OpenSeries(varFrame, &strictShort)
+	if err != nil || !reflect.DeepEqual(seriesView.Decode(), series) {
+		t.Fatalf("variable short frame open/decode: %v", err)
+	}
+}

@@ -1,0 +1,1117 @@
+// Copyright 2026 PolitePixels Limited
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package benchsuite_test
+
+import (
+	"fmt"
+
+	"pwkbenchconsumer/artefactmeta_pwk"
+	"pwkbenchconsumer/ast_pwk"
+	"pwkbenchconsumer/bytecode_pwk"
+	"pwkbenchconsumer/i18n_pwk"
+	"pwkbenchconsumer/replay_pwk"
+	"pwkbenchconsumer/searchindex_pwk"
+	"pwkbenchconsumer/telemetry_pwk"
+	"pwkbenchconsumer/typedata_pwk"
+)
+
+// buildLargeBytecodeFixture extends the bytecode fixture with large source maps.
+//
+// Takes mapCount (int) which sets how many maps of 4096 positions to add.
+//
+// Returns *bytecode_pwk.CompiledFileSet which holds the expanded fixture.
+func buildLargeBytecodeFixture(mapCount int) *bytecode_pwk.CompiledFileSet {
+	fixture := buildBytecodeFixture()
+	for index := range mapCount {
+		positions := make([]bytecode_pwk.SourcePosition, 4096)
+		for position := range positions {
+			positions[position] = bytecode_pwk.SourcePosition{Line: int32(position), Column: int16(index), FileID: uint16(index % 8)}
+		}
+		fixture.SourceMaps = append(fixture.SourceMaps, bytecode_pwk.FunctionSourceMap{
+			Positions:    positions,
+			InlineFrames: []bytecode_pwk.InlineFrameEntry{{Function: int32(index), Parent: -1, Call: positions[0]}},
+			Epilogue:     positions[len(positions)-1],
+		})
+	}
+	return fixture
+}
+
+func buildBytecodeFixture() *bytecode_pwk.CompiledFileSet {
+	intType := &bytecode_pwk.TypeDescriptor{
+		Kind:        bytecode_pwk.TypeDescKindBasic,
+		Name:        "int64",
+		PackagePath: "builtin",
+		PackageName: "builtin",
+		BasicKind:   2,
+	}
+	strType := &bytecode_pwk.TypeDescriptor{
+		Kind:        bytecode_pwk.TypeDescKindBasic,
+		Name:        "string",
+		PackagePath: "builtin",
+		PackageName: "builtin",
+		BasicKind:   3,
+	}
+	boolType := &bytecode_pwk.TypeDescriptor{
+		Kind:        bytecode_pwk.TypeDescKindBasic,
+		Name:        "bool",
+		PackagePath: "builtin",
+		PackageName: "builtin",
+		BasicKind:   1,
+	}
+
+	types := make([]*bytecode_pwk.TypeDescriptor, 0, 48)
+	types = append(types, intType, strType, boolType)
+	for index := range 20 {
+		pointer := &bytecode_pwk.TypeDescriptor{
+			Kind:        bytecode_pwk.TypeDescKindPointer,
+			Name:        fmt.Sprintf("*Record%02d", index),
+			PackagePath: "example.com/app/model",
+			PackageName: "model",
+			Element:     types[index%3],
+		}
+		slice := &bytecode_pwk.TypeDescriptor{
+			Kind:        bytecode_pwk.TypeDescKindSlice,
+			Name:        fmt.Sprintf("[]Record%02d", index),
+			PackagePath: "example.com/app/model",
+			PackageName: "model",
+			Element:     pointer,
+		}
+		fnType := &bytecode_pwk.TypeDescriptor{
+			Kind:        bytecode_pwk.TypeDescKindFunction,
+			Name:        fmt.Sprintf("func_%02d", index),
+			PackagePath: "example.com/app/handlers",
+			PackageName: "handlers",
+			Params:      []*bytecode_pwk.TypeDescriptor{pointer, strType, intType},
+			Results:     []*bytecode_pwk.TypeDescriptor{slice, boolType},
+			Fields: []bytecode_pwk.TypeDescField{
+				{
+					Name:           fmt.Sprintf("field_%02d", index),
+					Tag:            fmt.Sprintf("json:\"field_%02d\"", index),
+					PackagePath:    "example.com/app/model",
+					TypeDescriptor: pointer,
+				},
+			},
+		}
+		types = append(types, pointer, slice, fnType)
+	}
+
+	makeFunction := func(name string, index int, children []bytecode_pwk.CompiledFunction) bytecode_pwk.CompiledFunction {
+		body := make([]bytecode_pwk.Instruction, 64)
+		for pos := range body {
+			body[pos] = bytecode_pwk.Instruction{
+				Opcode: uint8((pos + index) & 0x3F),
+				A:      uint8(pos & 0x0F),
+				B:      uint8((pos * 3) & 0x0F),
+				C:      uint8((pos * 7) & 0x0F),
+			}
+		}
+		stringsList := make([]string, 8)
+		for pos := range stringsList {
+			stringsList[pos] = fmt.Sprintf("const/%s/item_%02d", name, pos)
+		}
+		callSites := make([]bytecode_pwk.CallSite, 4)
+		for pos := range callSites {
+			callSites[pos] = bytecode_pwk.CallSite{
+				FunctionIndex: uint16((index + pos) % 24),
+				Arguments: []bytecode_pwk.VarLocation{
+					{Register: uint8(pos), Kind: bytecode_pwk.RegisterKindInt, OriginalKind: bytecode_pwk.RegisterKindInt},
+					{Register: uint8(pos + 1), Kind: bytecode_pwk.RegisterKindString, OriginalKind: bytecode_pwk.RegisterKindString},
+				},
+				Returns: []bytecode_pwk.VarLocation{
+					{Register: 0, Kind: bytecode_pwk.RegisterKindGeneral, OriginalKind: bytecode_pwk.RegisterKindGeneral},
+				},
+				ArgumentStaticTypeNames:   []string{"int64", "string"},
+				ArgumentStaticTypeStrings: []string{"builtin.int64", "builtin.string"},
+				LinkedTypeArgs:            []*bytecode_pwk.TypeDescriptor{types[(index+pos)%len(types)]},
+				InterfaceTargetMethods:    []string{"Render", "Validate"},
+			}
+		}
+		upvalues := make([]bytecode_pwk.UpvalueDescriptor, 4)
+		for pos := range upvalues {
+			upvalues[pos] = bytecode_pwk.UpvalueDescriptor{
+				Index:        uint8(pos),
+				Kind:         bytecode_pwk.RegisterKind(pos % 5),
+				IsLocal:      pos%2 == 0,
+				OriginalKind: bytecode_pwk.RegisterKind(pos % 5),
+			}
+		}
+		return bytecode_pwk.CompiledFunction{
+			Name:                    name,
+			SourceFile:              fmt.Sprintf("internal/app/file_%02d.go", index%8),
+			RuntimeName:             "example.com/app." + name,
+			RegisterCounts:          []uint32{8, 4, 6, 4, 2, 2, 1},
+			ParameterKinds:          []bytecode_pwk.RegisterKind{bytecode_pwk.RegisterKindInt, bytecode_pwk.RegisterKindString},
+			ResultKinds:             []bytecode_pwk.RegisterKind{bytecode_pwk.RegisterKindGeneral},
+			Body:                    body,
+			BoolConstants:           []bool{false, true, true, false},
+			IntConstants:            []int64{0, 1, 42, int64(index * 100)},
+			FloatConstants:          []float64{0.5, 1.25, 3.14159, float64(index)},
+			UintConstants:           []uint64{1, 10, 100, uint64(index + 1)},
+			ComplexConstants:        []bytecode_pwk.ComplexValue{{Real: 1.0, Imaginary: -2.5}},
+			StringConstants:         stringsList,
+			TypeTableDescriptors:    types[(index*3)%len(types) : min((index*3)%len(types)+4, len(types))],
+			TypeNames:               []bytecode_pwk.TypeNameEntry{{Name: fmt.Sprintf("T%02d", index), TypeDescriptor: types[index%len(types)]}},
+			CallSites:               callSites,
+			UpvalueDescriptors:      upvalues,
+			Functions:               children,
+			MethodTable:             map[string]bytecode_pwk.MethodTableValue{"Render": {FunctionIndex: uint16(index), SignatureShape: "(ctx)error"}, "String": {FunctionIndex: uint16(index + 1), SignatureShape: "()string"}},
+			SignatureTypeDescriptor: types[len(types)-1],
+			SiteCount:               4,
+			IntrinsicSymbols:        []string{"fmt.Sprintf", "strings.Builder"},
+		}
+	}
+
+	leaves := make([]bytecode_pwk.CompiledFunction, 18)
+	for index := range leaves {
+		leaves[index] = makeFunction(fmt.Sprintf("leaf_%02d", index), index+7, nil)
+	}
+	mid := make([]bytecode_pwk.CompiledFunction, 6)
+	for index := range mid {
+		mid[index] = makeFunction(fmt.Sprintf("mid_%02d", index), index+1, leaves[index*3:(index+1)*3])
+	}
+	rootFn := makeFunction("main", 0, mid)
+
+	sourceMaps := make([]bytecode_pwk.FunctionSourceMap, 12)
+	for index := range sourceMaps {
+		positions := make([]bytecode_pwk.SourcePosition, 64)
+		for pos := range positions {
+			positions[pos] = bytecode_pwk.SourcePosition{
+				Line:   int32(10 + pos),
+				Column: int16(4 + pos%40),
+				FileID: uint16(index % 8),
+			}
+		}
+		sourceMaps[index] = bytecode_pwk.FunctionSourceMap{
+			Positions: positions,
+			InlineFrames: []bytecode_pwk.InlineFrameEntry{
+				{Function: int32(index), Parent: -1, Call: positions[0]},
+			},
+			Epilogue: positions[len(positions)-1],
+		}
+	}
+
+	return &bytecode_pwk.CompiledFileSet{
+		Root: &rootFn,
+		Entrypoints: map[string]uint16{
+			"Home":    0,
+			"Article": 1,
+			"Search":  2,
+			"Archive": 3,
+		},
+		InitialisationFunctions: []uint16{0, 1, 2},
+		SlotAllocation: bytecode_pwk.SlotAllocation{
+			IntCount:     16,
+			FloatCount:   8,
+			StringCount:  12,
+			BoolCount:    4,
+			UintCount:    4,
+			ComplexCount: 2,
+			GeneralCount: 8,
+		},
+		PackageVariables: []bytecode_pwk.PackageVariableEntry{
+			{Name: "defaultConfig", PackagePath: "example.com/app", TypeDescriptor: types[3], RegisterKind: bytecode_pwk.RegisterKindGeneral, RelativeSlot: 0},
+			{Name: "versionTag", PackagePath: "example.com/app", TypeDescriptor: strType, RegisterKind: bytecode_pwk.RegisterKindString, RelativeSlot: 1},
+		},
+		NamedInterfaces: []bytecode_pwk.NamedInterfaceEntry{
+			{PackagePath: "io", Name: "Writer", PackageName: "io", Methods: []string{"Write([]byte)(int,error)"}},
+		},
+		SourceFiles: []string{
+			"internal/app/file_00.go",
+			"internal/app/file_01.go",
+			"internal/app/file_02.go",
+			"internal/app/file_03.go",
+			"internal/app/file_04.go",
+			"internal/app/file_05.go",
+			"internal/app/file_06.go",
+			"internal/app/file_07.go",
+		},
+		SourceMaps: sourceMaps,
+	}
+}
+
+func buildSearchIndexFixture(termCount, postingsPerTerm int) *searchindex_pwk.SearchIndex {
+	terms := make([]searchindex_pwk.Term, termCount)
+	for index := range termCount {
+		postings := make([]searchindex_pwk.Posting, postingsPerTerm)
+		for pos := range postingsPerTerm {
+			postings[pos] = searchindex_pwk.Posting{
+				DocumentID:    uint32((index*7 + pos*13) % 4096),
+				TermFrequency: uint16(1 + (pos % 12)),
+				FieldID:       uint8(pos % 4),
+			}
+		}
+		terms[index] = searchindex_pwk.Term{
+			Text:                     fmt.Sprintf("term_%06d", index),
+			Original:                 fmt.Sprintf("Term_%06d", index),
+			Phonetic:                 fmt.Sprintf("P%04d", index%1024),
+			Postings:                 postings,
+			InverseDocumentFrequency: float32(1.0 + float64(index%100)*0.05),
+		}
+	}
+
+	docCount := min(termCount, 512)
+	documents := make([]searchindex_pwk.DocumentMetadata, docCount)
+	for index := range docCount {
+		documents[index] = searchindex_pwk.DocumentMetadata{
+			DocumentID:         uint32(index),
+			FieldLength:        uint32(120 + (index % 300)),
+			FieldLengthsPacked: uint32(index * 17),
+			Route:              fmt.Sprintf("/docs/section-%02d/article-%04d", index%16, index),
+		}
+	}
+
+	phoneticCount := min(termCount/4, 256)
+	phonetics := make([]searchindex_pwk.PhoneticMapping, phoneticCount)
+	for index := range phoneticCount {
+		phonetics[index] = searchindex_pwk.PhoneticMapping{
+			Code:        fmt.Sprintf("P%04d", index),
+			TermIndices: []uint32{uint32(index), uint32(index + 1), uint32(index + 2)},
+		}
+	}
+
+	return &searchindex_pwk.SearchIndex{
+		Mode:               searchindex_pwk.SearchModeSmart,
+		Terms:              terms,
+		Documents:          documents,
+		PhoneticMap:        phonetics,
+		TotalDocuments:     uint32(docCount),
+		AverageFieldLength: 214.5,
+		VocabularySize:     uint32(termCount),
+		CollectionName:     "docs-en-gb",
+		Language:           "en-GB",
+		Version:            1,
+		Params: &searchindex_pwk.IndexParams{
+			BM25K1:           1.2,
+			BM25B:            0.75,
+			MinTokenLength:   2,
+			MaxTokenLength:   50,
+			StopWordsEnabled: true,
+			FieldWeights:     []float32{2.0, 1.5, 1.0, 0.5},
+		},
+	}
+}
+
+func buildSearchIndexStringSlabFixture(uniqueStrings int) *searchindex_pwk.SearchIndex {
+	terms := make([]searchindex_pwk.Term, uniqueStrings)
+	for index := range uniqueStrings {
+		terms[index] = searchindex_pwk.Term{
+			Text:                     fmt.Sprintf("vocab_%07d", index),
+			InverseDocumentFrequency: 1.5,
+		}
+	}
+	return &searchindex_pwk.SearchIndex{
+		Mode:           searchindex_pwk.SearchModeFast,
+		Terms:          terms,
+		TotalDocuments: 1,
+		VocabularySize: uint32(uniqueStrings),
+		CollectionName: "vocab-scale",
+		Language:       "en-GB",
+		Version:        1,
+	}
+}
+
+func buildTelemetryFixture(scale int) *telemetry_pwk.TelemetryBatch {
+	analytics := make([]telemetry_pwk.AnalyticsEvent, scale*4)
+	for index := range analytics {
+		analytics[index] = telemetry_pwk.AnalyticsEvent{
+			Kind:           "pageview",
+			TimestampMs:    1765334400000 + int64(index*10),
+			Hostname:       "docs.example.com",
+			URL:            fmt.Sprintf("https://docs.example.com/guide/page-%03d", index%64),
+			Path:           fmt.Sprintf("/guide/page-%03d", index%64),
+			MatchedPattern: "/guide/:slug",
+			Method:         "GET",
+			StatusCode:     200,
+			DurationMs:     int64(4 + index%45),
+			Referrer:       "https://example.com/",
+			UserAgent:      "Mozilla/5.0 (X11; Linux x86_64)",
+			ClientIP:       fmt.Sprintf("10.0.%d.%d", (index/256)%256, index%256),
+			Locale:         "en-GB",
+			UserID:         fmt.Sprintf("usr_%05d", index%128),
+			Properties: []telemetry_pwk.KV{
+				{Key: "theme", Value: "dark"},
+				{Key: "plan", Value: "pro"},
+				{Key: "route", Value: fmt.Sprintf("r%02d", index%16)},
+			},
+		}
+	}
+
+	logs := make([]telemetry_pwk.LogLine, scale*8)
+	for index := range logs {
+		logs[index] = telemetry_pwk.LogLine{
+			TimestampMs: 1765334400000 + int64(index*5),
+			Level:       "INFO",
+			Logger:      "http.router",
+			Message:     fmt.Sprintf("handled request %05d in worker pool", index),
+			TraceID:     fmt.Sprintf("tr-%016x", index),
+			SpanID:      fmt.Sprintf("sp-%08x", index),
+			Fields: []telemetry_pwk.KV{
+				{Key: "status", Value: "200"},
+				{Key: "worker", Value: fmt.Sprintf("w%02d", index%16)},
+			},
+		}
+	}
+
+	spans := make([]telemetry_pwk.Span, scale*4)
+	for index := range spans {
+		spans[index] = telemetry_pwk.Span{
+			TraceID:    fmt.Sprintf("tr-%016x", index),
+			SpanID:     fmt.Sprintf("sp-%08x", index),
+			ParentID:   fmt.Sprintf("sp-%08x", index/2),
+			Service:    "edge",
+			Operation:  "template.render",
+			Kind:       "INTERNAL",
+			StartMs:    1765334400000 + int64(index*3),
+			DurationUs: int64(150 + index%900),
+			Status:     "OK",
+			Attributes: []telemetry_pwk.KV{
+				{Key: "cache", Value: "hit"},
+				{Key: "template", Value: fmt.Sprintf("tpl_%02d", index%32)},
+			},
+		}
+	}
+
+	metrics := make([]telemetry_pwk.MetricPoint, scale*8)
+	for index := range metrics {
+		metrics[index] = telemetry_pwk.MetricPoint{
+			Name:        fmt.Sprintf("http_request_duration_ms_%02d", index%16),
+			Kind:        "histogram",
+			TimestampMs: 1765334400000 + int64(index*1000),
+			Value:       float64(12+index%80) * 0.25,
+			Unit:        "ms",
+			Labels: []telemetry_pwk.KV{
+				{Key: "region", Value: "eu-west-2"},
+				{Key: "method", Value: "GET"},
+			},
+		}
+	}
+
+	blobCount := max(scale/8, 1)
+	profiles := make([]telemetry_pwk.ProfileMeta, blobCount)
+	for index := range profiles {
+		blob := make([]byte, 2048)
+		for pos := range blob {
+			blob[pos] = byte((index*13 + pos*7) & 0xFF)
+		}
+		profiles[index] = telemetry_pwk.ProfileMeta{
+			ProfileType:     "cpu",
+			TimestampMs:     1765334400000,
+			Reason:          "periodic",
+			SizeBytes:       int64(len(blob)),
+			ContentEncoding: "gzip",
+			BlobRef:         fmt.Sprintf("prof_%03d", index),
+			Blob:            blob,
+		}
+	}
+
+	return &telemetry_pwk.TelemetryBatch{
+		SiteID:         "site-main",
+		APIKey:         "pk_live_benchmark_key_0001",
+		Source:         "api-server",
+		SentAtMs:       1765334400000,
+		Seq:            42,
+		Analytics:      analytics,
+		Logs:           logs,
+		Spans:          spans,
+		Metrics:        metrics,
+		Profiles:       profiles,
+		InstanceID:     "inst-eu-west-2a-01",
+		Hostname:       "edge-01.example.internal",
+		ServiceName:    "edge",
+		ServiceVersion: "2.4.0",
+		Environment:    "production",
+		Region:         "eu-west-2",
+		StartedAtMs:    1765300000000,
+		PID:            12345,
+	}
+}
+
+func buildTemplateASTFixture() *ast_pwk.TemplateAST {
+	sharedType := &ast_pwk.ResolvedTypeInfo{
+		TypeExprString:       "string",
+		UnderlyingTypeString: "string",
+		CanonicalTypeString:  "string",
+		PackageAlias:         "builtin",
+	}
+
+	leafIdentifier := &ast_pwk.ExpressionNode{
+		Payload:      ast_pwk.ExpressionPayloadIdentifier{Value: &ast_pwk.Identifier{Name: "item", SourceLength: 4}},
+		SourceLength: 4,
+	}
+	leafStr := &ast_pwk.ExpressionNode{
+		Payload:      ast_pwk.ExpressionPayloadStringLiteral{Value: &ast_pwk.StringLiteral{Value: "hello"}},
+		SourceLength: 7,
+	}
+	leafInt := &ast_pwk.ExpressionNode{
+		Payload:      ast_pwk.ExpressionPayloadIntegerLiteral{Value: &ast_pwk.IntegerLiteral{Value: 42}},
+		SourceLength: 2,
+	}
+	leafFloat := &ast_pwk.ExpressionNode{
+		Payload:      ast_pwk.ExpressionPayloadFloatLiteral{Value: &ast_pwk.FloatLiteral{Value: 3.5}},
+		SourceLength: 3,
+	}
+	leafBool := &ast_pwk.ExpressionNode{
+		Payload:      ast_pwk.ExpressionPayloadBooleanLiteral{Value: &ast_pwk.BooleanLiteral{Value: true}},
+		SourceLength: 4,
+	}
+	leafNil := &ast_pwk.ExpressionNode{
+		Payload:      ast_pwk.ExpressionPayloadNilLiteral{Value: &ast_pwk.NilLiteral{}},
+		SourceLength: 3,
+	}
+	leafDecimal := &ast_pwk.ExpressionNode{
+		Payload:      ast_pwk.ExpressionPayloadDecimalLiteral{Value: &ast_pwk.DecimalLiteral{Value: "19.99"}},
+		SourceLength: 5,
+	}
+	leafDateTime := &ast_pwk.ExpressionNode{
+		Payload:      ast_pwk.ExpressionPayloadDateTimeLiteral{Value: &ast_pwk.DateTimeLiteral{Value: "2026-12-10T00:00:00Z"}},
+		SourceLength: 20,
+	}
+	leafDate := &ast_pwk.ExpressionNode{
+		Payload:      ast_pwk.ExpressionPayloadDateLiteral{Value: &ast_pwk.DateLiteral{Value: "2026-12-10"}},
+		SourceLength: 10,
+	}
+	leafTime := &ast_pwk.ExpressionNode{
+		Payload:      ast_pwk.ExpressionPayloadTimeLiteral{Value: &ast_pwk.TimeLiteral{Value: "12:30:00"}},
+		SourceLength: 8,
+	}
+	leafDuration := &ast_pwk.ExpressionNode{
+		Payload:      ast_pwk.ExpressionPayloadDurationLiteral{Value: &ast_pwk.DurationLiteral{Value: "5m"}},
+		SourceLength: 2,
+	}
+	leafRune := &ast_pwk.ExpressionNode{
+		Payload:      ast_pwk.ExpressionPayloadRuneLiteral{Value: &ast_pwk.RuneLiteral{Value: 'a'}},
+		SourceLength: 3,
+	}
+	leafBigInt := &ast_pwk.ExpressionNode{
+		Payload:      ast_pwk.ExpressionPayloadBigIntLiteral{Value: &ast_pwk.BigIntLiteral{Value: "99999999999999999999"}},
+		SourceLength: 20,
+	}
+
+	sharedAnnA := &ast_pwk.GoGeneratorAnnotation{
+		ResolvedType:            sharedType,
+		BaseCodeGenVarName:      new("v_item"),
+		OriginalPackageAlias:    new("app"),
+		OriginalSourcePath:      new("views/page.html"),
+		GeneratedSourcePath:     new("views/page_gen.go"),
+		IsStatic:                false,
+		EffectiveKeyExpression:  leafIdentifier,
+		DynamicAttributeOrigins: map[string]string{"class": "static", "data-id": "expr"},
+	}
+
+	memberExpression := &ast_pwk.ExpressionNode{
+		Payload: ast_pwk.ExpressionPayloadMemberExpr{
+			Value: &ast_pwk.MemberExpr{Base: leafIdentifier, Property: leafStr},
+		},
+		SourceLength:  10,
+		GoAnnotations: sharedAnnA,
+	}
+	indexExpression := &ast_pwk.ExpressionNode{
+		Payload: ast_pwk.ExpressionPayloadIndexExpr{
+			Value: &ast_pwk.IndexExpr{Base: memberExpression, Index: leafInt},
+		},
+		SourceLength: 13,
+	}
+	unaryExpression := &ast_pwk.ExpressionNode{
+		Payload: ast_pwk.ExpressionPayloadUnaryExpr{
+			Value: &ast_pwk.UnaryExpr{Operator: ast_pwk.UnaryOperatorNOT, Right: leafBool},
+		},
+		SourceLength: 5,
+	}
+	binaryExpr := &ast_pwk.ExpressionNode{
+		Payload: ast_pwk.ExpressionPayloadBinaryExpr{
+			Value: &ast_pwk.BinaryExpr{Left: indexExpression, Operator: ast_pwk.BinaryOperatorPLUS, Right: leafFloat},
+		},
+		SourceLength:  18,
+		GoAnnotations: sharedAnnA,
+	}
+	callExpression := &ast_pwk.ExpressionNode{
+		Payload: ast_pwk.ExpressionPayloadCallExpr{
+			Value: &ast_pwk.CallExpr{Callee: memberExpression, Arguments: []*ast_pwk.ExpressionNode{binaryExpr, leafNil, leafDecimal}},
+		},
+		SourceLength: 24,
+	}
+	forInExpression := &ast_pwk.ExpressionNode{
+		Payload: ast_pwk.ExpressionPayloadForInExpr{
+			Value: &ast_pwk.ForInExpr{
+				IndexVariable: &ast_pwk.Identifier{Name: "idx"},
+				ItemVariable:  &ast_pwk.Identifier{Name: "row"},
+				Collection:    memberExpression,
+			},
+		},
+		SourceLength: 16,
+	}
+	arrayLiteral := &ast_pwk.ExpressionNode{
+		Payload: ast_pwk.ExpressionPayloadArrayLiteral{
+			Value: &ast_pwk.ArrayLiteral{Elements: []*ast_pwk.ExpressionNode{leafDateTime, leafDate, leafTime, leafDuration}},
+		},
+		SourceLength: 40,
+	}
+	objectLiteral := &ast_pwk.ExpressionNode{
+		Payload: ast_pwk.ExpressionPayloadObjectLiteral{
+			Value: &ast_pwk.ObjectLiteral{Pairs: map[string]*ast_pwk.ExpressionNode{"a": leafRune, "b": leafBigInt, "c": unaryExpression}},
+		},
+		SourceLength: 32,
+	}
+	ternaryExpression := &ast_pwk.ExpressionNode{
+		Payload: ast_pwk.ExpressionPayloadTernaryExpr{
+			Value: &ast_pwk.TernaryExpr{Condition: unaryExpression, Consequent: callExpression, Alternate: arrayLiteral},
+		},
+		SourceLength: 36,
+	}
+	templateLiteral := &ast_pwk.ExpressionNode{
+		Payload: ast_pwk.ExpressionPayloadTemplateLiteral{
+			Value: &ast_pwk.TemplateLiteral{
+				Parts: []ast_pwk.TemplateLiteralPart{
+					{IsLiteral: true, Literal: "prefix:"},
+					{IsLiteral: false, RawExpression: "ternary", Expression: ternaryExpression},
+				},
+			},
+		},
+		SourceLength: 44,
+	}
+
+	sharedAnnB := &ast_pwk.GoGeneratorAnnotation{
+		ResolvedType:           sharedType,
+		BaseCodeGenVarName:     new("v_out"),
+		EffectiveKeyExpression: objectLiteral,
+	}
+
+	expressionPool := []*ast_pwk.ExpressionNode{
+		leafIdentifier, leafStr, leafInt, leafFloat, leafBool, leafNil,
+		memberExpression, indexExpression, unaryExpression, binaryExpr, callExpression,
+		forInExpression, arrayLiteral, objectLiteral, ternaryExpression, templateLiteral,
+		leafDecimal, leafDateTime, leafDate, leafTime, leafDuration, leafRune, leafBigInt,
+	}
+
+	makeNode := func(index int, children []ast_pwk.TemplateNode) ast_pwk.TemplateNode {
+		expression := expressionPool[index%len(expressionPool)]
+		return ast_pwk.TemplateNode{
+			NodeType: ast_pwk.NodeTypeELEMENT,
+			TagName:  fmt.Sprintf("div_%02d", index%8),
+			Location: ast_pwk.Location{Line: int32(index + 1), Column: 2},
+			Attributes: []ast_pwk.HTMLAttribute{
+				{Name: "class", Value: "card p-4"},
+				{Name: "data-idx", Value: fmt.Sprintf("%d", index)},
+			},
+			DynamicAttributes: []ast_pwk.DynamicAttribute{
+				{Name: "title", RawExpression: "expr", Expression: expression, GoAnnotations: sharedAnnA},
+			},
+			RichText: []ast_pwk.TextPart{
+				{IsLiteral: true, Literal: "Value: "},
+				{IsLiteral: false, RawExpression: "item", Expression: expressionPool[(index+3)%len(expressionPool)], GoAnnotations: sharedAnnB},
+			},
+			Directives: &ast_pwk.NodeDirectives{
+				OnEvents: []ast_pwk.OnEventEntry{
+					{EventName: "click", Handlers: []ast_pwk.Directive{{Type: ast_pwk.DirectiveTypeON, Argument: "click", Expression: expression, ChainID: 1}}},
+					{EventName: "input", Handlers: []ast_pwk.Directive{{Type: ast_pwk.DirectiveTypeON, Argument: "input", Expression: binaryExpr, ChainID: 2}}},
+				},
+				Binds: []ast_pwk.BindEntry{
+					{AttributeName: "aria-label", Directive: &ast_pwk.Directive{Type: ast_pwk.DirectiveTypeBIND, Argument: "aria-label", Expression: expression}},
+					{AttributeName: "href", Directive: &ast_pwk.Directive{Type: ast_pwk.DirectiveTypeBIND, Argument: "href", Expression: memberExpression}},
+				},
+			},
+			Key:           expression,
+			GoAnnotations: sharedAnnB,
+			Children:      children,
+		}
+	}
+
+	roots := make([]ast_pwk.TemplateNode, 8)
+	for outer := range 8 {
+		sub := make([]ast_pwk.TemplateNode, 7)
+		for inner := range 7 {
+			sub[inner] = makeNode(outer*8+inner+1, nil)
+		}
+		roots[outer] = makeNode(outer*8, sub)
+	}
+
+	return &ast_pwk.TemplateAST{
+		RootNodes:         roots,
+		SourcePath:        new("views/dashboard.html"),
+		Tidied:            true,
+		ExpiresAtUnixNano: 1765400000000000000,
+		Metadata:          "v1:benchmark",
+		SourceSize:        16384,
+	}
+}
+
+// templateASTBuilderInputs stores reusable text and caller-owned maps for the tree
+// builder.
+type templateASTBuilderInputs struct {
+	tagNames   []string
+	indexNames []string
+	origins    map[string]string
+	pairs      map[string]*ast_pwk.ExpressionNode
+}
+
+func newTemplateASTBuilderInputs() *templateASTBuilderInputs {
+	inputs := &templateASTBuilderInputs{
+		origins: map[string]string{"class": "static", "data-id": "expr"},
+		pairs:   map[string]*ast_pwk.ExpressionNode{"a": nil, "b": nil, "c": nil},
+	}
+	for index := range 8 {
+		inputs.tagNames = append(inputs.tagNames, fmt.Sprintf("div_%02d", index))
+	}
+	for index := range 64 {
+		inputs.indexNames = append(inputs.indexNames, fmt.Sprintf("%d", index))
+	}
+	return inputs
+}
+
+// buildTemplateASTWithBuilder recreates the tree from buildTemplateASTFixture.
+//
+// Takes builder (*ast_pwk.TemplateASTBuilder) which supplies nodes and slices.
+// Takes inputs (*templateASTBuilderInputs) which supplies text and maps for reuse.
+//
+// Returns *ast_pwk.TemplateAST which borrows builder storage and the input maps.
+func buildTemplateASTWithBuilder(builder *ast_pwk.TemplateASTBuilder, inputs *templateASTBuilderInputs) *ast_pwk.TemplateAST {
+	sharedType := builder.NewResolvedTypeInfo()
+	*sharedType = ast_pwk.ResolvedTypeInfo{
+		TypeExprString:       "string",
+		UnderlyingTypeString: "string",
+		CanonicalTypeString:  "string",
+		PackageAlias:         "builtin",
+	}
+
+	expression := func(payload ast_pwk.ExpressionPayload, sourceLength int32) *ast_pwk.ExpressionNode {
+		node := builder.NewExpressionNode()
+		node.Payload = payload
+		node.SourceLength = sourceLength
+		return node
+	}
+	identifierValue := builder.NewIdentifier()
+	*identifierValue = ast_pwk.Identifier{Name: "item", SourceLength: 4}
+	leafIdentifier := expression(ast_pwk.ExpressionPayloadIdentifier{Value: identifierValue}, 4)
+	stringValue := builder.NewStringLiteral()
+	stringValue.Value = "hello"
+	leafStr := expression(ast_pwk.ExpressionPayloadStringLiteral{Value: stringValue}, 7)
+	integerValue := builder.NewIntegerLiteral()
+	integerValue.Value = 42
+	leafInt := expression(ast_pwk.ExpressionPayloadIntegerLiteral{Value: integerValue}, 2)
+	floatValue := builder.NewFloatLiteral()
+	floatValue.Value = 3.5
+	leafFloat := expression(ast_pwk.ExpressionPayloadFloatLiteral{Value: floatValue}, 3)
+	booleanValue := builder.NewBooleanLiteral()
+	booleanValue.Value = true
+	leafBool := expression(ast_pwk.ExpressionPayloadBooleanLiteral{Value: booleanValue}, 4)
+	leafNil := expression(ast_pwk.ExpressionPayloadNilLiteral{Value: builder.NewNilLiteral()}, 3)
+	decimalValue := builder.NewDecimalLiteral()
+	decimalValue.Value = "19.99"
+	leafDecimal := expression(ast_pwk.ExpressionPayloadDecimalLiteral{Value: decimalValue}, 5)
+	dateTimeValue := builder.NewDateTimeLiteral()
+	dateTimeValue.Value = "2026-12-10T00:00:00Z"
+	leafDateTime := expression(ast_pwk.ExpressionPayloadDateTimeLiteral{Value: dateTimeValue}, 20)
+	dateValue := builder.NewDateLiteral()
+	dateValue.Value = "2026-12-10"
+	leafDate := expression(ast_pwk.ExpressionPayloadDateLiteral{Value: dateValue}, 10)
+	timeValue := builder.NewTimeLiteral()
+	timeValue.Value = "12:30:00"
+	leafTime := expression(ast_pwk.ExpressionPayloadTimeLiteral{Value: timeValue}, 8)
+	durationValue := builder.NewDurationLiteral()
+	durationValue.Value = "5m"
+	leafDuration := expression(ast_pwk.ExpressionPayloadDurationLiteral{Value: durationValue}, 2)
+	runeValue := builder.NewRuneLiteral()
+	runeValue.Value = 'a'
+	leafRune := expression(ast_pwk.ExpressionPayloadRuneLiteral{Value: runeValue}, 3)
+	bigIntValue := builder.NewBigIntLiteral()
+	bigIntValue.Value = "99999999999999999999"
+	leafBigInt := expression(ast_pwk.ExpressionPayloadBigIntLiteral{Value: bigIntValue}, 20)
+
+	text := func(value string) *string {
+		pointer := builder.NewString()
+		*pointer = value
+		return pointer
+	}
+	sharedAnnA := builder.NewGoGeneratorAnnotation()
+	*sharedAnnA = ast_pwk.GoGeneratorAnnotation{
+		ResolvedType:            sharedType,
+		BaseCodeGenVarName:      text("v_item"),
+		OriginalPackageAlias:    text("app"),
+		OriginalSourcePath:      text("views/page.html"),
+		GeneratedSourcePath:     text("views/page_gen.go"),
+		IsStatic:                false,
+		EffectiveKeyExpression:  leafIdentifier,
+		DynamicAttributeOrigins: inputs.origins,
+	}
+
+	memberValue := builder.NewMemberExpr()
+	*memberValue = ast_pwk.MemberExpr{Base: leafIdentifier, Property: leafStr}
+	memberExpression := expression(ast_pwk.ExpressionPayloadMemberExpr{Value: memberValue}, 10)
+	memberExpression.GoAnnotations = sharedAnnA
+	indexValue := builder.NewIndexExpr()
+	*indexValue = ast_pwk.IndexExpr{Base: memberExpression, Index: leafInt}
+	indexExpression := expression(ast_pwk.ExpressionPayloadIndexExpr{Value: indexValue}, 13)
+	unaryValue := builder.NewUnaryExpr()
+	*unaryValue = ast_pwk.UnaryExpr{Operator: ast_pwk.UnaryOperatorNOT, Right: leafBool}
+	unaryExpression := expression(ast_pwk.ExpressionPayloadUnaryExpr{Value: unaryValue}, 5)
+	binaryValue := builder.NewBinaryExpr()
+	*binaryValue = ast_pwk.BinaryExpr{Left: indexExpression, Operator: ast_pwk.BinaryOperatorPLUS, Right: leafFloat}
+	binaryExpr := expression(ast_pwk.ExpressionPayloadBinaryExpr{Value: binaryValue}, 18)
+	binaryExpr.GoAnnotations = sharedAnnA
+	callValue := builder.NewCallExpr()
+	callValue.Callee = memberExpression
+	callValue.Arguments = builder.MakeExpressionNodePointers(3)
+	callValue.Arguments[0], callValue.Arguments[1], callValue.Arguments[2] = binaryExpr, leafNil, leafDecimal
+	callExpression := expression(ast_pwk.ExpressionPayloadCallExpr{Value: callValue}, 24)
+	forInValue := builder.NewForInExpr()
+	forInValue.IndexVariable = builder.NewIdentifier()
+	forInValue.IndexVariable.Name = "idx"
+	forInValue.ItemVariable = builder.NewIdentifier()
+	forInValue.ItemVariable.Name = "row"
+	forInValue.Collection = memberExpression
+	forInExpression := expression(ast_pwk.ExpressionPayloadForInExpr{Value: forInValue}, 16)
+	arrayValue := builder.NewArrayLiteral()
+	arrayValue.Elements = builder.MakeExpressionNodePointers(4)
+	arrayValue.Elements[0], arrayValue.Elements[1], arrayValue.Elements[2], arrayValue.Elements[3] = leafDateTime, leafDate, leafTime, leafDuration
+	arrayLiteral := expression(ast_pwk.ExpressionPayloadArrayLiteral{Value: arrayValue}, 40)
+	inputs.pairs["a"], inputs.pairs["b"], inputs.pairs["c"] = leafRune, leafBigInt, unaryExpression
+	objectValue := builder.NewObjectLiteral()
+	objectValue.Pairs = inputs.pairs
+	objectLiteral := expression(ast_pwk.ExpressionPayloadObjectLiteral{Value: objectValue}, 32)
+	ternaryValue := builder.NewTernaryExpr()
+	*ternaryValue = ast_pwk.TernaryExpr{Condition: unaryExpression, Consequent: callExpression, Alternate: arrayLiteral}
+	ternaryExpression := expression(ast_pwk.ExpressionPayloadTernaryExpr{Value: ternaryValue}, 36)
+	templateValue := builder.NewTemplateLiteral()
+	templateValue.Parts = builder.MakeTemplateLiteralParts(2)
+	templateValue.Parts[0] = ast_pwk.TemplateLiteralPart{IsLiteral: true, Literal: "prefix:"}
+	templateValue.Parts[1] = ast_pwk.TemplateLiteralPart{IsLiteral: false, RawExpression: "ternary", Expression: ternaryExpression}
+	templateLiteral := expression(ast_pwk.ExpressionPayloadTemplateLiteral{Value: templateValue}, 44)
+
+	sharedAnnB := builder.NewGoGeneratorAnnotation()
+	*sharedAnnB = ast_pwk.GoGeneratorAnnotation{
+		ResolvedType:           sharedType,
+		BaseCodeGenVarName:     text("v_out"),
+		EffectiveKeyExpression: objectLiteral,
+	}
+
+	expressionPool := builder.MakeExpressionNodePointers(23)
+	copy(expressionPool, []*ast_pwk.ExpressionNode{
+		leafIdentifier, leafStr, leafInt, leafFloat, leafBool, leafNil,
+		memberExpression, indexExpression, unaryExpression, binaryExpr, callExpression,
+		forInExpression, arrayLiteral, objectLiteral, ternaryExpression, templateLiteral,
+		leafDecimal, leafDateTime, leafDate, leafTime, leafDuration, leafRune, leafBigInt,
+	})
+
+	fillNode := func(node *ast_pwk.TemplateNode, index int, children []ast_pwk.TemplateNode) {
+		nodeExpression := expressionPool[index%len(expressionPool)]
+		node.NodeType = ast_pwk.NodeTypeELEMENT
+		node.TagName = inputs.tagNames[index%8]
+		node.Location = ast_pwk.Location{Line: int32(index + 1), Column: 2}
+		node.Attributes = builder.MakeHTMLAttributes(2)
+		node.Attributes[0] = ast_pwk.HTMLAttribute{Name: "class", Value: "card p-4"}
+		node.Attributes[1] = ast_pwk.HTMLAttribute{Name: "data-idx", Value: inputs.indexNames[index]}
+		node.DynamicAttributes = builder.MakeDynamicAttributes(1)
+		node.DynamicAttributes[0] = ast_pwk.DynamicAttribute{Name: "title", RawExpression: "expr", Expression: nodeExpression, GoAnnotations: sharedAnnA}
+		node.RichText = builder.MakeTextParts(2)
+		node.RichText[0] = ast_pwk.TextPart{IsLiteral: true, Literal: "Value: "}
+		node.RichText[1] = ast_pwk.TextPart{IsLiteral: false, RawExpression: "item", Expression: expressionPool[(index+3)%len(expressionPool)], GoAnnotations: sharedAnnB}
+		directives := builder.NewNodeDirectives()
+		directives.OnEvents = builder.MakeOnEventEntries(2)
+		clickHandlers := builder.MakeDirectives(1)
+		clickHandlers[0] = ast_pwk.Directive{Type: ast_pwk.DirectiveTypeON, Argument: "click", Expression: nodeExpression, ChainID: 1}
+		inputHandlers := builder.MakeDirectives(1)
+		inputHandlers[0] = ast_pwk.Directive{Type: ast_pwk.DirectiveTypeON, Argument: "input", Expression: binaryExpr, ChainID: 2}
+		directives.OnEvents[0] = ast_pwk.OnEventEntry{EventName: "click", Handlers: clickHandlers}
+		directives.OnEvents[1] = ast_pwk.OnEventEntry{EventName: "input", Handlers: inputHandlers}
+		labelDirective := builder.NewDirective()
+		*labelDirective = ast_pwk.Directive{Type: ast_pwk.DirectiveTypeBIND, Argument: "aria-label", Expression: nodeExpression}
+		hrefDirective := builder.NewDirective()
+		*hrefDirective = ast_pwk.Directive{Type: ast_pwk.DirectiveTypeBIND, Argument: "href", Expression: memberExpression}
+		directives.Binds = builder.MakeBindEntries(2)
+		directives.Binds[0] = ast_pwk.BindEntry{AttributeName: "aria-label", Directive: labelDirective}
+		directives.Binds[1] = ast_pwk.BindEntry{AttributeName: "href", Directive: hrefDirective}
+		node.Directives = directives
+		node.Key = nodeExpression
+		node.GoAnnotations = sharedAnnB
+		node.Children = children
+	}
+
+	roots := builder.MakeTemplateNodes(8)
+	for outer := range 8 {
+		sub := builder.MakeTemplateNodes(7)
+		for inner := range 7 {
+			fillNode(&sub[inner], outer*8+inner+1, nil)
+		}
+		fillNode(&roots[outer], outer*8, sub)
+	}
+
+	root := builder.NewTemplateAST()
+	*root = ast_pwk.TemplateAST{
+		RootNodes:         roots,
+		SourcePath:        text("views/dashboard.html"),
+		Tidied:            true,
+		ExpiresAtUnixNano: 1765400000000000000,
+		Metadata:          "v1:benchmark",
+		SourceSize:        16384,
+	}
+	return root
+}
+
+func buildWorkflowReplayFixture() *replay_pwk.RunSnapshot {
+	makeEvents := func(count int, startSeq int64) []replay_pwk.Event {
+		events := make([]replay_pwk.Event, count)
+		for index := range count {
+			payload := make([]byte, 512)
+			for pos := range payload {
+				payload[pos] = byte((index*31 + pos*19) & 0xFF)
+			}
+			events[index] = replay_pwk.Event{
+				TimestampNS:  1765334400000000000 + int64(index*1000),
+				Seq:          startSeq + int64(index),
+				RefSeq:       startSeq + int64(index/2),
+				RunID:        "run_01JFKBENCHMARK000001",
+				Name:         fmt.Sprintf("activity.step_%03d", index%32),
+				ErrorMessage: "",
+				Payload:      payload,
+				EventType:    replay_pwk.EventType(index % 11),
+			}
+		}
+		return events
+	}
+
+	resultBlob := make([]byte, 4096)
+	for pos := range resultBlob {
+		resultBlob[pos] = byte(pos & 0xFF)
+	}
+	return &replay_pwk.RunSnapshot{
+		CreatedAtNS:  1765334400000000000,
+		FinishedAtNS: new(int64(1765334405000000000)),
+		RunID:        "run_01JFKBENCHMARK000001",
+		JobID:        "job_01JFKBENCHMARK000001",
+		Kind:         "video.transcode",
+		Queue:        "media-default",
+		TenantID:     "tenant_example",
+		Status:       replay_pwk.WorkflowStatusRunning,
+		Result:       resultBlob,
+		LastSeq:      512,
+		Events:       makeEvents(512, 1),
+		PendingBatch: &replay_pwk.EventBatch{
+			RunID:           "run_01JFKBENCHMARK000001",
+			ExpectedLastSeq: 512,
+			Events:          makeEvents(256, 513),
+		},
+	}
+}
+
+func buildArtefactMetaFixture() *artefactmeta_pwk.ArtefactMeta {
+	variants := make([]artefactmeta_pwk.Variant, 64)
+	for index := range variants {
+		chunks := make([]artefactmeta_pwk.VariantChunk, 16)
+		for pos := range chunks {
+			dur := 2.0 + float64(pos)*0.25
+			chunks[pos] = artefactmeta_pwk.VariantChunk{
+				ChunkID:          fmt.Sprintf("chk_%03d_%02d", index, pos),
+				StorageKey:       fmt.Sprintf("s3/artefacts/%03d/seg_%02d.m4s", index, pos),
+				StorageBackendID: "r2-primary",
+				SizeBytes:        262144 + int64(pos*1024),
+				ContentHash:      fmt.Sprintf("sha256:%016x%016x", index, pos),
+				SequenceNumber:   int32(pos),
+				MIMEType:         "video/iso.segment",
+				CreatedAt:        1765334400 + int64(pos),
+				DurationSeconds:  &dur,
+			}
+		}
+		variants[index] = artefactmeta_pwk.Variant{
+			VariantID:        fmt.Sprintf("var_%03d", index),
+			StorageBackendID: "r2-primary",
+			StorageKey:       fmt.Sprintf("s3/artefacts/%03d/master.avif", index),
+			MIMEType:         "image/avif",
+			SizeBytes:        4194304,
+			Status:           "ready",
+			ContentHash:      fmt.Sprintf("sha256:%032x", index),
+			CreatedAt:        1765334400,
+			MetadataTags: []artefactmeta_pwk.KeyValue{
+				{Key: "width", Value: "1920"},
+				{Key: "height", Value: "1080"},
+				{Key: "codec", Value: "av1"},
+			},
+			Chunks:           chunks,
+			Origin:           "build-pipeline",
+			BuildRelease:     "2026.12.10",
+			BuildHash:        "abc123def456",
+			InputFingerprint: "fp_0001",
+			SRIHash:          "sha384-benchmark",
+			Producer:         artefactmeta_pwk.VariantProducerBuild,
+			Kind:             artefactmeta_pwk.VariantKindDerived,
+			Transform: &artefactmeta_pwk.VariantTransform{
+				ParentVariantID:   "var_src",
+				ParentContentHash: "sha256:0000000000000000",
+				CapabilityName:    "image.resize",
+				CapabilityVersion: 2,
+				Params:            []artefactmeta_pwk.KeyValue{{Key: "quality", Value: "82"}},
+			},
+		}
+	}
+
+	profiles := make([]artefactmeta_pwk.DesiredProfile, 32)
+	for index := range profiles {
+		profiles[index] = artefactmeta_pwk.DesiredProfile{
+			Name:           fmt.Sprintf("profile_%02d", index),
+			Priority:       "high",
+			CapabilityName: "image.encode",
+			Params:         []artefactmeta_pwk.KeyValue{{Key: "format", Value: "avif"}},
+			ResultingTags:  []artefactmeta_pwk.KeyValue{{Key: "tier", Value: "edge"}},
+			DependsOn:      []string{"source", "probe"},
+		}
+	}
+
+	return &artefactmeta_pwk.ArtefactMeta{
+		ID:         "art_01JFKBENCHMARK000001",
+		SourcePath: "assets/hero/cover.png",
+		CreatedAt:  1765334400,
+		UpdatedAt:  1765334500,
+		Variants:   variants,
+		Profiles:   profiles,
+	}
+}
+
+func typeDataParts(depth, index int) []typedata_pwk.CompositePart {
+	if depth == 0 {
+		return nil
+	}
+	canonical := fmt.Sprintf("example.com/pkg%02d.Elem%d", index%16, depth)
+	return []typedata_pwk.CompositePart{
+		{
+			Type:                "named",
+			TypeString:          fmt.Sprintf("Elem%d", depth),
+			Role:                "elem",
+			PackagePath:         fmt.Sprintf("example.com/pkg%02d", index%16),
+			CompositeType:       typedata_pwk.CompositeTypeSlice,
+			Index:               int32(depth),
+			IsUnderlyingPrimitive: depth == 1,
+			CanonicalTypeString: &canonical,
+			CompositeParts:      typeDataParts(depth-1, index),
+		},
+		{Type: "basic", TypeString: "string", Role: "key", IsUnderlyingPrimitive: true},
+	}
+}
+
+func buildTypeDataFixture(packageCount, typesPerPackage int) *typedata_pwk.TypeData {
+	packages := make(map[string]typedata_pwk.Package, packageCount)
+	fileToPackage := make(map[string]string, packageCount*4)
+	for packageIndex := range packageCount {
+		path := fmt.Sprintf("example.com/app/internal/pkg%02d", packageIndex)
+		namedTypes := make(map[string]typedata_pwk.Type, typesPerPackage)
+		functions := make(map[string]typedata_pwk.Function, typesPerPackage)
+		variables := make(map[string]typedata_pwk.Variable, typesPerPackage/2)
+		for typeIndex := range typesPerPackage {
+			name := fmt.Sprintf("Type%03d", typeIndex)
+			canonical := path + "." + name
+			fields := make([]typedata_pwk.Field, 6)
+			for fieldIndex := range fields {
+				fieldCanonical := fmt.Sprintf("%s.Field%d", canonical, fieldIndex)
+				fields[fieldIndex] = typedata_pwk.Field{
+					Name:                 fmt.Sprintf("Field%d", fieldIndex),
+					TypeString:           "[]string",
+					UnderlyingTypeString: "[]string",
+					RawTag:               fmt.Sprintf("json:\"field_%d\"", fieldIndex),
+					PackagePath:          path,
+					DeclaringPackagePath: path,
+					DeclaringTypeName:    name,
+					CompositeParts:       typeDataParts(2, fieldIndex),
+					CompositeType:        typedata_pwk.CompositeTypeSlice,
+					DefinitionFilePath:   fmt.Sprintf("%s/file%d.go", path, typeIndex%4),
+					DefinitionLine:       int32(10 + fieldIndex),
+					DefinitionColumn:     2,
+					CanonicalTypeString:  &fieldCanonical,
+				}
+			}
+			namedTypes[name] = typedata_pwk.Type{
+				Name:                 name,
+				PackagePath:          path,
+				DefinedInFilePath:    fmt.Sprintf("%s/file%d.go", path, typeIndex%4),
+				TypeString:           name,
+				UnderlyingTypeString: "struct{...}",
+				Fields:               fields,
+				Methods: []typedata_pwk.Method{{
+					Name:                 "String",
+					TypeString:           "func() string",
+					UnderlyingTypeString: "func() string",
+					Signature:            &typedata_pwk.FunctionSignature{Results: []string{"string"}, CanonicalResults: []string{"string"}},
+					DeclaringPackagePath: path,
+					DeclaringTypeName:    name,
+					DefinitionFilePath:   fmt.Sprintf("%s/file%d.go", path, typeIndex%4),
+					DefinitionLine:       40,
+				}},
+				Stringability:       typedata_pwk.StringabilityMethodViaStringer,
+				DefinitionLine:      int32(typeIndex),
+				CanonicalTypeString: &canonical,
+			}
+			functions["New"+name] = typedata_pwk.Function{
+				Name:       "New" + name,
+				TypeString: "func(context.Context) *" + name,
+				Signature: &typedata_pwk.FunctionSignature{
+					Params:     []string{"context.Context"},
+					Results:    []string{"*" + name},
+					ParamNames: []string{"ctx"},
+				},
+				DefinitionFilePath: fmt.Sprintf("%s/file%d.go", path, typeIndex%4),
+				DefinitionLine:     int32(80 + typeIndex),
+			}
+			if typeIndex%2 == 0 {
+				variables["Default"+name] = typedata_pwk.Variable{
+					Name:           "Default" + name,
+					TypeString:     name,
+					CompositeParts: typeDataParts(1, typeIndex),
+					IsConst:        typeIndex%4 == 0,
+				}
+			}
+		}
+		imports := make(map[string]typedata_pwk.FileImportMap, 4)
+		for fileIndex := range 4 {
+			file := fmt.Sprintf("%s/file%d.go", path, fileIndex)
+			fileToPackage[file] = path
+			imports[file] = typedata_pwk.FileImportMap{Entries: map[string]string{"context": "context", "fmt": "fmt", "strings": "strings"}}
+		}
+		packages[path] = typedata_pwk.Package{
+			Path:        path,
+			Name:        fmt.Sprintf("pkg%02d", packageIndex),
+			Version:     "v1.2.3",
+			FileImports: imports,
+			NamedTypes:  namedTypes,
+			Functions:   functions,
+			Variables:   variables,
+		}
+	}
+	return &typedata_pwk.TypeData{Packages: packages, FileToPackage: fileToPackage}
+}
+
+func buildI18nFixture(localeCount, entriesPerLocale int) *i18n_pwk.I18nManifest {
+	locales := make([]i18n_pwk.LocaleData, localeCount)
+	for localeIndex := range locales {
+		entries := make([]i18n_pwk.TranslationEntry, entriesPerLocale)
+		for entryIndex := range entries {
+			entries[entryIndex] = i18n_pwk.TranslationEntry{
+				Key:      fmt.Sprintf("page.section%02d.label%03d", entryIndex%16, entryIndex),
+				Template: fmt.Sprintf("Hello {name}, you have {count} item%d", entryIndex),
+				Parts: []i18n_pwk.TemplatePart{
+					{Kind: i18n_pwk.PartKindLiteral, Literal: "Hello "},
+					{Kind: i18n_pwk.PartKindExpression, ExpressionSource: "name"},
+					{Kind: i18n_pwk.PartKindLiteral, Literal: ", you have "},
+					{Kind: i18n_pwk.PartKindExpression, ExpressionSource: "count"},
+				},
+			}
+			if entryIndex%4 == 0 {
+				entries[entryIndex].HasPlurals = true
+				entries[entryIndex].PluralForms = []i18n_pwk.PluralForm{
+					{Text: "one item", Parts: []i18n_pwk.TemplatePart{{Kind: i18n_pwk.PartKindLiteral, Literal: "one item"}}},
+					{Text: "{count} items", Parts: []i18n_pwk.TemplatePart{{Kind: i18n_pwk.PartKindExpression, ExpressionSource: "count"}, {Kind: i18n_pwk.PartKindLiteral, Literal: " items"}}},
+				}
+			}
+		}
+		locales[localeIndex] = i18n_pwk.LocaleData{Locale: fmt.Sprintf("l%02d-GB", localeIndex), Entries: entries}
+	}
+	return &i18n_pwk.I18nManifest{DefaultLocale: "l00-GB", Locales: locales}
+}

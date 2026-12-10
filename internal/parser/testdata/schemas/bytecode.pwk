@@ -1,0 +1,287 @@
+// Copyright 2026 PolitePixels Limited
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// This project stands against fascism, authoritarianism, and all forms of
+// oppression. We built this to empower people, not to enable those who would
+// strip others of their rights and dignity.
+
+package bytecode_pwk
+
+schema bytecode
+
+type RegisterKind enum uint8 {
+	Int         = 0
+	Float       = 1
+	String      = 2
+	General     = 3
+	Bool        = 4
+	Uint        = 5
+	Complex     = 6
+	SliceInt    = 7
+	SliceFloat  = 8
+	SliceString = 9
+	SliceBool   = 10
+	SliceUint   = 11
+	SliceByte   = 12
+}
+
+type TypeDescKind enum uint8 {
+	Basic     = 0
+	Named     = 1
+	Pointer   = 2
+	Slice     = 3
+	Array     = 4
+	Map       = 5
+	Channel   = 6
+	Function  = 7
+	Struct    = 8
+	Interface = 9
+	Nil       = 10
+}
+
+type GeneralConstantKind enum uint8 {
+	PackageSymbol        = 0
+	NamedTypeZero        = 1
+	CompositeZero        = 2
+	PackageSymbolAddress = 3
+	SharedVariable       = 4
+	StaticComposite      = 5
+}
+
+type Instruction struct {
+	Opcode uint8
+	A      uint8
+	B      uint8
+	C      uint8
+}
+
+type ComplexValue struct {
+	Real      float64 @raw_ieee754
+	Imaginary float64 @raw_ieee754
+}
+
+type UpvalueDescriptor struct {
+	Index        uint8
+	Kind         RegisterKind
+	IsLocal      bool
+	IsIndirect   bool
+	OriginalKind RegisterKind
+}
+
+type StructFieldLayout struct {
+	Offset         uint32
+	TypeIndex      uint16
+	FieldTypeIndex uint16
+	Path           [4]uint8
+	PathLength     uint8
+	Kind           uint8
+	RegisterKind   uint8
+	Flags          uint8
+}
+
+type SlotAllocation struct {
+	IntCount     uint16
+	FloatCount   uint16
+	StringCount  uint16
+	BoolCount    uint16
+	UintCount    uint16
+	ComplexCount uint16
+	GeneralCount uint16
+}
+
+type SourcePosition struct {
+	Line        int32
+	Column      int16
+	FileID      uint16
+	InlineFrame uint16
+	Inlined     bool
+}
+
+type VarLocation record {
+	UpvalueIndex int32
+	Register     uint8
+	Kind         RegisterKind
+	IsUpvalue    bool
+	IsIndirect   bool
+	OriginalKind RegisterKind
+	IsSpilled    bool
+	SpillSlot    uint16
+}
+
+type TypeDescField record {
+	Name           string
+	Tag            string
+	PackagePath    string
+	TypeDescriptor TypeDescriptor
+	Embedded       bool
+}
+
+@dag
+type TypeDescriptor record {
+	Kind          TypeDescKind
+	PackagePath   string
+	Name          string
+	BasicKind     uint8
+	Element       ?TypeDescriptor
+	Key           ?TypeDescriptor
+	Value         ?TypeDescriptor
+	Length        int64
+	Direction     int32
+	Fields        []TypeDescField
+	Params        []TypeDescriptor
+	Results       []TypeDescriptor
+	IsVariadic    bool
+	BackReference bool
+	PackageName   string
+}
+
+type StaticData record {
+	Scalars     []byte
+	StringBytes []byte
+	StringEnds  []uint32
+}
+
+type GeneralConstantDescriptor record {
+	Kind           GeneralConstantKind
+	PackagePath    string
+	SymbolName     string
+	TypeDescriptor ?TypeDescriptor
+	StaticData     ?StaticData
+}
+
+type CallSite record {
+	FunctionIndex             uint16
+	ClosureRegister           uint8
+	NativeRegister            uint8
+	IsClosure                 bool
+	IsNative                  bool
+	IsMethod                  bool
+	MethodReceiverRegister    uint8
+	Arguments                 []VarLocation
+	Returns                   []VarLocation
+	IsEllipsisSpread          bool
+	BlocksHostGoroutine       bool
+	ArgumentStaticTypeNames   []string
+	ArgumentStaticTypeStrings []string
+	LinkedTypeArgs            []TypeDescriptor
+	InterfaceTargetMethods    []string
+}
+
+type MethodTableValue record {
+	FunctionIndex  uint16
+	SignatureShape string
+}
+
+type TypeNameEntry record {
+	Name           string
+	TypeDescriptor ?TypeDescriptor
+}
+
+type ReceiverTypeNameEntry record {
+	Site     uint32
+	TypeName string
+}
+
+type ReceiverMethodEntry record {
+	ReceiverTypeDescriptor ?TypeDescriptor
+	MethodIndex            uint16
+	FunctionIndex          uint16
+	MethodKey              string
+}
+
+type InterfaceMethodSet record {
+	Methods []string
+}
+
+@tree
+type CompiledFunction record {
+	Name                         string
+	SourceFile                   string
+	IsVariadic                   bool
+	RegisterCounts               []uint32
+	ParameterKinds               []RegisterKind
+	ResultKinds                  []RegisterKind
+	Body                         []Instruction
+	BoolConstants                []bool
+	IntConstants                 []int64
+	FloatConstants               []float64                   @raw_ieee754
+	UintConstants                []uint64
+	ComplexConstants             []ComplexValue
+	StringConstants              []string
+	GeneralConstantDescriptors   []GeneralConstantDescriptor
+	TypeTableDescriptors         []TypeDescriptor
+	TypeNames                    []TypeNameEntry
+	CallSites                    []CallSite
+	UpvalueDescriptors           []UpvalueDescriptor
+	Functions                    []CompiledFunction
+	NamedResultLocations         []VarLocation
+	MethodTable                  map[string]MethodTableValue
+	VariableInitFunction         ?CompiledFunction
+	StructLayoutTable            []StructFieldLayout
+	IsPointerReceiver            bool
+	ParameterRegisters           []uint8
+	TypeTableInterfaceMethods    []InterfaceMethodSet
+	HasRecover                   bool
+	HasReceiver                  bool
+	SignatureTypeDescriptor      ?TypeDescriptor
+	ReceiverMethods              []ReceiverMethodEntry
+	MethodReceiverTypeDescriptor ?TypeDescriptor
+	RuntimeName                  string
+	UnsignedBounds               []uint32
+	SiteReceiverTypeNames        []ReceiverTypeNameEntry
+	SiteCount                    uint32
+	IntrinsicSymbols             []string
+}
+
+type PackageVariableEntry record {
+	Name           string
+	PackagePath    string
+	TypeDescriptor ?TypeDescriptor
+	RegisterKind   RegisterKind
+	RelativeSlot   uint16
+	IsIndirect     bool
+}
+
+type NamedInterfaceEntry record {
+	PackagePath  string
+	Name         string
+	Methods      []string
+	Requirements []string
+	PackageName  string
+}
+
+type InlineFrameEntry record {
+	Function int32          = -1
+	Parent   int32          = -1
+	Call     SourcePosition
+}
+
+type FunctionSourceMap record {
+	Positions    []SourcePosition
+	InlineFrames []InlineFrameEntry
+	Epilogue     SourcePosition
+}
+
+@root
+type CompiledFileSet record {
+	Root                    CompiledFunction
+	VariableInitFunction    ?CompiledFunction
+	Entrypoints             map[string]uint16
+	InitialisationFunctions []uint16
+	SlotAllocation          SlotAllocation
+	PackageVariables        []PackageVariableEntry
+	NamedInterfaces         []NamedInterfaceEntry
+	SourceFiles             []string
+	SourceMaps              []FunctionSourceMap
+}

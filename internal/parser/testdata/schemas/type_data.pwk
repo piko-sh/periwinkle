@@ -1,0 +1,165 @@
+// Copyright 2026 PolitePixels Limited
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// This project stands against fascism, authoritarianism, and all forms of
+// oppression. We built this to empower people, not to enable those who would
+// strip others of their rights and dignity.
+
+package typedata_pwk
+
+schema type_data
+
+type StringabilityMethod enum uint8 {
+	None               = 0
+	Primitive          = 1
+	ViaStringer        = 2
+	ViaTextMarshaler   = 3
+	ViaCustomFormatter = 4
+	ViaJSON            = 5
+}
+
+type CompositeType enum uint8 {
+	None      = 0
+	Map       = 1
+	Slice     = 2
+	Array     = 3
+	Chan      = 4
+	Pointer   = 5
+	Signature = 6
+	Generic   = 7
+}
+
+type FunctionSignature record {
+	Params               []string
+	Results              []string
+	ParamNames           []string
+	TypeParamNames       []string
+	TypeParamConstraints []string
+	CanonicalParams      []string
+	CanonicalResults     []string
+	CanonicalMissing     bool     = false
+}
+
+@tree
+type CompositePart record {
+	Type                     string
+	TypeString               string
+	Role                     string
+	UnderlyingTypeString     string
+	PackagePath              string
+	CompositeParts           []CompositePart
+	CompositeType            CompositeType   = None
+	Index                    int32
+	IsInternalType           bool
+	IsUnderlyingInternalType bool
+	IsGenericPlaceholder     bool            = false
+	IsAlias                  bool            = false
+	IsUnderlyingPrimitive    bool            = false
+	CanonicalTypeString      ?string         @nullable
+}
+
+type Function record {
+	Name                 string
+	TypeString           string
+	UnderlyingTypeString string
+	Signature            ?FunctionSignature
+	DefinitionFilePath   string
+	DefinitionLine       int32
+	DefinitionColumn     int32
+}
+
+type Field record {
+	Name                     string
+	TypeString               string
+	UnderlyingTypeString     string
+	IsEmbedded               bool
+	RawTag                   string
+	PackagePath              string
+	IsGenericPlaceholder     bool            = false
+	DeclaringPackagePath     string
+	DeclaringTypeName        string
+	CompositeParts           []CompositePart
+	CompositeType            CompositeType   = None
+	IsUnderlyingInternalType bool
+	IsUnderlyingPrimitive    bool            = false
+	IsInternalType           bool
+	IsAlias                  bool            = false
+	DefinitionFilePath       string
+	DefinitionLine           int32
+	DefinitionColumn         int32
+	CanonicalTypeString      ?string         @nullable
+}
+
+type Method record {
+	Name                 string
+	TypeString           string
+	UnderlyingTypeString string
+	Signature            ?FunctionSignature
+	IsPointerReceiver    bool
+	DeclaringPackagePath string
+	DeclaringTypeName    string
+	DefinitionFilePath   string
+	DefinitionLine       int32
+	DefinitionColumn     int32
+}
+
+type Type record {
+	Name                          string
+	PackagePath                   string
+	DefinedInFilePath             string
+	TypeString                    string
+	UnderlyingTypeString          string
+	Fields                        []Field
+	Methods                       []Method
+	TypeParams                    []string
+	Stringability                 StringabilityMethod = None
+	IsAlias                       bool
+	DefinitionLine                int32
+	DefinitionColumn              int32
+	CanonicalTypeString           ?string             @nullable
+	CanonicalUnderlyingTypeString ?string             @nullable
+}
+
+type Variable record {
+	Name                 string
+	TypeString           string
+	UnderlyingTypeString string
+	DefinedInFilePath    string
+	CompositeParts       []CompositePart
+	DefinitionLine       int32
+	DefinitionColumn     int32
+	CompositeType        CompositeType   = None
+	IsConst              bool            = false
+	CanonicalTypeString  ?string         @nullable
+}
+
+type FileImportMap record {
+	Entries map[string]string
+}
+
+type Package record {
+	Path        string
+	Name        string
+	Version     string
+	FileImports map[string]FileImportMap
+	NamedTypes  map[string]Type
+	Functions   map[string]Function
+	Variables   map[string]Variable
+}
+
+@root
+type TypeData record {
+	Packages      map[string]Package
+	FileToPackage map[string]string
+}

@@ -1,0 +1,45 @@
+package cyclic_pwk
+
+schema cyclic
+
+type Arm union {
+	Node Node = 1
+	Entry Entry = 2
+}
+
+@tree
+type Node record {
+	Label string
+	Kids []Node
+	Children map[string]Node
+	Parent ?Node
+	Entries []Entry
+	Arm ?Arm
+}
+
+type Entry record {
+	Label string
+	Back ?Node
+	More map[string]Node
+}
+
+@dag
+type Vertex record {
+	Label string
+	Kids []Vertex
+	ByName map[string]Vertex
+	Next ?Vertex
+	Peer ?Peer
+}
+
+@shared
+type Peer record {
+	Label string
+	Back ?Vertex
+}
+
+@root
+type Doc record {
+	Tree ?Node
+	Graph ?Vertex
+}

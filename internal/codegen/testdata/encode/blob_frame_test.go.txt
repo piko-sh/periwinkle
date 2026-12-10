@@ -1,0 +1,63 @@
+package blobframe_pwk
+
+import (
+	"bytes"
+	"errors"
+	"testing"
+
+	"piko.sh/periwinkle/wire"
+)
+
+func TestPrefilledFrameParity(t *testing.T) {
+	for _, label := range []string{"", "text/plain", string(make([]byte, 9<<10)), "\xff"} {
+		for _, size := range []int{0, 1024, 64<<10, 64<<10 + 7} {
+			for _, checksum := range []bool{false, true} {
+				input := &Attachment{ID: 9, Label: label, Data: bytes.Repeat([]byte{0xb7}, size)}
+				salt := []byte("identity")
+				options := []wire.EncodeOption{wire.WithChecksum(checksum), wire.WithFingerprintSalt(salt)}
+				prefix := []byte{1, 2, 3}
+				actual, err := EncodeAttachment(prefix, input, options...)
+				reusable := bytes.Repeat([]byte{0xf0}, size+len(label)+1024)
+				copy(reusable, prefix)
+				expected, expectedErr := EncodeAttachment(reusable[:len(prefix)], input, options...)
+				if label == "\xff" {
+					if !errors.Is(err, wire.ErrInvalidUTF8) || !errors.Is(expectedErr, wire.ErrInvalidUTF8) {
+						t.Fatalf("invalid UTF-8 gave %v and %v", err, expectedErr)
+					}
+					continue
+				}
+				if err != nil || expectedErr != nil || !bytes.Equal(actual, expected) {
+					t.Fatalf("different outputs for size %d and checksum %t: %v and %v", size, checksum, err, expectedErr)
+				}
+				limits := wire.DefaultVerifyLimits(wire.WithStrictCanonical(), wire.WithRequireChecksum(checksum))
+				identity := NewAttachmentIdentity(salt)
+				if err := VerifyAttachmentWithIdentity(actual[len(prefix):], &limits, identity); err != nil {
+					t.Fatal(err)
+				}
+				clear(input.Data)
+				if !bytes.Equal(actual, expected) {
+					t.Fatal("frame retained the input payload")
+				}
+			}
+		}
+	}
+}
+
+func TestPrefilledFrameKeepsCapacity(t *testing.T) {
+	input := &Attachment{ID: 9, Label: "text/plain", Data: make([]byte, 64<<10)}
+	frame, err := EncodeAttachment(nil, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	input.Data = append(input.Data, 9)
+	first := &frame[0]
+	allocations := testing.AllocsPerRun(10, func() {
+		frame, err = EncodeAttachment(frame[:0], input)
+		if err != nil || &frame[0] != first {
+			t.Fatalf("reused encode replaced storage or failed: %v", err)
+		}
+	})
+	if allocations != 0 {
+		t.Fatalf("reused encode allocated %g times", allocations)
+	}
+}

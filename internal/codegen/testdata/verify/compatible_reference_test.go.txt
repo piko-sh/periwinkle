@@ -1,0 +1,67 @@
+package consumer
+
+import (
+	"testing"
+
+	"pwktestconsumer/newrev"
+	"pwktestconsumer/oldrev"
+)
+
+func TestNewReaderOpensOldFrames(t *testing.T) {
+	shared := &oldrev.Step{Value: 9}
+	frame, err := oldrev.EncodeRoot(nil, &oldrev.Root{
+		A:     3,
+		Kid:   &oldrev.Kid{X: 4, B: []byte{1}},
+		Kids:  []oldrev.Kid{{X: 5, B: []byte{2}}, {X: 6}},
+		Must:  &oldrev.Kid{X: 7, B: []byte{3}},
+		Blob:  []byte{4},
+		Old:   []byte{5},
+		Vec:   []uint32{6, 7},
+		Head:  &oldrev.Node{Value: 1, Children: []oldrev.Node{{Value: 2}, {Value: 3, Children: []oldrev.Node{{Value: 4}}}}},
+		First: &oldrev.Step{Value: 8, Next: shared},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	view, err := newrev.OpenRoot(frame, nil)
+	if err != nil {
+		t.Fatalf("new reader rejects an old frame: %v", err)
+	}
+	decoded := view.Decode()
+	if decoded.A != 3 || decoded.Must.X != 7 || string(decoded.Must.B) != "\x03" || string(decoded.Blob) != "\x04" {
+		t.Fatalf("new reader decodes an old frame wrongly: %+v", decoded)
+	}
+	if decoded.Head.Children[1].Children[0].Value != 4 || decoded.First.Next.Value != 9 {
+		t.Fatalf("new reader decodes an old tree or graph wrongly: %+v", decoded)
+	}
+}
+
+func TestOldReaderOpensNewFrames(t *testing.T) {
+	shared := &newrev.Step{Value: 9}
+	frame, err := newrev.EncodeRoot(nil, &newrev.Root{
+		A:      3,
+		Must:   &newrev.Kid{X: 7, B: []byte{3}, C: []byte{8}},
+		Blob:   []byte{4},
+		Head:   &newrev.Node{Value: 1, Extra: &newrev.Node{Value: 10}, Children: []newrev.Node{{Value: 2, Extra: &newrev.Node{Value: 11}}, {Value: 3}}},
+		First:  &newrev.Step{Value: 8, Next: shared, Alt: &newrev.Step{Value: 12}},
+		Other:  &newrev.Kid{X: 5, B: []byte{1}, C: []byte{2}},
+		More:   []newrev.Kid{{X: 6, C: []byte{9}}},
+		New:    []byte{5},
+		Spare:  &newrev.Node{Value: 13, Children: []newrev.Node{{Value: 14}}},
+		Second: shared,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	view, err := oldrev.OpenRoot(frame, nil)
+	if err != nil {
+		t.Fatalf("old reader rejects a new frame: %v", err)
+	}
+	decoded := view.Decode()
+	if decoded.A != 3 || decoded.Must.X != 7 || string(decoded.Blob) != "\x04" || decoded.Kid != nil || len(decoded.Kids) != 0 {
+		t.Fatalf("old reader decodes a new frame wrongly: %+v", decoded)
+	}
+	if decoded.Head.Value != 1 || len(decoded.Head.Children) != 2 || decoded.Head.Children[1].Value != 3 || decoded.First.Next.Value != 9 {
+		t.Fatalf("old reader decodes a new tree or graph wrongly: %+v", decoded)
+	}
+}

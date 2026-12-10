@@ -1,0 +1,642 @@
+package sectests
+
+import (
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"math"
+	"runtime"
+	"sync"
+	"testing"
+	"weak"
+
+	"piko.sh/periwinkle/wire"
+
+	"pwktestconsumer/ast_pwk"
+	"pwktestconsumer/bytecode_pwk"
+	"pwktestconsumer/collection_pwk"
+	"pwktestconsumer/searchindex_pwk"
+	"pwktestconsumer/sec_pwk"
+)
+
+// secRootLegacyOffset gives the byte offset of the deprecated SecRoot.Legacy field.
+const secRootLegacyOffset = 0
+
+// secRootBitmaskOffset gives the byte offset of the SecRoot epoch-0 presence bitmask.
+const secRootBitmaskOffset = 0
+
+func findDescriptorOffset(t *testing.T, buffer []byte, sectionID uint16) (int, wire.SectionDescriptor) {
+	t.Helper()
+	header, err := wire.ParseHeader(buffer)
+	if err != nil {
+		t.Fatalf("ParseHeader: %v", err)
+	}
+	for index := range int(header.SectionCount) {
+		offset := wire.HeaderSize + index*wire.SectionDescriptorSize
+		descriptor, err := wire.ParseSectionDescriptor(buffer[offset:])
+		if err != nil {
+			t.Fatalf("ParseSectionDescriptor: %v", err)
+		}
+		if descriptor.ID == sectionID {
+			return offset, descriptor
+		}
+	}
+	t.Fatalf("section %d not found", sectionID)
+	return 0, wire.SectionDescriptor{}
+}
+
+func appendUnknownSection(t *testing.T, frame []byte, id uint16, kind uint8) []byte {
+	t.Helper()
+	header, err := wire.ParseHeader(frame)
+	if err != nil {
+		t.Fatalf("ParseHeader: %v", err)
+	}
+	descriptors := make([]wire.SectionDescriptor, 0, int(header.SectionCount)+1)
+	payloads := make([][]byte, 0, int(header.SectionCount)+1)
+	for index := range int(header.SectionCount) {
+		descriptor, err := wire.ParseSectionDescriptor(frame[wire.HeaderSize+index*wire.SectionDescriptorSize:])
+		if err != nil {
+			t.Fatalf("ParseSectionDescriptor: %v", err)
+		}
+		descriptors = append(descriptors, descriptor)
+		payloads = append(payloads, frame[descriptor.ByteOffset:descriptor.ByteOffset+descriptor.ByteLength])
+	}
+	descriptors = append(descriptors, wire.SectionDescriptor{ByteLength: 8, RecordCount: 1, RecordStride: 8, ID: id, Kind: kind})
+	payloads = append(payloads, make([]byte, 8))
+	slots := make([]uint16, len(descriptors))
+	for index := range slots {
+		slots[index] = uint16(index)
+	}
+	total, err := wire.LayoutFrame(descriptors, slots, make([]uint32, len(descriptors)), 0)
+	if err != nil {
+		t.Fatalf("LayoutFrame: %v", err)
+	}
+	extended := make([]byte, total)
+	header.TotalByteLength = uint32(total)
+	header.SectionCount = uint16(len(descriptors))
+	if err := wire.WriteFrameDirectory(extended, header, descriptors); err != nil {
+		t.Fatalf("WriteFrameDirectory: %v", err)
+	}
+	for index, descriptor := range descriptors {
+		copy(extended[descriptor.ByteOffset:], payloads[index])
+	}
+	if header.Flags&wire.FlagHasChecksum != 0 {
+		binary.LittleEndian.PutUint32(extended[24:28], wire.ComputeCRC32C(extended))
+	}
+	return extended
+}
+
+func makeValidSecRoot(t *testing.T) []byte {
+	t.Helper()
+	data, err := sec_pwk.EncodeSecRoot(nil, &sec_pwk.SecRoot{
+		Name:     "root",
+		Blob:     []byte{1, 2, 3},
+		Closed:   sec_pwk.ClosedKindOne,
+		Open:     sec_pwk.OpenKindNext,
+		OptU32:   new(uint32(7)),
+		OptF64:   new(2.5),
+		CanonF32: 1.5,
+		CanonF64: 2.5,
+		RawF64:   math.Copysign(0, -1),
+		U:        sec_pwk.InlineUnionFlag{Value: true},
+		Tree:     &sec_pwk.TreeNode{Val: 1, Children: []sec_pwk.TreeNode{{Val: 2}}},
+		Items:    []sec_pwk.ChildItem{{Key: "a", Value: 1}, {Key: "b", Value: 2}},
+		Nums:     []uint32{10, 20},
+	})
+	if err != nil {
+		t.Fatalf("EncodeSecRoot: %v", err)
+	}
+	return data
+}
+
+func TestHeaderAndDirectoryValidation(t *testing.T) {
+	base := makeValidSecRoot(t)
+	compatibleLimits := wire.DefaultVerifyLimits()
+	strict := wire.DefaultVerifyLimits(wire.WithStrictCanonical())
+
+	bad := append([]byte(nil), base...)
+	binary.LittleEndian.PutUint32(bad[8:12], 0x80000000)
+	if err := sec_pwk.VerifySecRoot(bad, &compatibleLimits); !errors.Is(err, wire.ErrBoundsViolation) {
+		t.Fatalf("oversized frame expected ErrBoundsViolation, got %v", err)
+	}
+	maxBytes64 := wire.DefaultVerifyLimits(wire.WithMaxBytes(64))
+	if err := sec_pwk.VerifySecRoot(base, &maxBytes64); !errors.Is(err, wire.ErrLimitExceeded) {
+		t.Fatalf("MaxBytes expected ErrLimitExceeded, got %v", err)
+	}
+
+	mulBad := append([]byte(nil), base...)
+	dOff, _ := findDescriptorOffset(t, mulBad, sec_pwk.RootSecRootSectionID)
+	binary.LittleEndian.PutUint32(mulBad[dOff+8:dOff+12], 0x40000001)
+	if err := sec_pwk.VerifySecRoot(mulBad, &compatibleLimits); !errors.Is(err, wire.ErrBoundsViolation) {
+		t.Fatalf("record table length overflow expected ErrBoundsViolation, got %v", err)
+	}
+
+	// Four bytes per offset would wrap a 32-bit length at this count.
+	slabBad := append([]byte(nil), base...)
+	sOff, _ := findDescriptorOffset(t, slabBad, wire.SectionIDStringSlab)
+	binary.LittleEndian.PutUint32(slabBad[sOff+8:sOff+12], 0x40000000)
+	if err := sec_pwk.VerifySecRoot(slabBad, &compatibleLimits); err == nil {
+		t.Fatalf("expected error for 0x40000000 string count")
+	}
+
+	for _, kind := range []byte{5, 6, 7} {
+		extended := appendUnknownSection(t, base, 9999, kind)
+		if err := sec_pwk.VerifySecRoot(extended, &compatibleLimits); err != nil {
+			t.Fatalf("kind=%d compatible expected the unknown section to be skipped, got %v", kind, err)
+		}
+		if _, err := sec_pwk.OpenSecRoot(extended, &compatibleLimits); err != nil {
+			t.Fatalf("kind=%d OpenSecRoot compatible expected success, got %v", kind, err)
+		}
+		if _, err := wire.OpenSection(extended, 9999, &compatibleLimits); err != nil {
+			t.Fatalf("kind=%d OpenSection compatible expected success, got %v", kind, err)
+		}
+		if err := sec_pwk.VerifySecRoot(extended, &strict); !errors.Is(err, wire.ErrInvalidDirectory) {
+			t.Fatalf("kind=%d strict expected ErrInvalidDirectory, got %v", kind, err)
+		}
+	}
+	zeroKind := appendUnknownSection(t, base, 9999, 0)
+	if err := sec_pwk.VerifySecRoot(zeroKind, &compatibleLimits); !errors.Is(err, wire.ErrInvalidDirectory) {
+		t.Fatalf("kind=0 compatible expected ErrInvalidDirectory, got %v", err)
+	}
+
+	strdBad := append([]byte(nil), base...)
+	rOff, _ := findDescriptorOffset(t, strdBad, sec_pwk.RootSecRootSectionID)
+	binary.LittleEndian.PutUint32(strdBad[rOff+12:rOff+16], 12)
+	if err := sec_pwk.VerifySecRoot(strdBad, &compatibleLimits); !errors.Is(err, wire.ErrInvalidDirectory) {
+		t.Fatalf("unaligned stride expected ErrInvalidDirectory, got %v", err)
+	}
+
+	offBad := append([]byte(nil), base...)
+	rOff2, recordDescriptor := findDescriptorOffset(t, offBad, sec_pwk.RootSecRootSectionID)
+	binary.LittleEndian.PutUint32(offBad[rOff2+4:rOff2+8], recordDescriptor.ByteOffset-8)
+	if err := sec_pwk.VerifySecRoot(offBad, &compatibleLimits); !errors.Is(err, wire.ErrInvalidDirectory) {
+		t.Fatalf("overlapping offset expected ErrInvalidDirectory, got %v", err)
+	}
+}
+
+func TestCanonicalEncodingValidation(t *testing.T) {
+	base := makeValidSecRoot(t)
+	compatibleLimits := wire.DefaultVerifyLimits()
+	strict := wire.DefaultVerifyLimits(wire.WithStrictCanonical())
+
+	crcBuffer, err := sec_pwk.EncodeSecRoot(nil, &sec_pwk.SecRoot{Name: "a"}, wire.WithChecksum(true))
+	if err != nil {
+		t.Fatalf("encode crc: %v", err)
+	}
+	if err := sec_pwk.VerifySecRoot(crcBuffer, &strict); !errors.Is(err, wire.ErrNonCanonical) {
+		t.Fatalf("expected ErrNonCanonical when FlagHasChecksum=1 but RequireChecksum=false, got %v", err)
+	}
+	strictCRC := wire.DefaultVerifyLimits(wire.WithStrictCanonical(), wire.WithRequireChecksum(true))
+	if err := sec_pwk.VerifySecRoot(base, &strictCRC); !errors.Is(err, wire.ErrNonCanonical) {
+		t.Fatalf("expected ErrNonCanonical when FlagHasChecksum=0 but RequireChecksum=true, got %v", err)
+	}
+	crcZeroBad := append([]byte(nil), base...)
+	binary.LittleEndian.PutUint32(crcZeroBad[24:28], 1)
+	if err := sec_pwk.VerifySecRoot(crcZeroBad, &compatibleLimits); !errors.Is(err, wire.ErrNonCanonical) {
+		t.Fatalf("expected ErrNonCanonical for non-zero CRC with flag clear, got %v", err)
+	}
+	unkFlag := append([]byte(nil), base...)
+	binary.LittleEndian.PutUint16(unkFlag[6:8], 0x0008)
+	if err := sec_pwk.VerifySecRoot(unkFlag, &compatibleLimits); !errors.Is(err, wire.ErrUnsupportedFlags) {
+		t.Fatalf("expected ErrUnsupportedFlags, got %v", err)
+	}
+
+	siBuffer, err := searchindex_pwk.EncodeSearchIndex(nil, &searchindex_pwk.SearchIndex{
+		Terms: []searchindex_pwk.Term{
+			{Text: "a", Postings: []searchindex_pwk.Posting{{DocumentID: 1}, {DocumentID: 2}}},
+			{Text: "b", Postings: []searchindex_pwk.Posting{{DocumentID: 3}}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("encode search_index: %v", err)
+	}
+	aliasBuffer := append([]byte(nil), siBuffer...)
+	hdrSI, _ := wire.ParseHeader(aliasBuffer)
+	for i := range int(hdrSI.SectionCount) {
+		d, _ := wire.ParseSectionDescriptor(aliasBuffer[wire.HeaderSize+i*wire.SectionDescriptorSize:])
+		if d.Kind == wire.SectionKindRecordTable && d.RecordCount == 2 {
+			// Both terms now claim the same postings.
+			t1Off := int(d.ByteOffset) + int(d.RecordStride)
+			for offset := 0; offset+8 <= int(d.RecordStride); offset += 4 {
+				if binary.LittleEndian.Uint32(aliasBuffer[t1Off+offset:t1Off+offset+4]) == 2 &&
+					binary.LittleEndian.Uint32(aliasBuffer[t1Off+offset+4:t1Off+offset+8]) == 1 {
+					binary.LittleEndian.PutUint32(aliasBuffer[t1Off+offset:t1Off+offset+4], 0)
+					break
+				}
+			}
+		}
+	}
+	if err := searchindex_pwk.VerifySearchIndex(aliasBuffer, &compatibleLimits); !errors.Is(err, wire.ErrNonCanonical) {
+		t.Fatalf("expected ErrNonCanonical for aliased SliceReference, got %v", err)
+	}
+
+	_, recordDescriptor := findDescriptorOffset(t, base, sec_pwk.RootSecRootSectionID)
+	astDep := append([]byte(nil), base...)
+	legacyOffset := int(recordDescriptor.ByteOffset) + secRootLegacyOffset
+	binary.LittleEndian.PutUint32(astDep[legacyOffset:legacyOffset+4], 0xCAFE)
+	if err := sec_pwk.VerifySecRoot(astDep, &strict); !errors.Is(err, wire.ErrNonCanonical) {
+		t.Fatalf("deprecated non-zero strict expected ErrNonCanonical, got %v", err)
+	}
+	if err := sec_pwk.VerifySecRoot(astDep, &compatibleLimits); err != nil {
+		t.Fatalf("deprecated non-zero compatible expected nil, got %v", err)
+	}
+
+	// SourcePosition has a single padding byte at offset 11.
+	bcBuffer, err := bytecode_pwk.EncodeCompiledFileSet(nil, &bytecode_pwk.CompiledFileSet{
+		Root: &bytecode_pwk.CompiledFunction{Name: "f"},
+		SourceMaps: []bytecode_pwk.FunctionSourceMap{
+			{Positions: []bytecode_pwk.SourcePosition{{Line: 1, Column: 1, FileID: 1, Inlined: true}}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("encode bc: %v", err)
+	}
+	bcPad := append([]byte(nil), bcBuffer...)
+	hdrBC, _ := wire.ParseHeader(bcPad)
+	for i := range int(hdrBC.SectionCount) {
+		d, _ := wire.ParseSectionDescriptor(bcPad[wire.HeaderSize+i*wire.SectionDescriptorSize:])
+		if d.Kind == wire.SectionKindFixedVector && d.RecordStride == 12 {
+			bcPad[d.ByteOffset+11] = 0xAA
+		}
+	}
+	if err := bytecode_pwk.VerifyCompiledFileSet(bcPad, &compatibleLimits); !errors.Is(err, wire.ErrNonCanonical) {
+		t.Fatalf("struct tail pad expected ErrNonCanonical, got %v", err)
+	}
+
+	// SecRoot uses only the first two presence bits.
+	maskBad := append([]byte(nil), base...)
+	maskBad[recordDescriptor.ByteOffset+secRootBitmaskOffset] |= 0x04
+	if err := sec_pwk.VerifySecRoot(maskBad, &compatibleLimits); !errors.Is(err, wire.ErrNonCanonical) {
+		t.Fatalf("unused bitmask bit expected ErrNonCanonical, got %v", err)
+	}
+	// The stored integer must be zero when the field is absent.
+	nullSmug := append([]byte(nil), base...)
+	nullSmug[recordDescriptor.ByteOffset+secRootBitmaskOffset] &^= 0x01
+	if err := sec_pwk.VerifySecRoot(nullSmug, &compatibleLimits); !errors.Is(err, wire.ErrNonCanonical) {
+		t.Fatalf("masked-off non-zero slot expected ErrNonCanonical, got %v", err)
+	}
+	uBase, err := sec_pwk.EncodeSecRoot(nil, &sec_pwk.SecRoot{U: sec_pwk.InlineUnionFlag{Value: true}})
+	if err != nil {
+		t.Fatalf("encode union: %v", err)
+	}
+	_, uRDesc := findDescriptorOffset(t, uBase, sec_pwk.RootSecRootSectionID)
+	recSlice := uBase[uRDesc.ByteOffset : uRDesc.ByteOffset+uRDesc.RecordStride]
+	unionOff := -1
+	for offset := 0; offset+8 <= len(recSlice); offset += 4 {
+		if recSlice[offset] == uint8(sec_pwk.InlineUnionTagFlag) &&
+			recSlice[offset+1] == 0 && recSlice[offset+2] == 0 && recSlice[offset+3] == 0 &&
+			binary.LittleEndian.Uint32(recSlice[offset+4:offset+8]) == 1 {
+			unionOff = offset
+			break
+		}
+	}
+	if unionOff < 0 {
+		t.Fatalf("could not locate union slot")
+	}
+	uPadBad := append([]byte(nil), uBase...)
+	uPadBad[int(uRDesc.ByteOffset)+unionOff+1] = 0x01
+	if err := sec_pwk.VerifySecRoot(uPadBad, &compatibleLimits); !errors.Is(err, wire.ErrNonCanonical) {
+		t.Fatalf("union pad expected ErrNonCanonical, got %v", err)
+	}
+	uUpperBad := append([]byte(nil), uBase...)
+	binary.LittleEndian.PutUint32(uUpperBad[int(uRDesc.ByteOffset)+unionOff+4:int(uRDesc.ByteOffset)+unionOff+8], 0x0101)
+	if err := sec_pwk.VerifySecRoot(uUpperBad, &compatibleLimits); !errors.Is(err, wire.ErrInvalidValue) {
+		t.Fatalf("union bool upper bytes expected ErrInvalidValue, got %v", err)
+	}
+
+	enumBuffer, err := sec_pwk.EncodeSecRoot(nil, &sec_pwk.SecRoot{Closed: sec_pwk.ClosedKindOne, Open: sec_pwk.OpenKindNext})
+	if err != nil {
+		t.Fatalf("encode enum: %v", err)
+	}
+	_, eRDesc := findDescriptorOffset(t, enumBuffer, sec_pwk.RootSecRootSectionID)
+	// Both enum fields contain the byte 1 in the encoded record.
+	var enumOffs []int
+	for offset := 0; offset < int(eRDesc.RecordStride); offset++ {
+		if enumBuffer[int(eRDesc.ByteOffset)+offset] == 1 {
+			enumOffs = append(enumOffs, offset)
+		}
+	}
+	if len(enumOffs) < 2 {
+		t.Fatalf("expected 2 enum offsets, got %v", enumOffs)
+	}
+	// Equal alignment keeps Closed before Open.
+	closedBad := append([]byte(nil), enumBuffer...)
+	closedBad[int(eRDesc.ByteOffset)+enumOffs[0]] = 99
+	if err := sec_pwk.VerifySecRoot(closedBad, &compatibleLimits); !errors.Is(err, wire.ErrInvalidValue) {
+		t.Fatalf("closed enum unknown expected ErrInvalidValue, got %v", err)
+	}
+	openUnknown := append([]byte(nil), enumBuffer...)
+	openUnknown[int(eRDesc.ByteOffset)+enumOffs[1]] = 99
+	if err := sec_pwk.VerifySecRoot(openUnknown, &compatibleLimits); err != nil {
+		t.Fatalf("@open enum unknown in compatible expected nil, got %v", err)
+	}
+	if err := sec_pwk.VerifySecRoot(openUnknown, &strict); !errors.Is(err, wire.ErrInvalidValue) {
+		t.Fatalf("@open enum unknown in strict expected ErrInvalidValue, got %v", err)
+	}
+
+	if err := sec_pwk.VerifySecRoot(base, &strict); err != nil {
+		t.Fatalf("base with -0.0 on @raw_ieee754 should pass strict: %v", err)
+	}
+	strictSkipUTF8 := wire.DefaultVerifyLimits(wire.WithStrictCanonical(), wire.WithSkipUTF8Check(true))
+	if err := sec_pwk.VerifySecRoot(base, &strictSkipUTF8); !errors.Is(err, wire.ErrNonCanonical) {
+		t.Fatalf("SkipUTF8Check in strict expected ErrNonCanonical, got %v", err)
+	}
+	// The canonical float slot holds 2.5 in the unmodified record.
+	f64Bad := append([]byte(nil), base...)
+	bits25 := math.Float64bits(2.5)
+	for offset := 8; offset+8 <= int(recordDescriptor.RecordStride); offset += 8 {
+		if binary.LittleEndian.Uint64(f64Bad[int(recordDescriptor.ByteOffset)+offset:int(recordDescriptor.ByteOffset)+offset+8]) == bits25 {
+			binary.LittleEndian.PutUint64(f64Bad[int(recordDescriptor.ByteOffset)+offset:int(recordDescriptor.ByteOffset)+offset+8], math.Float64bits(math.Copysign(0, -1)))
+			break
+		}
+	}
+	if err := sec_pwk.VerifySecRoot(f64Bad, &compatibleLimits); !errors.Is(err, wire.ErrNonCanonical) {
+		t.Fatalf("-0.0 on canonical f64 expected ErrNonCanonical, got %v", err)
+	}
+
+	orphanStr := append([]byte(nil), base...)
+	// Clearing the only reference to "root" leaves an orphan in the string slab.
+	vBase, _ := sec_pwk.OpenSecRoot(base, &compatibleLimits)
+	nameReference := vBase.NameReference()
+	for offset := 8; offset+4 <= int(recordDescriptor.RecordStride); offset += 4 {
+		if binary.LittleEndian.Uint32(orphanStr[int(recordDescriptor.ByteOffset)+offset:int(recordDescriptor.ByteOffset)+offset+4]) == nameReference {
+			binary.LittleEndian.PutUint32(orphanStr[int(recordDescriptor.ByteOffset)+offset:int(recordDescriptor.ByteOffset)+offset+4], 0)
+			break
+		}
+	}
+	if err := sec_pwk.VerifySecRoot(orphanStr, &compatibleLimits); err != nil {
+		t.Fatalf("orphan string in compatible should pass: %v", err)
+	}
+	if err := sec_pwk.VerifySecRoot(orphanStr, &strict); !errors.Is(err, wire.ErrNonCanonical) {
+		t.Fatalf("orphan string in strict expected ErrNonCanonical, got %v", err)
+	}
+
+	badCompatibility := append([]byte(nil), base...)
+	badCompatibility[16] ^= 0xFF
+	if err := sec_pwk.VerifySecRoot(badCompatibility, &strict); !errors.Is(err, wire.ErrSchemaMismatch) {
+		t.Fatalf("strict SchemaCompatibilityID mutation expected ErrSchemaMismatch, got %v", err)
+	}
+}
+
+func TestTraversalAndSizeLimits(t *testing.T) {
+	compatibleLimits := wire.DefaultVerifyLimits()
+
+	cycA := &bytecode_pwk.TypeDescriptor{Name: "A"}
+	cycB := &bytecode_pwk.TypeDescriptor{Name: "B", Element: cycA}
+	cycA.Element = cycB
+	if _, err := bytecode_pwk.EncodeCompiledFileSet(nil, &bytecode_pwk.CompiledFileSet{
+		Root: &bytecode_pwk.CompiledFunction{TypeTableDescriptors: []*bytecode_pwk.TypeDescriptor{cycA}},
+	}); !errors.Is(err, wire.ErrCycleOrDAGBomb) {
+		t.Fatalf("encoder cycle expected ErrCycleOrDAGBomb, got %v", err)
+	}
+
+	leaf := &bytecode_pwk.TypeDescriptor{Kind: bytecode_pwk.TypeDescKindBasic, Name: "leaf"}
+	parent := &bytecode_pwk.TypeDescriptor{
+		Kind:   bytecode_pwk.TypeDescKindStruct,
+		Name:   "parent",
+		Fields: []bytecode_pwk.TypeDescField{{Name: "f", TypeDescriptor: leaf}},
+	}
+	dagWire, err := bytecode_pwk.EncodeCompiledFileSet(nil, &bytecode_pwk.CompiledFileSet{
+		Root: &bytecode_pwk.CompiledFunction{TypeTableDescriptors: []*bytecode_pwk.TypeDescriptor{parent}},
+	})
+	if err != nil {
+		t.Fatalf("encode dagWire: %v", err)
+	}
+	// The back reference turns the parent into its own descendant.
+	cycWire := append([]byte(nil), dagWire...)
+	hdrDag, _ := wire.ParseHeader(cycWire)
+	for i := range int(hdrDag.SectionCount) {
+		d, _ := wire.ParseSectionDescriptor(cycWire[wire.HeaderSize+i*wire.SectionDescriptorSize:])
+		// Only the field table has one record besides the root.
+		if d.Kind == wire.SectionKindRecordTable && d.RecordCount == 1 && d.ID != bytecode_pwk.RootCompiledFileSetSectionID {
+			rec := cycWire[d.ByteOffset : d.ByteOffset+d.RecordStride]
+			for offset := 0; offset+4 <= len(rec); offset += 4 {
+				if binary.LittleEndian.Uint32(rec[offset:offset+4]) == 2 {
+					binary.LittleEndian.PutUint32(rec[offset:offset+4], 1)
+					if err := bytecode_pwk.VerifyCompiledFileSet(cycWire, &compatibleLimits); errors.Is(err, wire.ErrCycleOrDAGBomb) {
+						goto cycleDetected
+					}
+					binary.LittleEndian.PutUint32(rec[offset:offset+4], 2)
+				}
+			}
+		}
+	}
+	t.Fatalf("failed to trigger 2-hop mutual @dag cycle detection")
+cycleDetected:
+
+	// Sharing both edges at each level gives 63 doublings in 64 nodes.
+	nodes := make([]*bytecode_pwk.TypeDescriptor, 64)
+	nodes[63] = &bytecode_pwk.TypeDescriptor{Kind: bytecode_pwk.TypeDescKindBasic, Name: "base"}
+	for i := 62; i >= 0; i-- {
+		nodes[i] = &bytecode_pwk.TypeDescriptor{
+			Kind:    bytecode_pwk.TypeDescKindMap,
+			Key:     nodes[i+1],
+			Value:   nodes[i+1],
+		}
+	}
+	bombBuffer, err := bytecode_pwk.EncodeCompiledFileSet(nil, &bytecode_pwk.CompiledFileSet{
+		Root: &bytecode_pwk.CompiledFunction{TypeTableDescriptors: []*bytecode_pwk.TypeDescriptor{nodes[0]}},
+	})
+	if err != nil {
+		t.Fatalf("encode diamond bomb: %v", err)
+	}
+	if err := bytecode_pwk.VerifyCompiledFileSet(bombBuffer, &compatibleLimits); !errors.Is(err, wire.ErrCycleOrDAGBomb) {
+		t.Fatalf("64-node diamond bomb expected ErrCycleOrDAGBomb, got %v", err)
+	}
+	if a := testing.AllocsPerRun(5, func() {
+		_ = bytecode_pwk.VerifyCompiledFileSet(bombBuffer, &compatibleLimits)
+	}); a != 0 {
+		t.Fatalf("diamond bomb rejection allocs = %v, want 0", a)
+	}
+
+	var deep *sec_pwk.TreeNode
+	for i := 300; i >= 0; i-- {
+		if deep == nil {
+			deep = &sec_pwk.TreeNode{Val: uint32(i)}
+		} else {
+			deep = &sec_pwk.TreeNode{Val: uint32(i), Children: []sec_pwk.TreeNode{*deep}}
+		}
+	}
+	deepBuffer, err := sec_pwk.EncodeSecRoot(nil, &sec_pwk.SecRoot{Tree: deep})
+	if err != nil {
+		t.Fatalf("encode deep tree: %v", err)
+	}
+	if err := sec_pwk.VerifySecRoot(deepBuffer, &compatibleLimits); !errors.Is(err, wire.ErrLimitExceeded) {
+		t.Fatalf("deep tree expected ErrLimitExceeded, got %v", err)
+	}
+	maxDepth512 := wire.DefaultVerifyLimits(wire.WithMaxDepth(512))
+	if err := sec_pwk.VerifySecRoot(deepBuffer, &maxDepth512); err != nil {
+		t.Fatalf("deep tree with MaxDepth=512 should succeed, got %v", err)
+	}
+
+	if _, err := sec_pwk.EncodeSecRoot(nil, &sec_pwk.SecRoot{
+		Items: []sec_pwk.ChildItem{{Key: "dup"}, {Key: "dup"}},
+	}); !errors.Is(err, wire.ErrUnsorted) {
+		t.Fatalf("duplicate @sorted_by key expected ErrUnsorted, got %v", err)
+	}
+	sortedBuffer, _ := sec_pwk.EncodeSecRoot(nil, &sec_pwk.SecRoot{
+		Items: []sec_pwk.ChildItem{{Key: "a"}, {Key: "b"}},
+	})
+	unsortedBuffer := append([]byte(nil), sortedBuffer...)
+	hdrS, _ := wire.ParseHeader(unsortedBuffer)
+	for i := range int(hdrS.SectionCount) {
+		d, _ := wire.ParseSectionDescriptor(unsortedBuffer[wire.HeaderSize+i*wire.SectionDescriptorSize:])
+		if d.Kind == wire.SectionKindRecordTable && d.RecordCount == 2 {
+			// The sort key occupies the first four bytes of each record.
+			r0 := int(d.ByteOffset)
+			r1 := r0 + int(d.RecordStride)
+			k0 := binary.LittleEndian.Uint32(unsortedBuffer[r0 : r0+4])
+			k1 := binary.LittleEndian.Uint32(unsortedBuffer[r1 : r1+4])
+			binary.LittleEndian.PutUint32(unsortedBuffer[r0:r0+4], k1)
+			binary.LittleEndian.PutUint32(unsortedBuffer[r1:r1+4], k0)
+		}
+	}
+	if err := sec_pwk.VerifySecRoot(unsortedBuffer, &compatibleLimits); !errors.Is(err, wire.ErrUnsorted) {
+		t.Fatalf("swapped @sorted_by keys expected ErrUnsorted, got %v", err)
+	}
+
+	base := makeValidSecRoot(t)
+	maxSections1 := wire.DefaultVerifyLimits(wire.WithMaxSections(1))
+	if err := sec_pwk.VerifySecRoot(base, &maxSections1); !errors.Is(err, wire.ErrLimitExceeded) {
+		t.Fatalf("MaxSections expected ErrLimitExceeded, got %v", err)
+	}
+	maxStrings1 := wire.DefaultVerifyLimits(wire.WithMaxStrings(1))
+	if err := sec_pwk.VerifySecRoot(base, &maxStrings1); !errors.Is(err, wire.ErrLimitExceeded) {
+		t.Fatalf("MaxStrings expected ErrLimitExceeded, got %v", err)
+	}
+	maxRecords1 := wire.DefaultVerifyLimits(wire.WithMaxRecordsTotal(1))
+	if err := sec_pwk.VerifySecRoot(base, &maxRecords1); !errors.Is(err, wire.ErrLimitExceeded) {
+		t.Fatalf("MaxRecordsTotal expected ErrLimitExceeded, got %v", err)
+	}
+	maxDAGNodes1 := wire.DefaultVerifyLimits(wire.WithMaxDAGNodes(1))
+	if err := bytecode_pwk.VerifyCompiledFileSet(dagWire, &maxDAGNodes1); !errors.Is(err, wire.ErrLimitExceeded) {
+		t.Fatalf("MaxDAGNodes expected ErrLimitExceeded, got %v", err)
+	}
+}
+
+func TestBufferOwnershipAndPartialDecoding(t *testing.T) {
+	compatibleLimits := wire.DefaultVerifyLimits()
+
+	var detached wire.DetachedStrings
+	var copiedName string
+	var nameReference uint32
+	var wp weak.Pointer[byte]
+	func() {
+		bigBlob := make([]byte, 2<<20)
+		bigBlob[0] = 0x42
+		buffer, err := sec_pwk.EncodeSecRoot(nil, &sec_pwk.SecRoot{
+			Name: "persistent-name-longer-than-thirty-two-bytes-to-force-heap",
+			Blob: bigBlob,
+		})
+		if err != nil {
+			t.Fatalf("encode big: %v", err)
+		}
+		wp = weak.Make(&buffer[0])
+		view, err := sec_pwk.OpenSecRoot(buffer, &compatibleLimits)
+		if err != nil {
+			t.Fatalf("open big: %v", err)
+		}
+		copiedName = view.Name()
+		nameReference = view.NameReference()
+		detached = view.CloneStringSlab()
+	}()
+	for range 10 {
+		runtime.GC()
+		if wp.Value() == nil {
+			break
+		}
+	}
+	if wp.Value() != nil {
+		t.Fatalf("parent wire buffer was pinned after Field() + CloneStringSlab()")
+	}
+	if copiedName != "persistent-name-longer-than-thirty-two-bytes-to-force-heap" {
+		t.Fatalf("copied name corrupted: %q", copiedName)
+	}
+	if detached.String(nameReference) != copiedName {
+		t.Fatalf("detached string mismatch: %q", detached.String(nameReference))
+	}
+
+	pooled := makeValidSecRoot(t)
+	clonedView, err := sec_pwk.OpenSecRootClone(pooled, &compatibleLimits)
+	if err != nil {
+		t.Fatalf("OpenSecRootClone: %v", err)
+	}
+	var group sync.WaitGroup
+	group.Go(func() {
+		for index := range pooled {
+			pooled[index] = 0xFF
+		}
+	})
+	if clonedView.Name() != "root" || !bytes.Equal(clonedView.Blob(), []byte{1, 2, 3}) {
+		t.Fatalf("cloned view corrupted by caller buffer mutation")
+	}
+	group.Wait()
+
+	// Seven bytes of metadata put the nested frame at an unaligned offset.
+	nestedAST, err := ast_pwk.EncodeTemplateAST(nil, &ast_pwk.TemplateAST{
+		SourcePath: new("page.html"),
+		RootNodes:  []ast_pwk.TemplateNode{{TagName: "p", TextContent: "hello"}},
+	})
+	if err != nil {
+		t.Fatalf("encode nested AST: %v", err)
+	}
+	collBytes, err := collection_pwk.EncodeStaticCollection(nil, &collection_pwk.StaticCollection{
+		Items: []collection_pwk.ContentItem{
+			{
+				Slug:         "intro",
+				MetadataJSON: []byte("{\"a\":1}"),
+				ContentAST:   nestedAST,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("encode collection: %v", err)
+	}
+	collView, err := collection_pwk.OpenStaticCollection(collBytes, &compatibleLimits)
+	if err != nil {
+		t.Fatalf("open collection: %v", err)
+	}
+	item, ok := collView.FindItems("intro")
+	if !ok {
+		t.Fatalf("FindItems failed")
+	}
+	innerView, err := ast_pwk.OpenTemplateAST(item.ContentAST(), &compatibleLimits)
+	if err != nil {
+		t.Fatalf("nested OpenTemplateAST on unaligned BlobSlab sub-slice failed: %v", err)
+	}
+	if sourcePath, ok := innerView.SourcePath(); !ok || sourcePath != "page.html" || innerView.RootNodesAt(0).TagName() != "p" {
+		t.Fatalf("nested AST content mismatch")
+	}
+
+	pwc1 := makeValidSecRoot(t)
+	copy(pwc1[:4], "PWC1")
+	if err := sec_pwk.VerifySecRoot(pwc1, &compatibleLimits); !errors.Is(err, wire.ErrInvalidMagic) {
+		t.Fatalf("PWC1 magic expected ErrInvalidMagic, got %v", err)
+	}
+
+	corruptPartial := makeValidSecRoot(t)
+	_, rootDescriptor := findDescriptorOffset(t, corruptPartial, sec_pwk.RootSecRootSectionID)
+	for i := range int(rootDescriptor.RecordStride) {
+		corruptPartial[int(rootDescriptor.ByteOffset)+i] = 0xFF
+	}
+	secView, err := sec_pwk.OpenSecRootSection(corruptPartial, sec_pwk.RootSecRootSectionID, &compatibleLimits)
+	if err != nil {
+		t.Fatalf("OpenSecRootSection failed: %v", err)
+	}
+	pv, ok := secView.SecRootAt(0)
+	if !ok {
+		t.Fatalf("SecRootAt(0) failed")
+	}
+	if _, ok := pv.Name(); ok {
+		t.Fatalf("expected corrupt cross-section StringReference to return ok=false")
+	}
+	if _, ok := pv.Blob(); ok {
+		t.Fatalf("expected corrupt cross-section BlobReference to return ok=false")
+	}
+	if _, ok := pv.Tree(); ok {
+		t.Fatalf("expected corrupt cross-section Ref[TreeNode] to return ok=false")
+	}
+	if _, _, ok := pv.ItemsRange(); ok {
+		t.Fatalf("expected corrupt cross-section SliceReference to return ok=false")
+	}
+}

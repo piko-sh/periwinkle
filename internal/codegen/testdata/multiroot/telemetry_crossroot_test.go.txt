@@ -1,0 +1,186 @@
+package telemetry_multiroot
+
+import (
+	"errors"
+	"testing"
+
+	"piko.sh/periwinkle/wire"
+)
+
+func crossRootLimits(mode wire.VerifyMode) *wire.VerifyLimits {
+	limits := wire.DefaultVerifyLimits()
+	limits.Mode = mode
+	return &limits
+}
+
+func crossRootFrames(t *testing.T) ([]byte, []byte) {
+	t.Helper()
+	batch, err := EncodeTelemetryBatch(nil, &TelemetryBatch{SiteID: "site", Logs: []LogLine{{Level: "info", Fields: []KV{{Key: "k", Value: "v"}}}}})
+	if err != nil {
+		t.Fatalf("EncodeTelemetryBatch: %v", err)
+	}
+	ack, err := EncodeIngestAck(nil, &IngestAck{OK: true, Frames: 3, Events: 9, Message: "accepted"})
+	if err != nil {
+		t.Fatalf("EncodeIngestAck: %v", err)
+	}
+	return batch, ack
+}
+
+func withExtraKVSection(t *testing.T, frame []byte) []byte {
+	t.Helper()
+	header, err := wire.ParseHeader(frame)
+	if err != nil {
+		t.Fatalf("ParseHeader: %v", err)
+	}
+	type section struct {
+		descriptor wire.SectionDescriptor
+		data       []byte
+	}
+	var sections []section
+	for index := range int(header.SectionCount) {
+		descriptor, err := wire.ParseSectionDescriptor(frame[wire.HeaderSize+index*wire.SectionDescriptorSize:])
+		if err != nil {
+			t.Fatalf("ParseSectionDescriptor: %v", err)
+		}
+		sections = append(sections, section{descriptor: descriptor, data: frame[descriptor.ByteOffset : descriptor.ByteOffset+descriptor.ByteLength]})
+	}
+	extra := section{
+		descriptor: wire.SectionDescriptor{ByteLength: pwkStride_KV_E0, RecordCount: 1, RecordStride: pwkStride_KV_E0, ID: pwkSectionID_KV, Kind: wire.SectionKindRecordTable},
+		data:       make([]byte, pwkStride_KV_E0),
+	}
+	position := len(sections)
+	for index := range sections {
+		if sections[index].descriptor.ID > extra.descriptor.ID {
+			position = index
+			break
+		}
+	}
+	sections = append(sections[:position], append([]section{extra}, sections[position:]...)...)
+	descriptors := make([]wire.SectionDescriptor, len(sections))
+	slots := make([]uint16, len(sections))
+	offsets := make([]uint32, len(sections))
+	for index := range sections {
+		descriptors[index] = sections[index].descriptor
+		slots[index] = uint16(index)
+	}
+	total, err := wire.LayoutFrame(descriptors, slots, offsets, 0)
+	if err != nil {
+		t.Fatalf("LayoutFrame: %v", err)
+	}
+	output := make([]byte, total)
+	header.SectionCount = uint16(len(sections))
+	header.TotalByteLength = uint32(total)
+	header.Flags = 0
+	header.PayloadCRC32C = 0
+	if err := wire.WriteFrameDirectory(output, header, descriptors); err != nil {
+		t.Fatalf("WriteFrameDirectory: %v", err)
+	}
+	for index := range sections {
+		copy(output[descriptors[index].ByteOffset:], sections[index].data)
+	}
+	return output
+}
+
+func TestCrossRootRejection(t *testing.T) {
+	batch, ack := crossRootFrames(t)
+	for _, mode := range []wire.VerifyMode{wire.VerifyCompatible, wire.VerifyStrictCanonical} {
+		limits := crossRootLimits(mode)
+		if _, err := OpenIngestAck(batch, limits); !errors.Is(err, wire.ErrInvalidDirectory) {
+			t.Fatalf("OpenIngestAck accepted a TelemetryBatch frame: %v", err)
+		}
+		if _, err := OpenTelemetryBatch(ack, limits); !errors.Is(err, wire.ErrInvalidDirectory) {
+			t.Fatalf("OpenTelemetryBatch accepted an IngestAck frame: %v", err)
+		}
+		if err := VerifyIngestAck(batch, limits); !errors.Is(err, wire.ErrInvalidDirectory) {
+			t.Fatalf("VerifyIngestAck accepted a TelemetryBatch frame: %v", err)
+		}
+		if _, err := OpenIngestAckSection(batch, RootIngestAckSectionID, limits); !errors.Is(err, wire.ErrInvalidDirectory) {
+			t.Fatalf("OpenIngestAckSection accepted a TelemetryBatch frame: %v", err)
+		}
+		if _, err := OpenIngestAckDirectory(batch, limits); !errors.Is(err, wire.ErrInvalidDirectory) {
+			t.Fatalf("OpenIngestAckDirectory accepted a TelemetryBatch frame: %v", err)
+		}
+		if _, err := OpenTelemetryBatchDirectory(ack, limits); !errors.Is(err, wire.ErrInvalidDirectory) {
+			t.Fatalf("OpenTelemetryBatchDirectory accepted an IngestAck frame: %v", err)
+		}
+		if _, err := OpenIngestAckHeader(batch, limits); !errors.Is(err, wire.ErrInvalidDirectory) {
+			t.Fatalf("OpenIngestAckHeader accepted a TelemetryBatch frame: %v", err)
+		}
+		if _, err := OpenTelemetryBatch(batch, limits); err != nil {
+			t.Fatalf("OpenTelemetryBatch rejected its own frame: %v", err)
+		}
+		if _, err := OpenIngestAck(ack, limits); err != nil {
+			t.Fatalf("OpenIngestAck rejected its own frame: %v", err)
+		}
+	}
+}
+
+func TestPeekRoot(t *testing.T) {
+	batch, ack := crossRootFrames(t)
+	if kind, err := PeekTelemetryRoot(batch); err != nil || kind != TelemetryRootKindTelemetryBatch {
+		t.Fatalf("PeekTelemetryRoot(batch) = %d, %v", kind, err)
+	}
+	if kind, err := PeekTelemetryRoot(ack); err != nil || kind != TelemetryRootKindIngestAck {
+		t.Fatalf("PeekTelemetryRoot(ack) = %d, %v", kind, err)
+	}
+	if _, err := PeekTelemetryRoot(ack[:8]); err == nil {
+		t.Fatal("PeekTelemetryRoot accepted a truncated frame")
+	}
+}
+
+func TestUnreachableSectionStrictness(t *testing.T) {
+	_, ack := crossRootFrames(t)
+	crafted := withExtraKVSection(t, ack)
+	if err := VerifyIngestAck(crafted, crossRootLimits(wire.VerifyStrictCanonical)); !errors.Is(err, wire.ErrNonCanonical) {
+		t.Fatalf("strict VerifyIngestAck accepted a section the root cannot reach: %v", err)
+	}
+	if _, err := OpenIngestAckSection(crafted, RootIngestAckSectionID, crossRootLimits(wire.VerifyStrictCanonical)); !errors.Is(err, wire.ErrNonCanonical) {
+		t.Fatalf("strict OpenIngestAckSection accepted a section the root cannot reach: %v", err)
+	}
+	if _, err := OpenIngestAckDirectory(crafted, crossRootLimits(wire.VerifyStrictCanonical)); !errors.Is(err, wire.ErrNonCanonical) {
+		t.Fatalf("strict OpenIngestAckDirectory accepted a section the root cannot reach: %v", err)
+	}
+	directory, err := OpenIngestAckDirectory(crafted, crossRootLimits(wire.VerifyCompatible))
+	if err != nil {
+		t.Fatalf("compatible OpenIngestAckDirectory rejected an unreachable section: %v", err)
+	}
+	section, err := directory.Section(RootIngestAckSectionID)
+	if err != nil || section.Count() != 1 {
+		t.Fatalf("Section(root) = %d records, %v", section.Count(), err)
+	}
+	view, err := OpenIngestAck(crafted, crossRootLimits(wire.VerifyCompatible))
+	if err != nil {
+		t.Fatalf("compatible OpenIngestAck rejected an unreachable section: %v", err)
+	}
+	decoded := view.Decode()
+	if !decoded.OK || decoded.Frames != 3 || decoded.Events != 9 || decoded.Message != "accepted" {
+		t.Fatalf("decoded %+v", decoded)
+	}
+	var decoder IngestAckDecoder
+	var reused IngestAck
+	view.DecodeInto(&reused, &decoder)
+	if reused != decoded {
+		t.Fatalf("DecodeInto gave %+v, want %+v", reused, decoded)
+	}
+}
+
+func TestSharedFingerprint(t *testing.T) {
+	batch, ack := crossRootFrames(t)
+	batchHeader, err := wire.ParseHeader(batch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ackHeader, err := wire.ParseHeader(ack)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if batchHeader.SchemaFingerprint != ExpectedSchemaFingerprint || ackHeader.SchemaFingerprint != ExpectedSchemaFingerprint {
+		t.Fatal("roots do not share the schema fingerprint")
+	}
+	if batchHeader.SchemaCompatibilityID != ExpectedSchemaCompatibilityID || ackHeader.SchemaCompatibilityID != ExpectedSchemaCompatibilityID {
+		t.Fatal("roots do not share the schema compatibility ID")
+	}
+	if ExpectedTelemetryBatchSchemaFingerprint != ExpectedSchemaFingerprint || ExpectedIngestAckSchemaCompatibilityID != ExpectedSchemaCompatibilityID {
+		t.Fatal("per-root identity aliases differ from the schema identity")
+	}
+}

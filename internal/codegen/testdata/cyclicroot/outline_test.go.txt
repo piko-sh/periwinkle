@@ -1,0 +1,434 @@
+// Copyright 2026 PolitePixels Limited
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package outline_pwk
+
+import (
+	"bytes"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"reflect"
+	"runtime/debug"
+	"testing"
+
+	"piko.sh/periwinkle/wire"
+)
+
+const outlineJSONStackLimit = 256 << 20
+
+func buildOutline(depth, fanout int) (Node, uint64) {
+	counter := 0
+	var total uint64
+	var build func(level int) Node
+	build = func(level int) Node {
+		counter++
+		total += uint64(counter)
+		node := Node{
+			Title:  fmt.Sprintf("node %d", counter),
+			Weight: uint32(counter),
+			Span:   Span{Start: uint32(counter), End: uint32(counter + 3)},
+			Labels: []string{"a", fmt.Sprintf("l%d", counter%5)},
+		}
+		if counter%2 == 0 {
+			kind := KindLIST
+			node.Kind = &kind
+			node.Marker = MarkerLabel{Value: fmt.Sprintf("m%d", counter)}
+		} else {
+			node.Marker = MarkerNumber{Value: uint32(counter)}
+		}
+		if level < depth {
+			node.Children = make([]Node, fanout)
+			for index := range node.Children {
+				node.Children[index] = build(level + 1)
+			}
+		}
+		return node
+	}
+	root := build(0)
+	return root, total
+}
+
+func buildOutlineChain(length int) Node {
+	nodes := make([]Node, length)
+	for index := range nodes {
+		nodes[index].Weight = uint32(index)
+		nodes[index].Marker = MarkerNumber{Value: uint32(index)}
+		if index+1 < length {
+			nodes[index].Children = nodes[index+1 : index+2]
+		}
+	}
+	return nodes[0]
+}
+
+func encodeOutline(t *testing.T, root *Node) []byte {
+	t.Helper()
+	data, err := EncodeNode(nil, root)
+	if err != nil {
+		t.Fatalf("EncodeNode: %v", err)
+	}
+	return data
+}
+
+func sumWeights(view NodeView) uint64 {
+	total := uint64(view.Weight())
+	for index := range view.ChildrenLen() {
+		total += sumWeights(view.ChildrenAt(index))
+	}
+	return total
+}
+
+func TestOutlineRoundTrip(t *testing.T) {
+	root, total := buildOutline(3, 3)
+	data := encodeOutline(t, &root)
+	strictLimits := wire.DefaultVerifyLimits(wire.WithStrictCanonical())
+	view, err := OpenNode(data, &strictLimits)
+	if err != nil {
+		t.Fatalf("OpenNode: %v", err)
+	}
+	if got := sumWeights(view); got != total {
+		t.Fatalf("walk summed %d, want %d", got, total)
+	}
+	if decoded := view.Decode(); !reflect.DeepEqual(decoded, root) {
+		t.Fatalf("Decode differs:\n%#v\n%#v", decoded, root)
+	}
+	for _, mode := range []wire.StringMode{wire.CopyStrings, wire.PinStrings} {
+		var decoder NodeDecoder
+		decoder.SetStrings(mode)
+		for range 2 {
+			var decoded Node
+			view.DecodeInto(&decoded, &decoder)
+			if !reflect.DeepEqual(decoded, root) {
+				t.Fatalf("DecodeInto in mode %v differs", mode)
+			}
+		}
+	}
+	child := view.ChildrenAt(1)
+	if decoded := child.Decode(); !reflect.DeepEqual(decoded, root.Children[1]) {
+		t.Fatal("child Decode differs")
+	}
+	var childDecoder NodeDecoder
+	var childDecoded Node
+	child.DecodeInto(&childDecoded, &childDecoder)
+	if !reflect.DeepEqual(childDecoded, root.Children[1]) {
+		t.Fatal("child DecodeInto differs")
+	}
+	rendered, err := view.MarshalJSON()
+	if err != nil || !json.Valid(rendered) {
+		t.Fatalf("MarshalJSON gave %v", err)
+	}
+	inspected, err := InspectNodeJSON(data, nil)
+	if err != nil || !bytes.Contains(inspected, rendered) {
+		t.Fatalf("InspectNodeJSON gave %v", err)
+	}
+}
+
+func TestOutlineRecordGetterLeavesReceiver(t *testing.T) {
+	root, _ := buildOutline(2, 2)
+	view, err := OpenNode(encodeOutline(t, &root), nil)
+	if err != nil {
+		t.Fatalf("OpenNode: %v", err)
+	}
+	rootIndex := view.RecordIndex()
+	rootWeight := view.Weight()
+	count := view.sections[pwkSlot_Node].Count
+	cursor := view
+	for index := range count {
+		child := view.pwkGet_Node(index)
+		cursor.pwkSeek_Node(index)
+		if child.RecordIndex() != index || cursor.RecordIndex() != index || child.Weight() != cursor.Weight() || child.TitleBytes() == nil {
+			t.Fatalf("record %d read differently through pwkGet and pwkSeek", index)
+		}
+	}
+	if view.RecordIndex() != rootIndex || view.Weight() != rootWeight {
+		t.Fatal("record lookups changed the root view")
+	}
+}
+
+func TestOutlineWalkAndJSONDoNotAllocate(t *testing.T) {
+	root, total := buildOutline(3, 4)
+	view, err := OpenNode(encodeOutline(t, &root), nil)
+	if err != nil {
+		t.Fatalf("OpenNode: %v", err)
+	}
+	walkAllocs := testing.AllocsPerRun(10, func() {
+		if sumWeights(view) != total {
+			panic("walk mismatch")
+		}
+	})
+	if walkAllocs != 0 {
+		t.Fatalf("walking children allocated %v times", walkAllocs)
+	}
+	output := make([]byte, 0, 1<<20)
+	jsonAllocs := testing.AllocsPerRun(10, func() {
+		if _, err := view.AppendJSON(output[:0], 0); err != nil {
+			panic(err)
+		}
+	})
+	if jsonAllocs != 0 {
+		t.Fatalf("AppendJSON allocated %v times", jsonAllocs)
+	}
+}
+
+func appendJSONOnStack(view *NodeView, maxDepth uint32) ([]byte, error) {
+	type result struct {
+		err    error
+		output []byte
+	}
+	done := make(chan result, 1)
+	go func() {
+		output, err := view.AppendJSONLimits(nil, 1<<30, maxDepth)
+		done <- result{err: err, output: output}
+	}()
+	outcome := <-done
+	return outcome.output, outcome.err
+}
+
+func TestOutlineJSONDepthHardCap(t *testing.T) {
+	limit := int(wire.MaxJSONDepth)
+	verifyLimits := wire.DefaultVerifyLimits(wire.WithMaxDepth(1<<20), wire.WithMaxRecordsTotal(1<<22))
+	previous := debug.SetMaxStack(outlineJSONStackLimit)
+	defer debug.SetMaxStack(previous)
+
+	deepest := buildOutlineChain(limit)
+	deepestData := encodeOutline(t, &deepest)
+	deepestView, err := OpenNode(deepestData, &verifyLimits)
+	if err != nil {
+		t.Fatalf("OpenNode at the cap: %v", err)
+	}
+	output, err := appendJSONOnStack(&deepestView, 1<<30)
+	if err != nil || bytes.Count(output, []byte(`"Weight":`)) != limit {
+		t.Fatalf("a tree exactly at the cap gave %v", err)
+	}
+
+	tooDeep := buildOutlineChain(limit + 1)
+	tooDeepData := encodeOutline(t, &tooDeep)
+	tooDeepView, err := OpenNode(tooDeepData, &verifyLimits)
+	if err != nil {
+		t.Fatalf("OpenNode beyond the cap: %v", err)
+	}
+	for _, maxDepth := range []uint32{uint32(limit) + 1, 1 << 30, ^uint32(0)} {
+		if _, err := appendJSONOnStack(&tooDeepView, maxDepth); !errors.Is(err, wire.ErrJSONDepthExceeded) || !errors.Is(err, wire.ErrLimitExceeded) {
+			t.Fatalf("maxDepth %d beyond the cap gave %v", maxDepth, err)
+		}
+	}
+	if _, err := appendJSONOnStack(&tooDeepView, 8); !errors.Is(err, wire.ErrLimitExceeded) || errors.Is(err, wire.ErrJSONDepthExceeded) {
+		t.Fatalf("a small caller limit gave %v", err)
+	}
+	if _, err := AppendInspectNodeJSON(nil, tooDeepData, &verifyLimits, 1<<30); !errors.Is(err, wire.ErrJSONDepthExceeded) {
+		t.Fatalf("InspectNodeJSON beyond the cap gave %v", err)
+	}
+}
+
+func TestOutlineOversizedSectionCountRejected(t *testing.T) {
+	root, _ := buildOutline(1, 2)
+	data := encodeOutline(t, &root)
+	header, err := wire.ParseHeader(data)
+	if err != nil {
+		t.Fatalf("ParseHeader: %v", err)
+	}
+	for index := range int(header.SectionCount) {
+		corrupt := bytes.Clone(data)
+		position := wire.HeaderSize + index*wire.SectionDescriptorSize + 8
+		binary.LittleEndian.PutUint32(corrupt[position:], 0x80000001)
+		oversizeLimits := wire.DefaultVerifyLimits(wire.WithMaxBytes(wire.MaxWireBytesV1), wire.WithMaxRecordsTotal(1<<40))
+		if _, err := OpenNode(corrupt, &oversizeLimits); err == nil {
+			t.Fatalf("a section count above 2^31 in descriptor %d was accepted", index)
+		}
+	}
+}
+
+func TestOutlinePartialView(t *testing.T) {
+	root, _ := buildOutline(2, 3)
+	data := encodeOutline(t, &root)
+	full, err := OpenNode(data, nil)
+	if err != nil {
+		t.Fatalf("OpenNode: %v", err)
+	}
+	section, err := OpenNodeSection(data, RootNodeSectionID, nil)
+	if err != nil {
+		t.Fatalf("OpenNodeSection: %v", err)
+	}
+	for index := range section.Count() {
+		partial, ok := section.NodeAt(index)
+		if !ok {
+			t.Fatalf("NodeAt(%d) failed", index)
+		}
+		node := full.pwkGet_Node(index)
+		kind, hasKind := node.Kind()
+		partialKind, partialHasKind := partial.Kind()
+		if partial.HasKind() != node.HasKind() || partialHasKind != hasKind || partialKind != kind {
+			t.Fatalf("record %d: partial kind %v %v, full kind %v %v", index, partialKind, partialHasKind, kind, hasKind)
+		}
+		if partial.Span().Start() != node.Span().Start() || partial.Span().End() != node.Span().End() {
+			t.Fatalf("record %d: partial span differs", index)
+		}
+		if partial.MarkerTag() != node.MarkerTag() || !partial.MarkerTag().Valid() {
+			t.Fatalf("record %d: partial marker tag %v, full %v", index, partial.MarkerTag(), node.MarkerTag())
+		}
+		marker := node.Marker()
+		switch partial.MarkerTag() {
+		case MarkerTagNumber:
+			number, _ := marker.AsNumber()
+			if partial.MarkerPayload() != number {
+				t.Fatalf("record %d: partial marker number differs", index)
+			}
+		case MarkerTagLabel:
+			label, _ := marker.AsLabel()
+			text, ok := section.StringBytesAt(partial.MarkerPayload())
+			if !ok || string(text) != label {
+				t.Fatalf("record %d: partial marker label %q, want %q", index, text, label)
+			}
+		default:
+			t.Fatalf("record %d: unexpected marker tag %v", index, partial.MarkerTag())
+		}
+	}
+}
+
+func readPartialNode(section *NodeSectionView, node NodePartialView) uint64 {
+	total := uint64(node.Weight())
+	if node.HasKind() {
+		kind, _ := node.Kind()
+		total += uint64(kind)
+	}
+	total += uint64(node.Span().Start()) + uint64(node.Span().End())
+	total += uint64(node.MarkerTag()) + uint64(node.MarkerPayload())
+	if node.MarkerTag() == MarkerTagLabel {
+		text, _ := section.StringBytesAt(node.MarkerPayload())
+		total += uint64(len(text))
+	}
+	title, _ := node.TitleBytes()
+	total += uint64(len(title))
+	if start, count, ok := node.LabelsRange(); ok {
+		total += uint64(start) + uint64(count)
+	}
+	if start, count, ok := node.ChildrenRange(); ok {
+		total += uint64(start) + uint64(count)
+	}
+	return total
+}
+
+func TestOutlinePartialViewCorruptInput(t *testing.T) {
+	root, _ := buildOutline(1, 2)
+	data := encodeOutline(t, &root)
+	limits := wire.DefaultVerifyLimits(wire.WithVerifyChecksum(false))
+	opened := 0
+	for position := range data {
+		for _, value := range []byte{0x00, 0x01, 0x7F, 0x80, 0xFF} {
+			corrupt := bytes.Clone(data)
+			corrupt[position] = value
+			section, err := OpenNodeSection(corrupt, RootNodeSectionID, &limits)
+			if err != nil {
+				continue
+			}
+			opened++
+			for index := range section.Count() + 2 {
+				node, ok := section.NodeAt(index)
+				if !ok {
+					continue
+				}
+				_ = readPartialNode(&section, node)
+			}
+		}
+	}
+	if opened == 0 {
+		t.Fatal("no corrupted frame opened as a section")
+	}
+	corrupt := bytes.Clone(data)
+	section, err := OpenNodeSection(corrupt, RootNodeSectionID, &limits)
+	if err != nil {
+		t.Fatalf("OpenNodeSection: %v", err)
+	}
+	record, ok := section.RecordBytesAt(0)
+	if !ok {
+		t.Fatal("RecordBytesAt(0) failed")
+	}
+	for index := range record {
+		record[index] = 0xFF
+	}
+	node, ok := section.NodeAt(0)
+	if !ok {
+		t.Fatal("NodeAt(0) failed after corruption")
+	}
+	if node.MarkerTag().Valid() {
+		t.Fatal("a corrupted union tag reported a valid variant")
+	}
+	if kind, ok := node.Kind(); !ok || kind.Valid() {
+		t.Fatalf("a corrupted enum gave %v %v", kind, ok)
+	}
+	if _, ok := section.StringBytesAt(node.MarkerPayload()); ok {
+		t.Fatal("a corrupted union payload resolved to a string")
+	}
+	if _, ok := node.TitleBytes(); ok {
+		t.Fatal("a corrupted title reference resolved")
+	}
+	_ = readPartialNode(&section, node)
+}
+
+func countOutline(node *Node) (nodes, labels int) {
+	nodes, labels = 1, len(node.Labels)
+	for index := range node.Children {
+		childNodes, childLabels := countOutline(&node.Children[index])
+		nodes += childNodes
+		labels += childLabels
+	}
+	return nodes, labels
+}
+
+func TestOutlineCountAccessors(t *testing.T) {
+	root, _ := buildOutline(2, 3)
+	view, err := OpenNode(encodeOutline(t, &root), nil)
+	if err != nil {
+		t.Fatalf("OpenNode: %v", err)
+	}
+	nodes, labels := countOutline(&root)
+	if view.NodeCount() != nodes || view.NodeLabelsElementCount() != labels {
+		t.Fatalf("counts are %d nodes and %d labels, want %d and %d", view.NodeCount(), view.NodeLabelsElementCount(), nodes, labels)
+	}
+	bare := Node{Marker: MarkerNumber{Value: 1}}
+	bareView, err := OpenNode(encodeOutline(t, &bare), nil)
+	if err != nil {
+		t.Fatalf("OpenNode: %v", err)
+	}
+	if bareView.NodeCount() != 1 || bareView.NodeLabelsElementCount() != 0 {
+		t.Fatalf("a single node without labels counts %d nodes and %d labels", bareView.NodeCount(), bareView.NodeLabelsElementCount())
+	}
+}
+
+func TestOutlineEncoderStartsCleanAfterAPanic(t *testing.T) {
+	first, _ := buildOutline(2, 2)
+	second, _ := buildOutline(1, 3)
+	want := encodeOutline(t, &second)
+	var encoder NodeEncoder
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("the interrupted encode did not panic")
+			}
+		}()
+		encoder.inUse = true
+		if err := encoder.pwkPlan(&first); err != nil {
+			t.Fatalf("pwkPlan: %v", err)
+		}
+		panic("interrupted encode")
+	}()
+	got, err := encoder.Encode(nil, &second)
+	if err != nil {
+		t.Fatalf("Encode after the panic: %v", err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatal("an encode after a recovered panic kept state from the interrupted value")
+	}
+}

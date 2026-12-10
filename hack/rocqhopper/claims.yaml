@@ -1,0 +1,2242 @@
+# Copyright 2026 PolitePixels Limited
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# This project stands against fascism, authoritarianism, and all forms of
+# oppression. We built this to empower people, not to enable those who would
+# strip others of their rights and dignity.
+
+schema: rh.catalogue/1
+
+grades:
+  - id: S
+    meaning: "Checked source-to-export refinement replayed in the Rocq kernel (`--require-formal-source`)."
+  - id: K
+    meaning: "Kernel-checked theorem (`rocqchk` certified) with measured or assumed model link."
+  - id: X
+    meaning: Exhaustive verification over a stated finite domain.
+  - id: C
+    meaning: "Compiler fact (`inline`, `allocates`, or `codegen boundschecks` verified by the Go compiler)."
+  - id: N
+    meaning: "Native RocqHopper falsification, differential, memory-effect, or cross-cell check."
+  - id: I
+    meaning: "Static inference (`releasetypestate`, borrow, lockset, failure, or narrowing analysis)."
+  - id: T
+    meaning: "Go unit, fuzz, race, or golden regression test."
+  - id: D
+    meaning: The contract has documentation only.
+
+relations:
+  - id: Eq
+    definition: "Exact equality of returned values, bytes, errors, and observable side effects."
+  - id: EqClass
+    definition: "Equality of returned values and sentinel error classes (`errors.Is`)."
+  - id: Refuse
+    definition: Refusal with the named sentinel error class and zero forbidden effects.
+  - id: NonMalleable
+    definition: >-
+      Under strict canonical verification, distinct valid wire buffers never decode to the same logical value.
+  - id: CrashSafe
+    definition: Readers see complete files. Acknowledged writes survive the modelled crashes.
+
+premises:
+  - id: E-ROCQ
+    scope: "Rocq 9.3.0 kernel and `rocqchk` (`rocqhopper` opam switch, OCaml 5.5.2)"
+    owner: Rocq
+  - id: E-RH
+    scope: "RocqHopper lowering, falsifier, memory-effect checker, and proof exporters"
+    owner: RocqHopper
+  - id: E-GOTC
+    scope: "Go 1.27.0 compiler, linker, escape analysis, and inliner"
+    owner: Go project
+  - id: E-GORT
+    scope: "Go 1.27.0 runtime, bounds checking, and garbage collector"
+    owner: Go project
+  - id: E-OS-FS
+    scope: "POSIX `os.Root` confinement, `O_EXCL`, `fsync`, and atomic `rename`"
+    owner: Host OS
+
+sections:
+  - id: P-WIRE
+    title: Wire framing and header verification
+    claims:
+      - id: P-WIRE-ALIGN
+        sources:
+          - file: wire/header.go
+            symbols: [Align8]
+        contract: >-
+          For inputs up to `MaxWireBytesV1`, `Align8` rounds up to the nearest multiple of eight.
+        relations: [Eq]
+        premises: [E-ROCQ, E-RH, E-GOTC]
+        grades: [K, C, N, I, T]
+        evidence:
+          files: [wire/header_test.go]
+          tests: [TestOverflowArithmeticAndAlignment]
+          contracts: [Align8]
+      - id: P-WIRE-HEADER
+        sources:
+          - file: wire/header.go
+            symbols: [WriteFrameHeader, ParseHeader, AllZero, checkChecksumFlagPolicy]
+        contract: >-
+          Writing and parsing a valid header preserves its encoded fields. Parsing requires 24 bytes first
+          (`ErrTruncated`), then checks magic (`ErrInvalidMagic`), version (`ErrUnsupportedVersion`) and flags
+          (`ErrUnsupportedFlags`). A compact root cannot have explicit descriptors. A short header cannot
+          carry a checksum. Full headers require 48 bytes (`ErrTruncated`) and zero reserved bytes
+          (`ErrNonCanonical`), in that order.
+        relations: [Eq, Refuse]
+        premises: [E-ROCQ, E-RH, E-GOTC]
+        grades: [K, C, N, I, T]
+        evidence:
+          proofs:
+            - rocq/proofs/wire/AllZero.v
+            - rocq/proofs/wire/HeaderByteSize.v
+            - rocq/proofs/wire/checkChecksumFlagPolicy.v
+            - rocq/proofs/spec/WireFrame.v
+          files: [wire/header.go, wire/header_test.go, wire/compact_root_test.go]
+          probes: [encodeHeaderForInverse]
+      - id: P-WIRE-PHASE0
+        sources:
+          - file: wire/header.go
+            symbols:
+              - OpenHeader
+              - OpenHeaderInto
+              - OpenHeaderAndVerifyChecksum
+              - OpenHeaderAndVerifyChecksumInto
+              - OpenHeaderNormalisedAndVerifyChecksumInto
+              - FlagShortHeader
+              - validateHeaderPhase0Identity
+              - validateHeaderStrictFlags
+              - validateHeaderChecksumPolicy
+              - validateHeaderDirectoryBounds
+        contract: >-
+          Before parsing, the opener checks the frame length against the 24-byte minimum, `MaxBytes` and
+          `MaxWireBytesV1` (`0x7FFFFFF8`), then checks divisibility by eight. The length must match
+          `TotalByteLength`. The opener enforces `MaxSections`, root IDs from 2 to 65534, the checksum policy
+          and space for every descriptor. `FlagShortHeader` selects a 24-byte header without a checksum or
+          fingerprint.
+        relations: [EqClass, Refuse, NonMalleable]
+        premises: [E-ROCQ, E-RH, E-GOTC]
+        grades: [K, C, N, I, T]
+        evidence:
+          proofs:
+            - rocq/proofs/wire/Phase0.v
+            - rocq/proofs/wire/Phase0Identity.v
+            - rocq/proofs/wire/Phase0StrictFlags.v
+            - rocq/proofs/wire/Phase0DirectoryBounds.v
+          files: [wire/header.go, wire/limits.go, wire/directory_test.go, wire/header_test.go]
+      - id: P-WIRE-IDENTITY
+        sources:
+          - file: wire/limits.go
+            symbols: [RequireFingerprint, WithRequireFingerprint]
+          - file: internal/codegen/emit_verify.go
+          - file: internal/codegen/emit.go
+          - file: internal/codegen/emit_partial.go
+          - file: internal/codegen/emit_lineage.go
+        contract: >-
+          The compatibility ID must match. For full headers, strict mode and `RequireFingerprint` each require
+          a matching 16-byte fingerprint. Compatible mode otherwise permits a different fingerprint. Strict
+          mode accepts short headers only with `StrictShortHeader`. Identity mismatches and short headers with
+          `RequireFingerprint` return `ErrSchemaMismatch`. `New<Root>Identity(salt)` computes both identifiers
+          once. `Verify<Root>WithIdentity`, `Open<Root>WithIdentity` and `EncodeWithIdentity` match the salted
+          calls without repeating SHA-256. `Open<Root>Section` and `Open<Root>Directory` use the unsalted
+          identity. Their `WithIdentity` variants accept a supplied identity for salted frames.
+        relations: [EqClass, Refuse]
+        premises: [E-RH, E-GOTC]
+        grades: [C, N, T]
+        evidence:
+          files: [internal/codegen/testdata/encode/runtime_test.go.txt]
+          tests: [TestGeneratedDirectoryMatchesOpenSection]
+          generated_tests:
+            - Test<Root>SchemaIdentity
+            - Test<Root>DirectoryMatchesSections
+            - TestRequireFingerprint
+          probes: [probeRequireFingerprintOption, rhProbeGeneratedSchemaIdentity]
+      - id: P-WIRE-LENGTHS
+        sources:
+          - file: wire/limits.go
+            symbols:
+              - MaxStringBytes
+              - MaxBlobBytes
+              - MaxSliceLength
+              - WithMaxStringBytes
+              - WithMaxBlobBytes
+              - WithMaxSliceLength
+              - normaliseMaxBytes
+              - defaultLimitU16
+              - defaultLimitU32
+              - defaultLimitU64
+          - file: wire/slab.go
+            symbols: [VerifyStringSlab, VerifyStringSlabLimits, VerifyBlobSlab, VerifyBlobSlabLimits]
+          - file: internal/codegen/emit_verify.go
+          - file: internal/codegen/emit_verify_records.go
+        contract: >-
+          Zero length limits default to `math.MaxUint32`. An otherwise valid slab fails with
+          `ErrLimitExceeded` exactly when a string or blob exceeds its byte limit. Generated verifiers check
+          slice and map counts after bounds and before ownership and ordering. Counts above `MaxSliceLength`
+          return `ErrLimitExceeded`. Tightening a limit never admits a previously rejected frame.
+        relations: [Refuse]
+        premises: [E-ROCQ, E-RH, E-GOTC]
+        grades: [K, C, N, I, T]
+        evidence:
+          files: [wire/limits_test.go]
+          tests: [TestGeneratedFrame]
+          generated_tests: [Fuzz<Root>LinearWorkBound]
+          probes: [probeStringSlabVerifyAndLookup, probeBlobSlabVerifyAndLookup]
+          contracts: [normaliseMaxBytes, defaultLimitU16, defaultLimitU32, defaultLimitU64]
+      - id: P-WIRE-LIMITS-SHARE
+        sources:
+          - file: wire/limits.go
+            symbols: [ResolveVerifyLimits, VerifyLimits.Scratch, WithVerifyScratch, VerifyScratch]
+        contract: >-
+          `ResolveVerifyLimits` never returns a pointer to the shared defaults. Nil limits copy the defaults
+          into the caller's fallback, so writing through the result cannot change the defaults later calls or
+          `DefaultVerifyLimits` see. Limits carrying a `Scratch` are single-goroutine and must not be shared
+          between concurrent checks.
+        relations: [Eq]
+        premises: [E-RH, E-GOTC]
+        grades: [C, N, D, T]
+        evidence:
+          tests: [TestResolveVerifyLimitsChecksDefaultsAndNonMutation]
+          directives: [allocates 0, inline]
+      - id: P-WIRE-CRC
+        sources:
+          - file: wire/header.go
+            symbols: [ComputeCRC32C, VerifyChecksum, checkChecksumFlagPolicy]
+        contract: >-
+          CRC32C covers the entire frame except the checksum field at bytes 24 to 27. A short header
+          (`FlagShortHeader`) cannot carry a checksum. A non-zero checksum without `FlagHasChecksum` returns
+          `ErrNonCanonical`. When verification is enabled, a mismatch returns `ErrChecksumMismatch`.
+        relations: [Eq, Refuse]
+        premises: [E-ROCQ, E-RH, E-GOTC]
+        grades: [K, C, N, I, T]
+        evidence:
+          proofs: [rocq/proofs/wire/checkChecksumFlagPolicy.v]
+          files: [wire/header.go, wire/limits.go, wire/header_test.go, wire/limits_test.go]
+      - id: P-WIRE-DIR
+        sources:
+          - file: wire/header.go
+            symbols:
+              - ParseSectionDescriptor
+              - writeSectionDescriptor
+              - OpenSection
+              - validateSectionBoundsCore
+              - validSectionFlags
+              - encodeSectionDescriptorCore
+              - SectionFlagOffsets16
+          - file: wire/directory.go
+            symbols: [VerifyDirectory, SectionSpec, scanDirectoryForSection, directoryCheck, directoryEntry]
+          - file: wire/section_directory.go
+            symbols: [OpenDirectory, Directory.Section, findSectionDescriptorIndex]
+          - file: wire/section_check.go
+            symbols: [CheckSectionDescriptor]
+          - file: wire/compact_root.go
+          - file: wire/partial_helpers.go
+            symbols: [PartialReferenceValid, PartialSliceValid, PartialSliceRange]
+        contract: >-
+          Explicit descriptors occupy 16 bytes each in ascending ID order with no directory tail padding. Only
+          string and blob slabs may set `SectionFlagOffsets16` (`0x01`). All other section flag bits must be
+          zero. Sections start at the next eight-byte boundary with zero padding. A compact root contains one
+          record immediately after the header, with stride equal to the payload length. Tables obey
+          `RecordCount * RecordStride == ByteLength`, `MaxRecordsTotal` and `MaxRecordStride`. Generated
+          readers check known sections against the schema. Strict mode requires current record strides and
+          rejects unknown sections. Compatible mode accepts complete earlier layouts and wider strides. It
+          skips unknown sections after checking their shape. A checked directory returns the same bounded
+          section as the corresponding section opener. `CheckSectionDescriptor` applies the same per-entry
+          order, placement and shape rules without reading section bytes, measures table lengths as the full
+          64-bit product of count and stride, and allocates nothing. Generated record verifiers also return
+          `ErrInvalidDirectory` for a stride shorter than the first epoch instead of skipping the table.
+        relations: [EqClass, Refuse, NonMalleable]
+        premises: [E-ROCQ, E-RH, E-GOTC]
+        grades: [S, K, C, N, I, T]
+        evidence:
+          proofs:
+            - rocq/proofs/wire/validateSectionBoundsCore.v
+            - rocq/proofs/wire/validSectionFlags.v
+            - rocq/proofs/wire/encodeSectionDescriptorCore.v
+            - rocq/proofs/wire/directoryEntry_*.v
+            - rocq/proofs/wire/DirectorySearch.v
+            - rocq/proofs/wire/Partial*.v
+            - rocq/proofs/spec/DescriptorTables.v
+          files:
+            - wire/directory_test.go
+            - wire/header_test.go
+            - wire/section_directory_test.go
+            - wire/compact_root_test.go
+          tests:
+            - FuzzVerifyDirectoryHostileBytes
+            - FuzzOpenSectionAndVerifyDirectoryGiveSameVerdict
+            - FuzzDirectoryPlacementFastPathMatchesSlowPath
+            - TestCheckSectionDescriptor
+            - TestCheckSectionDescriptorChargesRecords
+            - TestGeneratedRecordVerifiersRejectAShortStride
+          probes: [encodeSectionDescriptorForInverse, probeVerifyDirectoryHostileBytes]
+      - id: P-WIRE-FLOAT
+        sources:
+          - file: wire/float.go
+            symbols: [CanonicalF32Bits, CanonicalF64Bits, IsCanonicalF32Bits, IsCanonicalF64Bits]
+        contract: >-
+          Canonicalisation maps negative zero to positive zero and NaNs to `0x7FC00000` for float32 or
+          `0x7FF8000000000000` for float64. The canonicality check compares each pattern with its canonical
+          form. The `equiv` check confirms agreement with the explicit classification.
+        relations: [Eq, NonMalleable]
+        premises: [E-ROCQ, E-RH, E-GOTC]
+        grades: [K, C, N, I, T]
+        evidence:
+          proofs: [rocq/proofs/wire/IsCanonicalF32Bits.v, rocq/proofs/wire/IsCanonicalF64Bits.v]
+          files: [wire/float.go, wire/float_test.go]
+          tests: [FuzzIsCanonicalFloatBitsMatchesClassification]
+          probes: [isCanonicalF32BitsForEquivalence, isCanonicalF64BitsForEquivalence]
+      - id: P-WIRE-JSON
+        sources:
+          - file: wire/json.go
+            symbols:
+              - appendJSONString
+              - appendJSONTextLimit
+              - appendJSONBase64
+              - appendJSONStringLimit
+              - appendJSONBase64Limit
+              - appendJSONFloat32
+              - appendJSONFloat64
+          - file: wire/json_schema.go
+            symbols: [AppendJSONEnvelopePrefix, AppendJSONFromSchema, AppendJSONRecordFromSchema]
+        contract: >-
+          The writers emit HTML-safe RFC 8259 strings without importing `encoding/json`. They escape control
+          bytes, quotes, backslashes, `<`, `>`, `&`, U+2028 and U+2029. Binary data becomes a base64 string or
+          `null` for empty input. Finite floats become JSON numbers. Non-finite floats become `"NaN"`,
+          `"Infinity"` or `"-Infinity"`. Schema-driven output escapes the revision label and every record,
+          field, variant and enum name the same way, so a hand-built `JSONSchema` cannot inject JSON. A
+          descriptor index outside the schema, including the enum of an epoch default, returns
+          `ErrInvalidValue` instead of panicking. A failure inside a field wraps the underlying error once
+          with the innermost field name.
+        relations: [Eq, Refuse]
+        premises: [E-ROCQ, E-RH, E-GOTC]
+        grades: [K, C, N, I, T]
+        evidence:
+          files: [wire/json_test.go, wire/json_schema_test.go]
+          tests:
+            - TestAppendJSONFromSchemaEscapesNames
+            - TestAppendJSONEnvelopePrefixEscapesRevisionAndAcceptsNilHeader
+            - TestAppendJSONFromSchemaRejectsDescriptorsOutsideSchema
+            - TestAppendJSONFromSchemaNamesInnermostFailingField
+            - TestAppendJSONFromSchemaEpochDefaults
+            - TestAppendJSONTextLimit
+          probes: [appendJSONStringForEquivalence]
+          contracts: [isSafeJSONByte, shortJSONEscape]
+          notes: ["`appendJSONStringForEquivalence` compares the output with `encoding/json`"]
+
+  - id: P-SLAB
+    title: String and blob slabs
+    claims:
+      - id: P-SLAB-STRING
+        sources:
+          - file: wire/slab.go
+            symbols:
+              - VerifyStringSlab
+              - VerifyStringSlabLimits
+              - splitSlab
+              - splitSlab16
+              - splitsRune
+              - checkSlabDataCovered
+              - stringsStrictlyAscending
+              - packedEqualKeyAscending
+          - file: wire/utf8*.go
+          - file: wire/asm_utf8_*.s
+        contract: >-
+          String slabs use 32-bit offsets or 16-bit offsets with `SectionFlagOffsets16`. A truncated table or
+          invalid range returns `ErrBoundsViolation`. A nonzero initial offset or trailing data returns
+          `ErrNonCanonical`. The verifier checks the whole payload for invalid UTF-8, then each entry in wire
+          order for bounds, `MaxStringBytes` (`ErrLimitExceeded`, P-WIRE-LENGTHS), split characters and strict
+          byte order (`ErrUnsorted`), including ties in the first eight bytes. Invalid text and split
+          characters return `ErrInvalidUTF8` unless `SkipUTF8Check` disables both checks. The default
+          AVX-512BW (`utf8ValidateAVX512`), AVX2 (`utf8ValidateAVX2`) and NEON (`utf8ValidateNEON`) paths
+          agree with pure Go in safe builds.
+        relations: [Refuse, NonMalleable]
+        premises: [E-ROCQ, E-RH, E-GOTC]
+        grades: [K, C, N, I, T]
+        evidence:
+          proofs:
+            - rocq/proofs/wire/splitSlab.v
+            - rocq/proofs/wire/splitSlab16.v
+            - rocq/proofs/wire/splitsRune.v
+            - rocq/proofs/wire/checkSlabDataCovered.v
+            - rocq/proofs/wire/stringsStrictlyAscending.v
+            - rocq/proofs/wire/packedEqualKeyAscending.v
+            - rocq/proofs/lib/UTF8TablesProof.v
+          files: [wire/utf8_test.go, wire/slab_test.go]
+          tests:
+            - TestUTF8RodataDigestsMatchProof
+            - TestUTF8ValidateAVX512Parity
+            - TestPackedStringSlabOrdering
+            - TestPackedStringSlabFaultOrder
+            - FuzzSlabVerification
+      - id: P-SLAB-BLOB
+        sources:
+          - file: wire/slab.go
+            symbols: [VerifyBlobSlab, VerifyBlobSlabLimits]
+          - file: wire/blob_offsets_*.go
+          - file: wire/asm_blob_offsets_*.s
+        contract: >-
+          Blob slabs use 32-bit offsets or 16-bit offsets with `SectionFlagOffsets16`. Default builds can
+          check 16-bit offsets with `blobOffsets16AVX512` or `blobOffsets16AVX2` on amd64, or
+          `blobOffsets16NEON` on arm64. A nonzero initial offset or trailing data returns `ErrNonCanonical`. A
+          truncated table, non-increasing offset or out-of-range offset returns `ErrBoundsViolation`. Entries
+          are checked in wire order. Within each entry, an offset error precedes `ErrLimitExceeded` for
+          exceeding `MaxBlobBytes`. Blobs need no sorting or UTF-8 checks.
+        relations: [Refuse, NonMalleable]
+        premises: [E-ROCQ, E-RH, E-GOTC]
+        grades: [K, C, N, I, T]
+        evidence:
+          proofs: [rocq/proofs/lib/BlobOffsetsProof.v]
+          files: [wire/blob_offsets_test.go, wire/slab_test.go]
+          tests:
+            - TestVerifyBlobSlabFaultOrder
+            - TestVerifyBlobSlabBlocksAgree
+            - TestBlobOffsetsReplayInEntryOrder
+            - FuzzSlabVerification
+      - id: P-SLAB-LOOKUP
+        sources:
+          - file: wire/slab.go
+            symbols:
+              - StringBytesAt
+              - StringBytesAt16
+              - StringBytesAtFlags
+              - stringBytesUnchecked
+              - BlobBytesAt
+              - BlobBytesAt16
+              - BlobBytesAtFlags
+          - file: wire/verify_helpers.go
+            symbols:
+              - sectionSliceBytes
+              - readEnumBits
+              - validateOwnedRef
+              - validateSharedRef
+              - validateStringRef
+              - validateBlobRef
+              - ownedEntryOutOfOrder
+          - file: wire/encode_helpers.go
+            symbols: [BoolByte]
+          - file: wire/search_helpers.go
+            symbols: [lookupSplitSlabBytes, stringKeyBytesAt]
+        contract: >-
+          The checked accessors return `(nil, true)` for reference zero and `(nil, false)` for an invalid
+          range, for both 32-bit and 16-bit offset slabs. Unchecked accessors return the same bytes for valid
+          references into verified slabs.
+        relations: [Eq]
+        premises: [E-ROCQ, E-RH, E-GOTC]
+        grades: [K, C, N, I, T]
+        evidence:
+          proofs:
+            - rocq/proofs/wire/StringBytesAt.v
+            - rocq/proofs/wire/StringBytesAt16.v
+            - rocq/proofs/wire/StringBytesAtFlags.v
+            - rocq/proofs/wire/stringBytesUnchecked.v
+            - rocq/proofs/wire/SlabLookup.v
+            - rocq/proofs/wire/BlobBytesAt.v
+            - rocq/proofs/wire/BlobBytesAt16.v
+            - rocq/proofs/wire/BlobBytesAtFlags.v
+            - rocq/proofs/wire/lookupSplitSlabBytes.v
+            - rocq/proofs/wire/stringKeyBytesAt.v
+            - rocq/proofs/wire/sectionSliceBytes.v
+            - rocq/proofs/wire/readEnumBits.v
+            - rocq/proofs/wire/validate*Ref.v
+            - rocq/proofs/wire/ownedEntryOutOfOrder.v
+            - rocq/proofs/wire/BoolByte.v
+          files: [wire/slab.go, wire/slab_test.go, wire/partial_helpers_test.go]
+      - id: P-SLAB-DETACH
+        sources:
+          - file: wire/slab.go
+            symbols:
+              - CloneStringSlab
+              - CloneStringSlabWithFlags
+              - CloneVerifiedStringSlabWithFlags
+              - DetachedStrings
+        contract: >-
+          `CloneStringSlab` copies the slab so changes to the source cannot affect lookups. It returns an
+          empty table unless offsets start at zero, increase strictly and cover the data exactly. Even with
+          unverified input, `DetachedStrings.Bytes` and `DetachedStrings.Pinned` stay in bounds in every build
+          and return empty results for out-of-range references. Generated views use
+          `CloneVerifiedStringSlabWithFlags` on verified frames. Every build rechecks those offsets, so a slab
+          that was not verified yields an empty table rather than lookups that panic.
+        relations: [Eq, Refuse]
+        premises: [E-RH, E-GORT]
+        grades: [X, N, I, T]
+        evidence:
+          files: [wire/slab.go, wire/slab_test.go]
+          tests:
+            - TestCloneStringSlabRejectsMalformedOffsets
+            - FuzzCloneStringSlabNeverPanics
+            - TestCloneVerifiedStringSlabMatchesCloneStringSlab
+            - TestCloneVerifiedStringSlabChecksOffsets
+
+  - id: P-PERF
+    title: Performance and allocation budgets
+    claims:
+      - id: P-PERF-ZEROALLOC
+        sources:
+          - file: wire/header.go
+          - file: wire/slab.go
+          - file: wire/string_*.go
+          - file: wire/utf8*.go
+          - file: wire/trusted.go
+          - file: wire/record_blocks.go
+          - file: wire/word_masks_*.go
+          - file: wire/blob_offsets_*.go
+          - file: wire/asm_*.s
+          - file: wire/scalar_vector*.go
+        contract: >-
+          `OpenHeader`, `OpenHeaderInto`, `OpenHeaderAndVerifyChecksumInto`,
+          `OpenHeaderNormalisedAndVerifyChecksumInto`, `OpenSection`, `OpenDirectory`, `Directory.Section`,
+          `ParseHeader`, `VerifyStringSlab`, `VerifyStringSlabLimits`, `VerifyBlobSlab`,
+          `VerifyBlobSlabLimits`, `ValidUTF8`, `ValidUTF8String`, `CompareBytesString`, `TrustedRootRecord`,
+          the internal block scan `verifiedRecordBlockPrefix`, `PutScalarVector` and `ReadScalarVector`
+          allocate nothing. `PutScalarVector` and `ReadScalarVector` return `ErrTruncated` without writing,
+          and never panic, when the vector does not fit. `TrustedRootRecord` borrows only the first root
+          record, with capacity equal to its stride. The default build of `BytesToStringPinned` also allocates
+          nothing. Functions annotated for bounds check elimination retain no bounds checks.
+        relations: [Eq]
+        premises: [E-RH, E-GOTC, E-GORT]
+        grades: [N, C, T]
+        evidence:
+          files: [wire/utf8_test.go, wire/*_test.go]
+          tests:
+            - TestTrustedRootRecordBorrowsFirstRecord
+            - TestVerifiedRecordPrefixAllocations
+            - TestVerifiedRecordBlockPrefixStopsBeforeTail
+            - TestScalarVector
+            - TestBlobOffsetsShortAndAllocations
+            - TestSlabHotPathsDoNotAllocate
+          directives: [allocates 0, codegen boundschecks == 0]
+          notes: ["The benchmarks in `wire/`"]
+      - id: P-PERF-INLINE
+        sources:
+          - file: wire/header.go
+          - file: wire/compact_root.go
+          - file: wire/float.go
+          - file: wire/limits.go
+          - file: wire/slab.go
+          - file: wire/string_*.go
+          - file: wire/blob_writer.go
+          - file: wire/utf8.go
+          - file: wire/digest/digest.go
+        contract: >-
+          In default and safe builds, the compiler can inline `ParseHeader`, `OpenHeader`,
+          `OpenHeaderAndVerifyChecksum`, `WriteFrameHeaderUnchecked`, `ResolveVerifyLimits`,
+          `compactRootDescriptor`, `splitSlab16`, `DetachedStrings.Pinned`, `BlobBytesAt`, `BlobBytesAt16`,
+          `sortThreePrefixKeys`, `StringTable.Intern`, `StringTable.InternKey`, `StringTable.Reset`,
+          `StringTable.SetSpillHint`, `ValidUTF8` and `ValidUTF8String`. `WriteFrameHeader`,
+          `ParseSectionDescriptor`, `StringBytesAtFlags` and `BlobBytesAtFlags` exceed the inlining budget.
+        relations: [Eq]
+        premises: [E-RH, E-GOTC]
+        grades: [N, C]
+        evidence:
+          directives: [inline]
+          notes: ["`inline` compiler fact checks"]
+      - id: P-PERF-BITSET
+        sources:
+          - file: wire/limits.go
+            symbols: [VerifyScratch.EnsureBits, bitsetWords, ensureDAGScratch, VerifyScratch.Reset]
+          - file: wire/directory.go
+          - file: internal/codegen/emit_verify.go
+        contract: >-
+          `EnsureBits` accepts every `uint32` bit count and returns exactly `ceil(bitCount / 64)` cleared
+          words, at most `1<<26` and so below `maxBitsetWords`. Generated verifiers pass the string slab
+          `Count + 1`. A verified string slab stores `Count + 1` offsets of at least two bytes inside a frame
+          of at most `MaxWireBytesV1` bytes, so `Count + 1` never wraps, even with
+          `WithMaxStrings(math.MaxUint32)`, and the bitset has a bit for every one-based reference. The bitset
+          reuses existing capacity without allocating when possible and clears every returned word.
+        relations: [Eq]
+        premises: [E-RH, E-GORT]
+        grades: [C, N, T]
+        evidence:
+          files: [wire/limits.go, wire/limits_test.go]
+          tests:
+            - TestBitsetWordsCoversEveryBitCount
+            - TestVerifyScratchEnsureBitsAndReset
+            - TestVerifyDirectoryLeavesRoomForStringBitset
+            - TestVerifyScratchEnsureDAGScratch
+            - TestVerifyScratchResetReleasesOversizedBuffers
+            - TestVerifyScratchResetRetainsBoundedBuffers
+      - id: P-PERF-ARENA
+        sources:
+          - file: wire/decode_arena.go
+            symbols: [DecodeArena.Exact, DecodeArena.Copy, DecodeArena.Reset, StringMode]
+          - file: wire/build_arena.go
+            symbols: [BuildArena.New, BuildArena.Make, BuildArena.Reset]
+          - text: "Generated `<Root>Decoder`, `DecodeInto` and `<Root>Builder`"
+        contract: >-
+          `Exact(n)` returns `n` zero values for positive `n` and none otherwise. `Copy` handles overlapping
+          slices. Both reuse capacity and clear leftover elements. Results expire at the next arena operation.
+          `Reset` clears the arena and drops arrays with capacity above 16,384 elements. With enough storage,
+          `DecodeInto` reuses unchanged string data and copies changed text once. `wire.PinStrings` borrows
+          blobs in both builds. It borrows strings by default and reuses copied text with `-tags safe`. Maps
+          inside records, boxed non-record union payloads and optional root values can still allocate.
+          Re-encoding gives the same frame after decoder reuse as after a fresh `Decode`. `BuildArena.Make(n)`
+          returns `n` zero values with length and capacity `n` for positive sizes and a non-nil empty slice
+          otherwise. `New` points to one zero value. Chunks never move, so results stay valid until `Reset`.
+          Resetting clears all issued elements, releases caller references and retains at most 65,536 elements
+          of capacity. Repeating the same requests then allocates nothing if that capacity suffices.
+        relations: [Eq]
+        premises: [E-RH, E-GOTC, E-GORT]
+        grades: [N, C, T]
+        evidence:
+          files: [wire/decode_arena_test.go, wire/build_arena_test.go]
+          tests:
+            - TestGeneratedArenaDecode
+            - TestDecodeArenaCopy
+            - TestPeriwinkleAllocations
+            - TestGeneratedBuilder
+          generated_tests:
+            - Test<Root>DecodeIntoSteadyState
+            - Fuzz<Root>DecodeIntoReuse
+            - Test<Root>BuilderSteadyState
+            - Fuzz<Root>BuilderReuse
+          probes:
+            - probeDecodeArenaExact
+            - probeBuildArenaReuse
+            - rhProbeGeneratedArenaDecode
+            - rhProbeGeneratedBuilder
+      - id: P-PERF-STRINGTABLE
+        sources:
+          - file: wire/string_table.go
+          - file: wire/string_sort.go
+          - text: Generated encoders
+        contract: >-
+          `Intern` and `InternKey` reserve zero for the empty string. Distinct non-empty strings receive
+          one-based references in first-seen order. The first 16 fit inline. Larger tables use a randomly
+          keyed index that stays at most half full while interning. `Finalise` maps references to one-based
+          slab positions in byte order. `Ranks()` reuses the index for spilled tables. Interning again
+          preserves the original references. With `UTF8Replace`, `Intern` applies `strings.ToValidUTF8(s,
+          "\uFFFD")` before deduplication. `InternKey` preserves invalid bytes so `WriteSlab` rejects the key
+          with `ErrInvalidUTF8`. `Reset` releases strings and restores `UTF8Reject`. Before a spill or after
+          reset, `ReleaseOversized` drops buffers above 65,536 entries, 131,072 index slots or 131,072 sort
+          keys. `ReleaseIndex` drops the unused index and small entry buffers. Retained sort keys may still
+          share their storage. With enough capacity, interning, sorting and writing allocate only to replace
+          invalid UTF-8.
+        relations: [Eq, Refuse]
+        premises: [E-RH, E-GOTC, E-GORT]
+        grades: [C, N, T]
+        evidence:
+          tests:
+            - TestStringTableFinaliseReusesIndex
+            - TestStringTableGrowthReleasesOldStrings
+            - TestStringRadixScratch
+            - TestSortStringEntriesDoesNotAllocate
+            - TestStringTableReuseAtRetentionLimit
+            - TestStringTableWarmPathsDoNotAllocate
+          generated_tests: [TestInlineStringDedupAndSpillBoundaries, Fuzz<Root>InvalidUTF8Replace]
+          probes: [probeStringTableRanksAndReset]
+          directives: [allocates 0 except=growth via=]
+      - id: P-PERF-SLABWRITER
+        sources:
+          - file: wire/blob_writer.go
+            symbols: [BlobWriter, SlabLength, SlabLength16, CompactSlabLength, UseOffsets16]
+          - file: wire/string_table.go
+            symbols: [StringTable.WriteSlab]
+        contract: >-
+          `SlabLength` and `SlabLength16` include the payload and `count+1` offsets of 32 and 16 bits
+          respectively. `CompactSlabLength` selects 16-bit offsets and `SectionFlagOffsets16` when
+          `UseOffsets16` accepts the payload size (up to 65,535 bytes). `BlobWriter.Reset` writes the leading
+          zero. `Append` copies non-empty blobs in order and numbers them from one. Empty blobs and failures
+          return zero. A short table, extra entry, excess data or a 32-bit end offset past `math.MaxUint32`
+          records `ErrBoundsViolation` without overrunning the slab or wrapping an offset. `Finish` returns
+          earlier errors and rejects unfilled offsets or data with `ErrBoundsViolation`. Encoders check
+          `Finish` even with reused output. `WriteSlab` writes sorted strings and returns `ErrTruncated` for
+          the wrong slab length. Both writers avoid allocations. Complete slabs within limits pass
+          `VerifyBlobSlab` or `VerifyStringSlab` with matching flags. The `Limits` variants accept 32-bit
+          offsets only.
+        relations: [Eq, Refuse]
+        premises: [E-ROCQ, E-RH, E-GOTC]
+        grades: [K, C, N, T]
+        evidence:
+          files: [wire/blob_writer_test.go]
+          tests:
+            - TestBlobWriterAppendRecordsBlobBeyondReservation
+            - TestBlobWriterAppendRecordsOffsetOverflow
+            - TestBlobWriterResetRecordsShortSlab
+            - TestBlobWriterFinish
+            - TestGeneratedFrame
+          probes: [probeBlobWriterSlab, probeStringTableRanksAndReset]
+          contracts: [SlabLength, SlabLength16, CompactSlabLength]
+          directives: [allocates 0, inline]
+      - id: P-PERF-FRAME
+        sources:
+          - file: wire/frame.go
+          - text: "Generated `pwkWriteFrame`"
+        contract: >-
+          `LayoutFrame` aligns sections and the final frame length to eight bytes. It sets each descriptor's
+          `ByteOffset` and records the offset by slot. It returns `ErrLimitExceeded` for excessive section
+          counts, sizes or destination lengths and `ErrInvalidDirectory` for missing or out-of-range slots.
+          `WriteFrameDirectory` writes the header and descriptors. Neither function allocates.
+          `GrowFrameWithBlob` can allocate a frame with a copy of the payload. It preserves the destination
+          prefix and leaves the other frame bytes zeroed.
+        relations: [Eq, Refuse]
+        premises: [E-RH, E-GOTC]
+        grades: [C, N, T]
+        evidence:
+          files: [wire/frame_test.go]
+          tests: [TestGeneratedBlobFrameGrowth, TestGeneratedFixedFrame]
+          probes: [probeLayoutFrameContiguous]
+          directives: [allocates 0]
+
+  - id: P-SAFE
+    title: Safe build parity and dependency isolation
+    claims:
+      - id: P-SAFE-UNSAFE
+        sources:
+          - file: wire/string_*.go
+          - file: wire/scalar_vector*.go
+          - file: wire/features_*.go
+          - file: wire/word_masks_*.go
+          - file: wire/utf8*.go
+          - file: wire/blob_offsets_*.go
+          - file: wire/asm_*.s
+          - file: internal/codegen/emit_verify_groups.go
+        contract: >-
+          Only `wire/string_unsafe.go` imports `unsafe`. The default build borrows pinned strings, including
+          on js/wasm and wasip1. The safe build copies them and uses `reflect` for `MapIdentity`. Both builds
+          return the same string contents and comparison results, distinguish live maps and preserve every bit
+          when copying numeric vectors. Default builds can use AVX2 on amd64 or NEON on arm64 for record
+          blocks, string vectors, UTF-8 slabs (`utf8ValidateAVX2`, `utf8ValidateNEON`) and blob offsets,
+          including 16-bit offsets (`blobOffsets16AVX2`, `blobOffsets16NEON`). Some amd64 paths also support
+          AVX-512. The safe build excludes this assembly. Both verifiers report the same first error and
+          location. Indexed accessors check their index the same way in both builds (P-SAFE-INDEX).
+        relations: [Eq]
+        premises: [E-ROCQ, E-RH, E-GOTC]
+        grades: [K, N, I, T]
+        evidence:
+          proofs:
+            - rocq/proofs/lib/WordMasksProof.v
+            - rocq/proofs/lib/BlobOffsetsProof.v
+            - rocq/proofs/lib/UTF8TablesProof.v
+          files: [wire/utf8_test.go, wire/blob_offsets_test.go]
+          tests:
+            - TestUTF8RodataDigestsMatchProof
+            - TestAssemblyBuildTags
+            - TestWordMasks
+            - TestScalarVector
+            - TestGeneratedRecordPrefixTailDiagnostics
+            - TestGeneratedVectorVerification
+            - FuzzSlabVerification
+          checks: [periwinkle.wire-layout, periwinkle.dependency-closure]
+          directives: [preserves, writes, terminates]
+          notes: ["`goasm` checks `preserves`, `writes` and `terminates` on all 20 kernels"]
+      - id: P-SAFE-STDLIB
+        sources:
+          - file: internal/archtest/*
+          - file: facade_test.go
+          - file: zstd/facade_test.go
+          - file: periwinkle_test.go
+        contract: >-
+          The core library uses only the standard library and permitted packages in lower layers. `wire`,
+          `wire/digest` and `zstd` may import only the standard packages listed for them, and no library,
+          codec or CLI package may import `net`, `os/exec`, `plugin` or `syscall/js`. Only
+          `wire/string_unsafe.go` imports `unsafe`, in any module and in tests. The CLI adds only
+          `piko.sh/safedisk`. The `zstd` module imports only `wire` and `github.com/klauspost/compress/zstd`.
+          The nested `cmd/periwinkle`, `cmd/periwinkle-rh` and `cmd/asmgen` modules import only their listed
+          packages. Test files import only the standard library, the shared test libraries and packages of
+          their own module or the library. Every import whose path looks standard is a package of the active
+          toolchain's standard library. The exported APIs of `periwinkle`, `wire` and `wire/digest` match
+          `facade_test.golden.yaml`, and the `zstd` API matches `zstd/facade_test.golden.yaml`.
+        relations: [Refuse]
+        premises: [E-RH, E-GOTC]
+        grades: [X, T]
+        evidence:
+          tests:
+            - TestPackageDAGNoBackEdges
+            - TestAllowsImport
+            - TestAllowsTestImport
+            - TestAllowsUnsafe
+            - TestNestedModules
+            - TestExportedZstdSurfaceGolden
+            - TestRuntimeDependencies
+            - TestGeneratedDependencies
+            - TestExportedFacadeSurfaceGolden
+          checks: [periwinkle.wire-layout, periwinkle.dependency-closure]
+      - id: P-SAFE-INDEX
+        sources:
+          - file: wire/check.go
+            symbols: [CheckIndex]
+          - file: internal/codegen/emit_view_slices.go
+          - file: internal/codegen/emit_view_maps.go
+          - file: internal/codegen/emit_views.go
+        contract: >-
+          Default and safe builds check the index of every generated indexed accessor against the field's
+          verified length before reading. This covers `<Field>At`, `<Field>ReferenceAt`, map `KeyAt` and
+          `ValueAt`, the accessors of a map value view and DAG `<Record>At`. A negative index or one at or
+          above the length panics with `wire: index out of range`, the value `CheckIndex` panics with, so no
+          accessor returns another value's data. In-range indices never panic. Record-returning accessors stay
+          inlinable, so loops over `Len()` keep their cost. After the check, element offsets are computed in
+          `uint32`, which cannot overflow because verified sections end below `MaxWireBytesV1`.
+        relations: [Refuse]
+        premises: [E-RH, E-GOTC, E-GORT]
+        grades: [C, N, T]
+        evidence:
+          tests:
+            - TestCheckIndexPanicsOutsideRangeInEveryBuild
+            - TestGeneratedIndexedAccessorsCheckIndexInEveryBuild
+            - TestGeneratedDAGRecordAtChecksIndexInEveryBuild
+            - TestCompilerInlineEscapeAndBCEGate
+          contracts: [CheckIndex]
+          directives: [requires, nopanic, inline]
+      - id: P-SAFE-GOLEAK
+        sources:
+          - text: All packages
+        contract: >-
+          Each Go package checks for goroutine leaks after its tests. On js/wasm, the check exempts the
+          runtime's JavaScript callback goroutine.
+        relations: [Eq]
+        premises: [E-GORT]
+        grades: [T]
+        evidence:
+          files: [goleak_test.go]
+          checks: [periwinkle.wire-layout]
+
+  - id: P-SCHEMA
+    title: Schema IR and layout resolution
+    claims:
+      - id: P-SCHEMA-LAYOUT
+        sources:
+          - file: internal/schema/layout.go
+            symbols: [ResolveContext, alignUp, clampBitmaskCount, slabIntroducedEpoch, epochEndOffset]
+          - file: internal/schema/sections.go
+            symbols: [isValidExplicitSectionID, nextCandidateSectionID]
+        contract: >-
+          Resolving a valid schema again preserves its layout. Record strides are multiples of eight. Fields
+          are naturally aligned and do not overlap. Section IDs are deterministic, unique and between 2 and
+          65534. Every layout finding about a parsed type, including fixed arrays nested deeper than 16 levels
+          (`P028`), carries the source position of the offending type. A map field lowers to the synthetic
+          record `_Map_<Record>_<field>`, built by `SyntheticMapRecordName` for both resolution and vetting.
+          When two map fields need the same name, the finding names both fields.
+        relations: [Eq, Refuse]
+        premises: [E-ROCQ, E-RH, E-GOTC]
+        grades: [K, X, N, I, T]
+        evidence:
+          proofs:
+            - rocq/proofs/schema/clampBitmaskCount.v
+            - rocq/proofs/schema/slabIntroducedEpoch.v
+            - rocq/proofs/schema/epochEndOffset.v
+            - rocq/proofs/schema/isValidExplicitSectionID.v
+            - rocq/proofs/schema/nextCandidateSectionID.v
+            - rocq/proofs/spec/PwkSchema.v
+          files: [internal/schema/layout_test.go]
+          tests: [TestArrayNestingFindingHasAPosition, TestSyntheticMapNameCollisionNamesBothFields]
+          contracts: [alignUp]
+      - id: P-SCHEMA-SCC
+        sources:
+          - file: internal/schema/graph.go
+            symbols: [componentPriorityLess]
+        contract: >-
+          Resolution rejects unannotated cycles (`P041`), multiple anchors (`P042`), external references that
+          bypass the anchor (`P043`), `@shared` inside `@tree` (`P040`) and graph annotations on non-recursive
+          records (`P045`). Vet reports each resolution finding once via `checkSCCRules` in
+          `internal/compatibility/vet_records.go`. Deprecated fields retain their edges, preserving the
+          published graph, record groups and verification order.
+        relations: [Eq, Refuse]
+        premises: [E-ROCQ, E-RH, E-GOTC]
+        grades: [K, X, T]
+        evidence:
+          proofs: [rocq/proofs/schema/componentPriorityBefore.v]
+          files: [internal/schema/graph.go, internal/schema/graph_test.go, internal/compatibility/vet_test.go]
+          tests: [TestDeprecatedFieldsKeepTheirRecordsInTheirGroup, TestVetReportsEveryRecursiveGroupRuleOnce]
+      - id: P-SCHEMA-LIMITS
+        sources:
+          - file: internal/schema/limits.go
+            symbols: [WorkLimits.Normalised, checkExpansion, validateGraphWalks]
+          - file: internal/schema/fingerprint.go
+            symbols: [computeFingerprints]
+        contract: >-
+          `WorkLimits.Normalised` replaces non-positive budgets with defaults. It caps type and graph path
+          depths at `MaximumTypeDepth` (256) and expansion and walk budgets at 2^30. Resolution reports `P000`
+          for type expressions or struct chains deeper than `MaxTypeDepth`, inline expansion above
+          `MaxTypeExpansion`, graph walks beyond `MaxGraphWalkSteps` in one recursive group or beyond 16 times
+          `MaxGraphWalkSteps` (capped at 2^30) across all groups of the schema, or paths longer than
+          `MaxGraphPathDepth`. Every resolution pass checks for cancellation at each declaration, and the
+          graph walk checks every 256 fields, so `ResolveContext` returns the cause of a cancellation that
+          arrives at any check. The same depth bound applies to fingerprint encoding. A deeper type produces
+          `P000` and zero identifiers without hashing a partial encoding. Other vet and compatibility walkers
+          stop only past the hard limit, so their depth checks accept every resolved schema.
+        relations: [Refuse]
+        premises: [E-RH, E-GOTC]
+        grades: [X, N, T]
+        evidence:
+          files: [internal/schema/limits_test.go, internal/schema/fingerprint_test.go, periwinkle_test.go]
+          tests:
+            - TestGraphWalkBudgetIsSharedAcrossRecursiveGroups
+            - TestGraphWalkChecksForCancellation
+            - TestTypeDepthOptionReachesEveryCheck
+            - TestWorkBudgetOptions
+      - id: P-SCHEMA-CODES
+        sources:
+          - file: internal/schema/codes.go
+        contract: >-
+          Parsing, resolution, vetting, compatibility and lineage checks share one diagnostic table. Each code
+          identifies one problem and appears in `docs/reference/diagnostics.md`. No other library file defines or spells out
+          a code.
+        relations: [Eq]
+        premises: [E-GOTC]
+        grades: [T]
+        evidence:
+          files: [internal/schema/codes_test.go]
+      - id: P-SCHEMA-DIGEST
+        sources:
+          - file: internal/schema/fingerprint.go
+            symbols: [checkedASTLength, rootMarkerTag]
+        contract: >-
+          Comments and whitespace leave the fingerprint and first-epoch compatibility ID unchanged. All roots
+          share both identifiers. Each encoding includes the primary root's section ID and each record's root
+          flag. Single-root schemas retain the original flag byte and both identifiers. Only a secondary root
+          with a positive record-level `@since(N)` adds a distinct marker and its epoch. The generator's
+          `fingerprintOf` and `compatibilityIDOf` agree byte for byte with `wire.SaltedFingerprint` and
+          `wire.SaltedCompatibilityID` under an empty salt, so generated code recomputes the identity the
+          compiler published.
+        relations: [Eq]
+        premises: [E-ROCQ, E-RH, E-GOTC]
+        grades: [K, X, N, I, T]
+        evidence:
+          proofs: [rocq/proofs/schema/checkedASTLength.v, rocq/proofs/schema/rootMarkerTag.v]
+          files: [internal/schema/fingerprint.go, internal/schema/layout_test.go]
+          tests: [TestSchemaIdentityMatchesWireWithoutSalt, FuzzSchemaIdentityMatchesWireWithoutSalt]
+          checks: [periwinkle.lineage-oracle]
+
+  - id: P-PARSER
+    title: "Lexer, parser and formatter"
+    claims:
+      - id: P-PARSER-LIMITS
+        sources:
+          - file: internal/parser/*
+            symbols: [ParseContext, ParseOptions]
+        contract: >-
+          The parser reports `ErrLimitExceeded` and `P000` for excessive input size, identifier length, token
+          count, type depth, declarations, root records or fields. Invalid UTF-8 returns `ErrInvalidUTF8` and
+          `P016`. Leading zeros in decimal integers, integers outside the 64-bit range and floats outside the
+          float64 range produce syntax error `P017`. A `-` must share its line with the number it negates. A
+          leading UTF-8 byte order mark or a carriage return outside a CRLF pair produces one `P015` naming
+          it, with its position. Diagnostics are reported in source order. Decimal literals use base 10 and
+          `0x` literals use base 16. Neither uses octal. Other malformed text returns `ErrSyntax` and `P015`
+          even when the diagnostic list is full. A full list does not signal a resource limit. Lexing checks
+          for cancellation every 256 tokens, counting comments. Formatting checks at each block. Malformed
+          input must never cause a panic.
+        relations: [Refuse]
+        premises: [E-ROCQ, E-RH, E-GOTC]
+        grades: [K, X, N, I, T]
+        evidence:
+          files: [internal/parser/lexer.go, internal/parser/parser_test.go]
+          tests:
+            - TestIntegerLiteralsUseOneSpellingPerValue
+            - TestOutOfRangeLiteralsShareOneCode
+            - TestByteOrderMarkAndLoneCarriageReturnAreNamed
+            - TestDiagnosticsFollowSourceOrder
+            - TestDiagnosticLimitKeepsTheSyntaxCause
+            - TestParseStopsAtEveryCancellationPoint
+            - FuzzParseSchema
+      - id: P-PARSER-FORMAT
+        sources:
+          - file: internal/parser/format.go
+            symbols: [FormatContext]
+        contract: >-
+          Formatting a valid schema twice produces the same bytes as formatting it once. Formatting preserves
+          the resolved fingerprint and compatibility ID. Formatting keeps every line comment of the source, so
+          the output holds the same comment texts as the input. A parse that cannot place a comment fails
+          instead of dropping it.
+        relations: [Eq]
+        premises: [E-RH, E-GOTC]
+        grades: [N, T]
+        evidence:
+          files: [internal/parser/format.go, internal/parser/parser_test.go, periwinkle_test.go]
+          tests:
+            - FuzzParseSchema
+            - TestFormatKeepsEveryComment
+            - TestSignedLiteralKeepsItsNumberOnTheMinusLine
+            - FuzzFormatPreservesMeaning
+          checks: [periwinkle.schema-corpus]
+          notes: ["`FuzzParseSchema` checks the comment multiset"]
+
+  - id: P-COMPAT
+    title: Semantic vetting and evolution compatibility
+    claims:
+      - id: P-COMPAT-VET
+        sources:
+          - file: internal/compatibility/vet.go
+            symbols: [Vet, optimalAlignedWireSizeCore]
+          - file: internal/compatibility/vet_records.go
+        contract: >-
+          Vetting reports diagnostics in a fixed order. A nil schema produces `P002` and a missing root
+          produces `P001`. The public context functions return `ErrNilSchema` or `ErrNilLineage` for nil
+          input. Vetting checks cancellation before each record while validating records, recursive groups and
+          generated names. In multi-root schemas, fields referencing any root produce `P038`. Only secondary
+          roots accept a nonzero record-level `@since(N)` within the maximum epoch. Other nonzero uses produce
+          `P039`. `@since(0)` selects the default epoch. A lineage revision with several roots produces
+          `P066`. `P050` identifies structs that can save padding by reordering fields. `P047` rejects chains
+          of required records or record-only unions that have no finite value. `P013` reports conflicts with
+          predeclared Go names, default imports and generated identifiers. These include view and partial view
+          methods, DAG accessors, record and element counts, builders, decoders and root entry points. Count
+          names are reserved even when omitted. Enum member constants that are Go keywords, predeclared names
+          or required imports produce `P013`, as do roots whose exported names are equal. A name derived from
+          the schema that starts with the `pwk` prefix of generated declarations produces `P012`. Vetted
+          schemas support default generation and, with `VetDigest`, tests and digests (see P-CODEGEN-NAMES).
+          JSON inspection can introduce additional name conflicts.
+        relations: [Eq, Refuse]
+        premises: [E-ROCQ, E-RH, E-GOTC]
+        grades: [K, X, N, I, T]
+        evidence:
+          proofs: [rocq/proofs/lib/AlignOpt.v, rocq/proofs/compatibility/optimalAlignedWireSizeCore.v]
+          files:
+            - internal/compatibility/vet_test.go
+            - internal/compatibility/names_test.go
+            - internal/compatibility/compatibility_test.go
+            - internal/compatibility/lineage_test.go
+            - internal/codegen/emit_test.go
+          tests:
+            - TestVetRejectsEnumConstantsThatShadowGoNames
+            - TestVetRejectsRootsWithTheSameExportedName
+            - TestVetReservesThePwkPrefix
+            - TestGenerateAcceptsEveryVettedSchema
+          contracts: [alignUpWire]
+      - id: P-COMPAT-EVOLVE
+        sources:
+          - file: internal/compatibility/compatibility.go
+            symbols: [Check, epochPrefixCompatible]
+          - file: internal/compatibility/claim_order.go
+            symbols: [ownerOrderPreserved]
+          - file: internal/codegen/emit_verify.go
+            symbols: [emitCursorCompletenessChecks]
+          - file: internal/codegen/emit_verify_tree.go
+        contract: >-
+          A valid resolved schema is compatible with itself. `Check` rejects breaking changes to identity,
+          compatibility ID, struct, enum or union layouts, record section IDs, policies or published epoch
+          strides. Removing or demoting a root, promoting an existing record or adding a root without a
+          record-level `@since(N)` changes the compatibility ID and produces `P091`. Adding a new `@root
+          @since(N)` record with a later epoch preserves the ID. Writers zero deprecated fields. Readers see
+          zero for fields from absent epochs. `P092` rejects adding a required record reference to an existing
+          record or deprecating a field whose zero value the published revision rejects. These fields include
+          required record references or unions, closed enums without zero members and structs or arrays
+          containing them. `P093` rejects moving an existing record into or out of a `@tree` or `@dag` group.
+          It also rejects reversing two owners in `TopologicalRecordOrder` when both claim entries in the same
+          table through fields both revisions read (`internal/compatibility/claim_order.go`). Compatible mode
+          reads every accepted change in both directions. Blob slabs, fixed vectors, owned record tables and
+          tree sections may include entries only another revision references. Claims must start at or beyond
+          the current cursor, preserving unique ownership and linear work. Strict mode requires a reference to
+          every entry in canonical order.
+        relations: [Eq, Refuse]
+        premises: [E-ROCQ, E-RH, E-GOTC]
+        grades: [K, X, N, I, T]
+        evidence:
+          proofs:
+            - rocq/proofs/lib/CompatModel.v
+            - rocq/proofs/compatibility/epochPrefixCompatible.v
+            - rocq/proofs/compatibility/ownerOrderPreserved.v
+          files:
+            - internal/compatibility/compatibility.go
+            - internal/compatibility/compatibility_test.go
+            - internal/codegen/emit_verify_test.go
+          tests:
+            - TestCheckRejectsChangesToTheClaimOrder
+            - TestCompatibleVerificationReadsEveryRevisionCheckAccepts
+            - TestCompatibleVerificationReadsTreeRevisions
+            - TestCompatibleVerificationKeepsOwnershipBounds
+            - TestGeneratedRandomGraphSchemasRoundTrip
+          checks: [periwinkle.schema-corpus, periwinkle.lineage-oracle]
+          notes:
+            - >-
+              `TestGeneratedRandomGraphSchemasRoundTrip` checks random later revisions that `Check` accepts in
+              both directions
+      - id: P-COMPAT-BOUNDED
+        sources:
+          - file: internal/compatibility/compatibility.go
+            symbols: [Check, CheckContext]
+          - file: internal/compatibility/digest.go
+          - file: internal/compatibility/lineage.go
+            symbols: [VetLineageContext]
+        contract: >-
+          `CheckContext` runs in time polynomial in the size of the two schemas and honours cancellation. When
+          either layout fails to resolve, it returns only the first resolution diagnostic of each failing
+          schema and compares nothing else, so an expansion that exceeds the layout budget cannot reach the
+          comparison. The zero-value readability walk behind `P092` evaluates each published struct once and
+          checks cancellation before expanding a struct, and `CheckContext` returns the cancellation cause
+          instead of partial results. With digests enabled, `VetLineageContext` checks cancellation before
+          each revision and stops collecting digest findings once they exceed the diagnostic limit. `Check`,
+          `Vet` and `VetLineage` report a `P000` error naming the cause if their background run stops.
+        relations: [Refuse]
+        premises: [E-RH, E-GOTC]
+        grades: [T]
+        evidence:
+          tests:
+            - TestCheckContextStopsAfterResolutionFailure
+            - TestZeroValueReadableVisitsEachStructOnce
+            - TestZeroValueReadableStopsWhenCancelled
+            - TestCheckContextStopsAtEveryCancellationPoint
+            - TestLineageDigestChecksStopAtTheLimit
+            - TestLineageDigestChecksStopWhenCancelled
+            - TestStoppedResultsReportTheCause
+          notes:
+            - >-
+              `TestCheckContextStopsAfterResolutionFailure` deprecates a field over a 40-level struct ladder
+              with 2^40 expansions
+      - id: P-COMPAT-REPORT
+        sources:
+          - file: periwinkle.go
+            symbols: [Vet, CheckCompatibility]
+          - file: lineage.go
+            symbols: [VetLineage]
+          - file: diagnostics.go
+            symbols: [Diagnostic.String]
+        contract: >-
+          `Vet` and `CheckCompatibility` report a nil schema as `P002`. `VetLineage` reports a nil lineage or
+          a zero `Lineage` as `P060`, and the context functions return `ErrNilLineage` or `ErrEmptyLineage`
+          for them. Any other failure that stops a check, such as cancellation, is reported as `P000` and
+          never as a missing input. `Diagnostic.String` leaves out an unknown line or column instead of
+          printing zero.
+        relations: [Eq]
+        premises: [E-GOTC]
+        grades: [T]
+        evidence:
+          tests:
+            - TestFailureCodeSeparatesMissingInputFromStoppedChecks
+            - TestDiagnosticStringOmitsUnknownPositions
+            - TestVetLineageAndGenerateLineage
+
+  - id: P-CODEGEN
+    title: Code generation
+    claims:
+      - id: P-CODEGEN-DET
+        sources:
+          - file: internal/codegen/emit.go
+          - file: periwinkle.go
+            symbols: [Generate]
+        contract: >-
+          `Generate` returns `ErrVetFailed` for schema errors. The same schema and options produce
+          byte-identical, gofmt-formatted files. Generated code imports only permitted standard library
+          packages, `piko.sh/periwinkle/wire` and, for logical digests, `piko.sh/periwinkle/wire/digest`.
+        relations: [Eq, Refuse]
+        premises: [E-ROCQ, E-RH, E-GOTC]
+        grades: [K, X, N, I, T]
+        evidence:
+          files: [internal/codegen/codegen_test.go]
+          contracts: [alignInteger]
+          checks: [periwinkle.schema-corpus, periwinkle.lineage-oracle]
+      - id: P-CODEGEN-GRAPH
+        sources:
+          - file: wire/dag_verify.go
+          - file: wire/dag_kernels.go
+          - file: wire/encode_helpers.go
+          - file: internal/codegen/emit_verify_graph.go
+          - file: internal/codegen/emit_verify_tree.go
+        contract: >-
+          Generated verifiers enforce `MaxDepth`, `MaxDAGNodes` and `MaxDAGExpandedPaths` in linear passes
+          with constant stack space. Cycles and excessive diamond expansion return `ErrCycleOrDAGBomb` or
+          `ErrLimitExceeded`. A 20,000-node tree or DAG chain verifies with `WithMaxDepth(20000)` on a
+          constrained goroutine stack (`debug.SetMaxStack`). Lowering the limit by one gives
+          `ErrLimitExceeded`. Strict mode requires breadth-first tree order. Compatible mode allows nodes
+          owned only by another revision. Each child must follow its parent and all previously claimed nodes.
+          Depth checks never underestimate the depth of reachable nodes. Unclaimed nodes are unreachable from
+          external roots and do not affect the depth check. `VerifyDAG` and `VerifyTree` do not rely on the
+          record pass for memory safety: before indexing, every reference must select a record of its target
+          table (`referenceInTable`) and every `(start, count)` slice must fit its table in 64-bit arithmetic
+          (`sliceInTable`), or verification returns `ErrBoundsViolation` instead of panicking. `VerifyDAG`
+          rejects 2^31 or more nodes with `ErrLimitExceeded`, so node IDs never reach the walk stack's finish
+          bit. The walk stack never drops an entry: a full stack without overflow storage returns
+          `ErrInvalidValue`. The DAG walk state and its actions are internal to `wire`. A `@sorted_by` tree
+          anchor always passes its key kind to `wire.TreeSpec`, so verification checks the order that `Find`
+          and `LowerBound` rely on. A key type without a `wire.SortKeyKind` fails generation.
+        relations: [Refuse]
+        premises: [E-ROCQ, E-RH, E-GOTC]
+        grades: [K, X, C, T]
+        evidence:
+          proofs:
+            - rocq/proofs/lib/GraphVerify.v
+            - rocq/proofs/wire/accumulateDAGChildDepthAndPaths.v
+            - rocq/proofs/wire/advanceTreeDepthStep.v
+            - rocq/proofs/wire/checkDAGForwardEdge.v
+            - rocq/proofs/wire/checkTreeExternalRoots.v
+            - rocq/proofs/wire/checkTreeOwnedCompleteness.v
+            - rocq/proofs/wire/countDAGInDegreeEdge.v
+            - rocq/proofs/wire/finaliseDAGNodeDepth.v
+            - rocq/proofs/wire/pushDAGChildCheck.v
+            - rocq/proofs/wire/stepDAGTopologicalSort.v
+            - rocq/proofs/wire/treeNodeIndex32.v
+          files:
+            - internal/codegen/emit_verify_graph.go
+            - internal/codegen/emit_verify_test.go
+            - wire/dag_kernels_test.go
+          tests:
+            - TestVerifyDAGRejectsOutOfRangeEdges
+            - TestVerifyTreeRejectsOutOfRangeEdges
+            - TestVerifyDAGRejectsNodeCountAtFinishBit
+            - TestPushDAGWalkWithoutOverflowFails
+            - TestVerifyTreeEdgeKinds
+            - FuzzVerifyGraphHostileBytes
+            - TestTreeAnchorSortKeysCheckEveryScalarAndEnumKind
+            - TestTreeAnchorWithAnUnsupportedSortKeyFailsGeneration
+          contracts: [referenceInTable, sliceInTable, pushDAGWalk]
+          notes: ["The 10 linked DAG and tree runtime proofs in `rocq/proofs/wire/`"]
+      - id: P-CODEGEN-STRING-RECORDS
+        sources:
+          - file: wire/verify_helpers.go
+            symbols: [VerifyStringRecords1, VerifyStringRecords2, VerifyStringRecords3, VerifyStringRecords4]
+          - file: wire/verify_string_prefix.go
+            symbols: [boundedMaskCoversStrings]
+          - file: internal/codegen/emit_verify_groups.go
+        contract: >-
+          Grouped string-record verification fails closed. A present, non-empty table whose stride is zero or
+          narrower than the layout returns `ErrInvalidValue` rather than skipping its checks. The block scan
+          runs only when `BoundedMask` selects every string field of every record in a 96-byte block.
+          Otherwise the record-order path checks every field, so a mask that misses a field can neither admit
+          an out-of-range reference nor index the string bitset out of range. The block scan with bitset
+          marking gives the same bits, verdict and first-fault diagnostic as the record-order path.
+        relations: [Refuse, Eq]
+        premises: [E-RH, E-GOTC]
+        grades: [N, T]
+        evidence:
+          tests:
+            - TestBoundedMaskCoversStrings
+            - TestVerifyStringRecordsRejectsUncoveredMask
+            - TestVerifyStringRecordsRejectsNarrowStride
+            - TestMarkVerifiedStringPrefixMatchesRecordOrder
+            - TestVerifyStringRecordsPrefixMatchesTail
+            - TestVerifyStringRecords1Through4
+          contracts: [boundedMaskCoversStrings]
+      - id: P-CODEGEN-PERF
+        sources:
+          - text: "Generated encoders, verifiers, views, decoders and lineage dispatch"
+        contract: >-
+          In default and safe builds, the compiler can inline `RecordBytesAt` and the tested
+          `Open<Root>Trusted`, `Verify` and `VerifyDetailed` wrappers. Record and vector checks allocate
+          nothing. Stack bitsets and DAG verifiers need no heap scratch space. The shared DAG verifier takes
+          caller-supplied depth storage. Fixed-stride struct checks need neither heap scratch space nor bounds
+          checks. Generated packages avoid `encoding/json`, `reflect` and `unsafe`. An unsorted owned table
+          can borrow a direct root slice until encoding finishes if no other field references the table.
+          Batches of fixed-size integer records allocate nothing with sufficient output capacity. Direct
+          tables with a fixed number of string references per record can keep 512 references on the stack. Up
+          to 16 distinct strings need no heap index. Output grows like `append`. Length overflow returns
+          `ErrLimitExceeded`. Reusable encoders clear input references on return and release oversized buffers
+          and associated maps on failure or after frames above `DefaultMaxBytes`. A nil root returns
+          `ErrInvalidValue` before reset. After a panic, cleanup waits until `Reset` or the next call with a
+          non-nil root. Root `Decode` copies strings and blobs once and allocates arrays for present sections
+          and optional fields. Maps, boxed union payloads and optional root values can allocate separately.
+          `pwkDecodeString` and `pwkDecodeBlob` can read decoded storage directly. Builders match encoder
+          output. Encoding or resetting invalidates builder values. Rebuilding the same shape with enough
+          output capacity can still allocate for maps and boxed union payloads other than records and unit
+          variants.
+        relations: [Eq]
+        premises: [E-ROCQ, E-RH, E-GOTC, E-GORT]
+        grades: [K, C, N, I, T]
+        evidence:
+          proofs:
+            - rocq/proofs/spec/PwkSchema.v
+            - rocq/proofs/spec/WireFrame.v
+            - rocq/proofs/spec/DescriptorTables.v
+          tests:
+            - TestGeneratedBuilder
+            - TestRecordAllocationDirectives
+            - TestDirectRecordSliceAllocations
+            - TestDirectStringSlots
+            - TestFreshAllocations
+            - TestPeriwinkleAllocations
+            - TestCompilerInlineEscapeAndBCEGate
+          generated_tests: [Test<Root>BuilderSteadyState, Fuzz<Root>BuilderReuse]
+          probes: [rhProbeGeneratedBuilder]
+          checks: [periwinkle.generated-code]
+          checkers: [periwinkle/generated-view-safety, periwinkle/generated-call-boundary]
+          benchmarks: [Encode/TemplateAST_Builder_Warm]
+          commands: [periwinkle-rh check-generated]
+          notes:
+            - >-
+              `periwinkle.generated-code` runs Certified Translation Validation for all 13 corpus schemas
+              against `rocq/proofs/spec/{PwkSchema,WireFrame,DescriptorTables}.v`
+            - >-
+              The `rh-kinds` checkers `periwinkle/generated-view-safety` and
+              `periwinkle/generated-call-boundary` are proved sound
+            - "The generated benchmarks, including `Encode/TemplateAST_Builder_Warm`"
+      - id: P-CODEGEN-DECODE
+        sources:
+          - file: internal/codegen/emit_views_decode.go
+            symbols: [emitRootDecodeInto, emitDecodeSliceFieldStatement, emitDecodeRecordPointerMethod]
+        contract: >-
+          Root `Decode` and `DecodeInto` fill each table once without recursion. References point into section
+          arenas. Owned slices use `arena[start:end:end]` so appending cannot overwrite another value. Maps
+          copy records stored by value after all tables are complete. Child views decode independently. Work
+          and allocations scale with reachable records. Root decoding copies the string slab once. A child
+          `Decode` copies each string it reaches until those copies would exceed the slab, then copies the
+          slab once and slices later strings from it. Bytes copied for strings in one child `Decode` are
+          therefore at most three times the slab, however many references share a string, and a small sub-tree
+          copies only its own strings. A map from node index to decoded node preserves DAG and shared record
+          identity. Detached decoding limits recursion through cyclic records to 64 levels and finishes queued
+          work before returning. Root and child views decode `@tree` and `@dag` chains of depth 20,000 on a
+          256 KiB goroutine stack, including trees stored by value in maps and chains below recursive roots.
+          Under the same encode options, decoding and re-encoding a strictly valid frame reproduces its bytes.
+        relations: [Eq]
+        premises: [E-RH, E-GOTC, E-GORT]
+        grades: [N, T]
+        evidence:
+          tests:
+            - TestGeneratedRecursiveRoot
+            - TestGeneratedArenaDecode
+            - TestGeneratedChildDecodeIsBoundedByWhatItReaches
+            - TestChildDecodeCopiesASharedStringABoundedNumberOfTimes
+            - TestChildDecodeCopiesOnlyTheStringsItReaches
+          generated_tests: [Fuzz<Root>BijectivityNonMalleability]
+          probes: [rhProbeGeneratedArenaDecode]
+      - id: P-CODEGEN-UTF8POLICY
+        sources:
+          - file: wire/limits.go
+            symbols: [UTF8Policy, WithInvalidUTF8, EncodeOptions]
+          - file: wire/string_table.go
+            symbols: [StringTable.DescribeError]
+          - file: wire/errors.go
+            symbols: [InvalidUTF8Error]
+          - file: internal/codegen/emit_frame.go
+            symbols: [emitSharedStringSlabErrorHelper]
+          - file: internal/codegen/emit_encode.go
+          - file: internal/codegen/emit_encode_prepare.go
+        contract: >-
+          Encode options preserve unrelated settings. With `UTF8Reject` (the default), encoding reports the
+          first invalid string in the record table order documented by `InvalidUTF8Error`. The
+          `*wire.InvalidUTF8Error` wraps `ErrInvalidUTF8` and gives the intern index, first invalid byte
+          offset and string length without quoting the text. `WriteSlab` returns the bare sentinel without
+          allocating. Only the non-inlined `pwkStringSlabError` helper allocates the detailed error. With
+          `UTF8Replace`, `StringTable.Intern` applies `strings.ToValidUTF8(s, "\uFFFD")` before deduplication.
+          The frame passes strict verification and decodes to the replaced text. `InternKey` preserves map and
+          `@sorted_by` keys, so `WriteSlab` still rejects invalid keys with `ErrInvalidUTF8`. Valid strings
+          need no extra allocation.
+        relations: [Eq, Refuse]
+        premises: [E-RH, E-GOTC]
+        grades: [N, T]
+        evidence:
+          tests:
+            - TestGeneratedFrame
+            - TestStringTableInvalidUTF8ErrorLocatesString
+            - TestGeneratedOpenEnumAndInternOrder
+          generated_tests: [Fuzz<Root>InvalidUTF8Replace]
+          probes:
+            - probeEncodeOptionsPreserveFields
+            - probeStringTableRanksAndReset
+            - rhProbeGeneratedUTF8Policy
+      - id: P-CODEGEN-SURFACE
+        sources:
+          - file: internal/codegen/surface.go
+          - file: options.go
+            symbols:
+              - WithEmitPartialViews
+              - WithEmitEncoder
+              - WithEmitViews
+              - WithEmitDecode
+              - WithDecodeMode
+              - WithAccessors
+          - file: cmd/periwinkle/generate.go
+          - file: internal/codegen/emit_view_maps.go
+          - file: internal/compatibility/lineage.go
+        contract: >-
+          Omitting the encoder removes the builder. Omitting partial views removes section, directory and
+          trusted root views and their openers. Omitting all views also removes decoding. Verification and
+          `Open<Root>Header` stay available. Tests and lineages require the encoder, views and decoder. Tests
+          keep all accessors. Decoding keeps reference accessors. JSON inspection requires views and keeps
+          byte and reference accessors. Digesting views requires byte accessors. Unsatisfied requirements
+          return `ErrIncompatibleOptions`. `WithEmitDecode(true)` keeps a root-only mode set by an earlier
+          `WithDecodeMode`, and `WithDecodeMode(DecodeModeDefault)` restores the schema's emit block. Accepted
+          combinations compile in default and safe builds. Exported methods return only exported types. A map
+          whose values need their own accessors returns a `<Record><Field>Value` view, which the vetter
+          reserves against declarations.
+        relations: [Eq, Refuse]
+        premises: [E-RH, E-GOTC]
+        grades: [N, T]
+        evidence:
+          files: [internal/codegen/surface_test.go]
+          tests:
+            - TestGeneratedSurfaceVariantsCompile
+            - TestTrustedRootFollowsViewOptions
+            - TestGeneratedSizeBudget
+            - TestEmitBlockAndGenerateOptionOverrides
+            - TestMapValueViewsAreExported
+            - TestMapValueViewNamesCannotCollideWithADeclaration
+          probes: [rhProbeGeneratedSurface]
+      - id: P-CODEGEN-MULTIROOT
+        sources:
+          - file: internal/codegen/emit_multiroot.go
+          - file: internal/codegen/emit_helpers.go
+            symbols: [forEachRoot, sectionInScope]
+          - file: internal/codegen/emit_scope.go
+            symbols: [collectReach]
+          - file: internal/codegen/emit_verify.go
+            symbols: [emitVerifyRootSections]
+          - file: internal/schema/schema.go
+            symbols: [RootRecords, FieldTargetRecords]
+        contract: >-
+          Single-root generation preserves the same output bytes. Multiple roots share Go value types, views
+          of structs, unions and child records, the document, section table, decode context, record verifiers,
+          encoder core, fingerprint and compatibility ID. Each root gets its own view, decoder, identity,
+          `Verify`, `Open`, `Open<Root>Section` and `Encode` entry points, encoder, builder, JSON inspection,
+          tests and fuzz targets. `Peek<Schema>Root` reads the root section ID from a valid header and returns
+          `ErrInvalidDirectory` for an undeclared root. It uses the v1 format maxima so it accepts every frame
+          `Open<Root>` can open with caller-supplied limits. Opening or verifying a frame or opening a section
+          under the wrong root returns `ErrInvalidDirectory`. Strict verification rejects unreachable sections
+          with `ErrNonCanonical`. Compatible readers tolerate them without accessing their contents. Per-root
+          generation visits only reachable types. Each encoder writes only reachable sections and each builder
+          keeps arenas only for reachable records, structs and unions.
+        relations: [Eq, Refuse]
+        premises: [E-RH, E-GOTC]
+        grades: [N, T]
+        evidence:
+          tests:
+            - TestMultiRootSchemaShape
+            - TestMultiRootGeneratedSurface
+            - TestGeneratedMultiRootPackages
+            - TestGeneratedArenaDecodeMultiRoot
+            - TestGeneratedBuilderMultiRoot
+            - TestMultiRootBuilderArenasFollowRootScope
+            - TestScopedListsMatchScopeFilters
+            - TestSelectRootMatchesReachableRecords
+            - TestGeneratedSchemasFreshAndFuzzSmoke
+            - TestGeneratedPeekRootIgnoresDefaultLimits
+          generated_tests: [TestCrossRootRejection, TestUnreachableSectionStrictness]
+      - id: P-CODEGEN-CANONICAL-ENCODE
+        sources:
+          - file: internal/codegen/emit_encode.go
+          - file: internal/codegen/emit_encode_prepare.go
+          - file: internal/codegen/emit_sorted.go
+          - file: wire/string_table.go
+        contract: >-
+          With fixed options and no checksum or salt, `Encode<Root>` produces identical bytes for equal Go
+          values with the same `@dag` and `@shared` aliasing. It sorts maps and `@sorted_by` sequences
+          regardless of input order and writes fixed-width fields in little-endian order. GOARCH, previous
+          calls including failures and use of a `<Root>Builder` do not affect the bytes. SHA-256 of the
+          resulting frame gives a stable content digest for that schema fingerprint and configuration.
+        relations: [Eq]
+        premises: [E-RH, E-GOTC, E-GORT]
+        grades: [N, T]
+        evidence:
+          tests: [TestGeneratedCanonicalEncodingAndByteKeyLookups]
+          generated_tests: [Fuzz<Root>CanonicalEncode]
+          probes: [rhProbeGeneratedCanonicalEncode]
+          commands: [make test-386]
+          notes:
+            - >-
+              `TestGeneratedCanonicalEncodingAndByteKeyLookups` runs on amd64 and in `make test-386` against
+              one pinned digest
+      - id: P-CODEGEN-CLAIM-ORDER
+        sources:
+          - file: internal/schema/graph.go
+            symbols: [orderOwnersFirst]
+          - file: internal/codegen/emit_collect.go
+            symbols: [emitPlanUnionVector, emitPlanUnionValue]
+          - file: internal/codegen/emit_encode_prepare.go
+            symbols: [emitPlanTopologicalRecordStep]
+          - file: internal/codegen/emit_encode_write.go
+        contract: >-
+          Outside a `@tree` SCC, the encoder queues owned and `@shared` records in verification order. Tables
+          follow `TopologicalVerifyOrder`, records follow table order and fields follow declaration order.
+          Verification reads each `[]Union` vector after the owning table, so the encoder queues its records
+          then. Within a cyclic SCC, `TopologicalVerifyOrder` places owners before owned records, breaking
+          ties in breadth-first order. Each table is fully queued before the encoder collects its references,
+          so one pass suffices for a `@dag`. Both encoder and verifier push `@dag` roots reached through
+          `[]Union` elements in field order. Writing references in the same order produces a strictly valid
+          frame that decodes to the original value.
+        relations: [Eq]
+        premises: [E-RH, E-GOTC]
+        grades: [T]
+        evidence:
+          tests:
+            - TestGeneratedUnionSliceRecordOrder
+            - TestGeneratedDAGIntermediateClaimOrder
+            - TestSCCIntermediatesListOwnersFirst
+            - TestGeneratedRandomGraphSchemasRoundTrip
+          generated_tests: [Fuzz<Root>BijectivityNonMalleability]
+      - id: P-CODEGEN-TREE-EDGES
+        sources:
+          - file: internal/codegen/emit_helpers.go
+            symbols: [isTreeEdge, isTreeWalkReference, isTreeOwnedClaim, unionTreeComponent]
+          - file: internal/codegen/emit_verify_tree.go
+          - file: internal/codegen/emit_encode_prepare.go
+            symbols: [emitTreeOwnedPosition, emitTreeMapValueNode]
+          - file: internal/codegen/emit_encode_write.go
+            symbols: [emitWriteUnionRecordReference, emitWriteRecordReference, emitTreeOwnedWrite]
+          - file: internal/codegen/emit_checks.go
+            symbols: [emitUnionVariantVerifyBody]
+          - file: internal/codegen/emit_encode.go
+            symbols: [mapEntryIsTreeEdge]
+        contract: >-
+          A reference to a `@tree` anchor is a tree edge exactly when its enclosing record belongs to the
+          tree's SCC. This covers fields, slice elements, union arms, `[]Union` elements and map values. The
+          verifier checks each child's breadth-first index. External references claim the next owned slot as a
+          root. References to other members of the SCC, including intervening records and map entries, claim
+          owned records in traversal order. Nodes follow breadth-first order and fields follow declaration
+          order. Each owned member is visited depth first before the next field. Slices and maps claim ranges
+          before elements. The encoder queues records in this order and saves their references. The tree
+          verifier keeps one cursor per table. Strict mode requires the next record and forbids orphans.
+          Compatible mode accepts claims at or beyond the cursor. The record pass checks only bounds. Unions
+          with tree arms use separate writers and verifiers inside (`_InTree_<Anchor>`) and outside the tree,
+          including for deprecated field vectors. Queued map entries store breadth-first indices because queue
+          growth can move entries. The encoder tracks node addresses and non-empty node maps
+          (`wire.MapIdentity`, `emitTreeMapIdentityCheck`). Revisiting a node, slice element or node map
+          returns `ErrCycleOrDAGBomb` before further queue growth, including cycles through pointers, slices,
+          maps, unions and owned records.
+        relations: [Eq, NonMalleable]
+        premises: [E-RH, E-GOTC]
+        grades: [T]
+        evidence:
+          tests:
+            - TestGeneratedTreeEdgesThroughUnionsAndMaps
+            - TestGeneratedTreeOwnedClaimsFollowTheWalk
+            - TestGeneratedRandomGraphSchemasRoundTrip
+            - TestGeneratedEncoderRejectsCyclicValues
+      - id: P-CODEGEN-OPEN-ENUM
+        sources:
+          - file: internal/codegen/emit_verify_records.go
+            symbols: [emitRecordEnumCheck, emitFixedVectorNamedCheck]
+          - file: internal/codegen/emit_checks.go
+          - text: "Generated `Valid`"
+        contract: >-
+          Compatible verification accepts undeclared `@open` enum members and decoding preserves their
+          numbers. Strict verification and encoding reject unknown members with `ErrInvalidValue`. Replace
+          them with declared members before re-encoding to keep frames strictly valid.
+        relations: [Refuse]
+        premises: [E-RH, E-GOTC]
+        grades: [T]
+        evidence:
+          tests: [TestGeneratedOpenEnumAndInternOrder]
+          generated_tests: [TestCanonicalEncodingValidation]
+      - id: P-CODEGEN-ENCODE-LIMITS
+        sources:
+          - file: wire/limits.go
+            symbols: [WithEncodeLimits, EncodeOptions.Limits]
+          - file: internal/codegen/emit_encode.go
+            symbols: [emitCheckEncoded]
+        contract: >-
+          Encoding skips reader limits by default. With `WithEncodeLimits(limits)`, `Encode<Root>`,
+          `EncodeWithOptions` and `EncodeWithIdentity` verify the completed frame using `limits` and the
+          call's salt or identity. If `Verify<Root>` would reject the frame, encoding returns the verification
+          error and no frame. A tree deeper than `MaxDepth` returns `ErrLimitExceeded`.
+        relations: [Refuse]
+        premises: [E-RH, E-GOTC]
+        grades: [T]
+        evidence:
+          tests: [TestGeneratedTreeEdgesThroughUnionsAndMaps, TestWithEncodeLimitsKeepsACopyOfTheLimits]
+          probes: [probeEncodeOptionsPreserveFields]
+      - id: P-CODEGEN-VIEWSHARE
+        sources:
+          - file: wire/search_helpers.go
+            symbols: [LowerBoundStringKey, FindStringKey, LowerBoundStringKeyBytes, FindStringKeyBytes]
+          - file: internal/codegen/emit_views.go
+          - file: internal/codegen/emit_view_slices.go
+          - file: internal/codegen/emit_view_maps.go
+            symbols: [emitMapSearchAndIter]
+        contract: >-
+          Root and child views are immutable. Goroutines can cache and read the same view while the frame
+          stays unchanged. With Bytes accessors, every map and every string-keyed `@sorted_by` sequence has
+          `Find<Field>ByBytes(key []byte)` and `LowerBound<Field>ByBytes(prefix []byte)`. Maps with string
+          values also have `Find<Field>BytesByBytes(key []byte)`. These methods use `bytes.Compare`, match
+          string-keyed lookup results and allocate nothing.
+        relations: [Eq]
+        premises: [E-ROCQ, E-RH, E-GOTC, E-GORT]
+        grades: [K, C, N, T]
+        evidence:
+          proofs:
+            - rocq/proofs/wire/LowerBoundStringKeyBytes.v
+            - rocq/proofs/wire/LowerBoundStringKeyBytesSorted.v
+            - rocq/proofs/wire/FindStringKeyBytes.v
+            - rocq/proofs/wire/FindStringKeyBytesSorted.v
+            - rocq/proofs/wire/LowerBoundStringKey.v
+            - rocq/proofs/wire/FindStringKey.v
+          tests: [TestGeneratedCanonicalEncodingAndByteKeyLookups]
+          generated_tests: [Test<Root>SharedView]
+          probes: [rhProbeGeneratedViewSharing]
+          notes: ["Generated `Test<Root>SharedView` runs under `-race`"]
+      - id: P-CODEGEN-DOCS
+        sources:
+          - file: internal/codegen/syntax.go
+            symbols: [render]
+        contract: >-
+          Every generated file starts with the `Code generated by periwinkle` line that marks it as generated.
+          Generated files carry no prose comments: besides that header there are only `//go:` and, when
+          enabled, `//rocq:` directives. Rendering sorts imports and keeps each directive directly above the
+          function, loop or declaration it annotates. The rendered source is already in `gofmt` form. The API
+          is documented in `docs/reference/frame-apis.md` and `docs/reference/schema-compatibility.md` rather than per generated file, which
+          keeps generated sizes within `testdata/size-budget.yaml`.
+        relations: [Eq]
+        premises: [E-GOTC]
+        grades: [T]
+        evidence:
+          tests:
+            - TestSyntaxRendersSortedImportsAndDirectives
+            - TestSyntaxRendersGroupedDeclarationsAndDirectives
+            - TestSyntaxCommentPositions
+            - TestGeneratedCodeReferencesVersionLockOnce
+            - TestGeneratedFilesContainNoProseComments
+            - TestGeneratedSizeBudget
+      - id: P-CODEGEN-BLANK
+        sources:
+          - file: internal/codegen/blank_assignments.go
+            symbols: [isBlankAssignment]
+          - file: internal/codegen/syntax.go
+            symbols: [render]
+        contract: >-
+          The generator removes blank assignments of unshadowed parameters, receivers and named results. It
+          removes a local name only when declared once and read elsewhere. Keeping other assignments preserves
+          compilation and behaviour.
+        relations: [Eq]
+        premises: [E-GOTC]
+        grades: [N, T]
+        evidence:
+          tests:
+            - TestPruneBlankAssignmentsKeepsOnlyNeededNames
+            - TestSyntaxPrunesBlankAssignmentsWhenRendering
+            - TestGeneratedSchemaConsumers
+          notes: ["`TestGeneratedSchemaConsumers` compiles the generated packages"]
+      - id: P-CODEGEN-MEMO
+        sources:
+          - file: internal/codegen/emit_helpers.go
+            symbols: [unionSites, buildUnionSites]
+          - file: internal/codegen/emit_json_depth.go
+            symbols: [unionCycle]
+          - file: internal/codegen/emit_view_maps.go
+            symbols: [byValueMapValueRecords]
+          - file: internal/codegen/syntax.go
+            symbols: [expression]
+        contract: >-
+          Cached schema facts and shared parsed expressions match fresh scans and parses, preserving generated
+          output. Each fact needs one pass over the record fields, and the union cycle index is built in one
+          pass for every union.
+        relations: [Eq]
+        premises: [E-GOTC]
+        grades: [T]
+        evidence:
+          tests:
+            - TestMemoisedSchemaFactsMatchAFullScan
+            - TestUnionCyclesMatchAFullScan
+            - TestSyntaxParsesRepeatedExpressionsOnce
+            - TestGeneratedSizeBudget
+      - id: P-CODEGEN-NAMES
+        sources:
+          - file: internal/compatibility/vet.go
+          - file: internal/compatibility/lineage.go
+          - file: internal/codegen/emit_helpers.go
+          - file: internal/codegen/emit_builder.go
+            symbols: [builderArenaNames]
+          - file: internal/codegen/emit_digest_tests.go
+          - file: internal/codegen/emit.go
+          - file: internal/codegen/syntax.go
+        contract: >-
+          For every schema that `Vet` accepts, and `VetDigest` too when digests are enabled, generation either
+          returns a package that compiles and passes `go vet`, generated tests included, or fails with a name
+          collision that an optional file adds. Lowercase names, names equal to generated locals and names
+          that differ only in case do not change this. Function bodies refer to enum defaults as typed
+          literals through the shadow-safe type reference, so no generated local can shadow them. Vet rejects
+          names that would shadow Go or collide with generated declarations (P-COMPAT-VET). Builder `New`,
+          `Make` and arena names are unique: a later type takes the first free numeric suffix, so names are
+          deterministic. Generated test names capitalise a lowercase root. Generation refuses a schema whose
+          resolution reported an error, and an identifier that is not valid Go fails with a syntax error
+          instead of being printed.
+        relations: [Eq, Refuse]
+        premises: [E-GOTC]
+        grades: [T]
+        evidence:
+          tests:
+            - TestGeneratedCodeCompilesForAdversarialNames
+            - TestVetRejectsNamesThatGeneratedCodeCannotCompile
+            - TestEnumDefaultsUseTypedLiterals
+            - TestBuilderMethodNamesAreUnique
+            - TestDigestTestNamesCapitaliseTheRoot
+            - TestDigestEdgeShapes
+            - TestGenerateRefusesUnvettedInput
+      - id: P-CODEGEN-BUDGET
+        sources:
+          - file: internal/codegen/syntax.go
+            symbols: [nodeByteFloor]
+          - file: internal/codegen/budget.go
+        contract: >-
+          As the generator accepts each syntax item, it charges a lower bound on the item's formatted bytes:
+          identifier and literal text plus the keywords and punctuation the printer always writes. Generation
+          stops with `ErrOutputLimit` once the charged bound passes the file limit, so the syntax tree stops
+          near the size of a file that could still be printed. The bound never exceeds the formatted size, so
+          a file that fits its limit is never refused.
+        relations: [Refuse]
+        premises: [E-GOTC]
+        grades: [T]
+        evidence:
+          tests:
+            - TestSyntaxStopsBeforeTheTreeOutgrowsTheFileLimit
+            - TestPrintedByteFloorNeverExceedsFormattedSource
+            - TestSyntaxReleaseReturnsTheChargedBytes
+            - TestGenerationFileAndAggregateLimits
+            - TestLineageFileAndAggregateLimits
+
+  - id: P-FS
+    title: Atomic file publication
+    claims:
+      - id: P-FS-CONFINED
+        sources:
+          - file: output.go
+            symbols: [WriteFiles, WriteFilesContext]
+          - file: cmd/periwinkle/*.go
+        contract: >-
+          Library writes reject a nil root. Before publishing, they check the whole batch for invalid paths,
+          duplicate names (including names that differ only in letter case), hard links, symbolic links and
+          missing or non-directory parents. The CLI uses `piko.sh/safedisk` and rejects symbolic links below
+          the root. An explicit `--root` must exist. Otherwise the root is the working directory for paths
+          inside it or the named path's parent for other paths. Reads and `fmt -w` use the file's directory
+          without creating missing parents. `generate` can create its output directory under an existing
+          ancestor. Missing, refused or oversized inputs and refused output destinations exit with status 1.
+        relations: [Refuse]
+        premises: [E-RH, E-OS-FS]
+        grades: [N, I, T]
+        evidence:
+          tests:
+            - TestWriteFilesValidatesBatchBeforePublishing
+            - TestWriteFilesRejectsNamesThatDifferOnlyInCase
+            - TestSymbolicLinkPolicyDoesNotDependOnPathSpelling
+            - TestFormatWriteDoesNotCreateMissingPaths
+            - TestOpenFileSandboxIsRootedAtParentDirectory
+            - TestClassifyReadError
+            - TestMissingInputIsBadInput
+          probes: [rhProbeWriteFilesContained]
+          notes: ["The safedisk ownership model"]
+      - id: P-FS-ATOMIC
+        sources:
+          - file: output.go
+            symbols: [WriteFiles, WriteFilesContext]
+          - file: output_links_unix.go
+          - file: output_links_windows.go
+          - file: output_links_plan9.go
+        contract: >-
+          Each rename publishes a complete file. A later error can leave earlier files published. A directory
+          sync failure reports that publication succeeded and durability is uncertain. Windows and Plan 9 skip
+          the directory sync, which they cannot perform, so a successful rename is a successful publication. A
+          replaced file keeps its permission bits. A new file is created with mode 0600.
+        relations: [CrashSafe]
+        premises: [E-RH, E-OS-FS]
+        grades: [N, I, T]
+        evidence:
+          tests:
+            - TestWriteFilesAtomicAndSecurity
+            - TestWriteFilesContextCancellation
+            - TestWriteFilesKeepsTheModeOfReplacedFiles
+            - TestSyncParentDirectory
+            - TestDirectorySyncBuildSplit
+            - TestDirectorySyncMatchesPlatform
+          probes: [rhCrashWriteFilesStore]
+
+  - id: P-LINEAGE
+    title: Multi-version schema lineages
+    claims:
+      - id: P-LINEAGE-DISPATCH
+        sources:
+          - file: wire/lineage_match.go
+            symbols: [MatchLineageRevision]
+          - file: internal/codegen/emit_lineage_match.go
+          - file: internal/compatibility/lineage.go
+        contract: >-
+          Dispatch checks the header and checksum once and searches from newest to oldest. A known fingerprint
+          requires the same revision's compatibility ID. For unknown fingerprints, only `VerifyCompatible`
+          without `RequireFingerprint` allows a fallback to the compatibility ID. Accepted short headers match
+          by compatibility ID alone. Unmatched revisions return `ErrSchemaMismatch`, missing upcasters return
+          `ErrNilUpcaster` and missing handlers return `ErrUnhandledRevision`. Opening the latest revision
+          requires no heap allocation.
+        relations: [EqClass, Refuse]
+        premises: [E-ROCQ, E-RH, E-GOTC, E-GORT]
+        grades: [K, C, N, I, T]
+        evidence:
+          proofs:
+            - rocq/proofs/wire/matchLineageRevision.v
+            - rocq/proofs/wire/matchLineageRevisionAntiDowngrade.v
+            - rocq/proofs/wire/matchLineageRevisionStrictGate.v
+          files: [internal/codegen/emit_lineage_test.go, cmd/periwinkle/lineage_test.go]
+          checks: [periwinkle.lineage-oracle]
+          notes: ["The `lineage_fixture` lineage package that `periwinkle.lineage-oracle` checks"]
+      - id: P-LINEAGE-CANONICAL
+        sources:
+          - file: internal/codegen/emit_lineage.go
+          - file: internal/codegen/emit_json.go
+          - file: wire/json.go
+        contract: >-
+          Older revisions use the same padding, bitmask, UTF-8 and graph checks as the latest revision.
+          Optional JSON inspection escapes HTML-sensitive characters and reports depth and output limits with
+          `ErrLimitExceeded`. `AppendJSON` uses the view's opening `MaxDepth`. `AppendJSONLimits` uses
+          caller-supplied limits. Like verification, `Inspect<Root>JSON` counts the nodes of one tree or DAG
+          on the current path. Records outside the cycle, structs and unions add no depth. With the same
+          limits, inspection and verification accept the same depths up to `MaxJSONDepth`. All JSON writers
+          enforce this ceiling even when callers permit greater depths. Crossing it returns
+          `ErrJSONDepthExceeded`, which wraps `ErrLimitExceeded`. JSON inspectors return `ErrInvalidValue` for
+          more than one salt instead of ignoring the extra salts.
+        relations: [Refuse, NonMalleable]
+        premises: [E-ROCQ, E-RH, E-GOTC]
+        grades: [K, C, N, I, T]
+        evidence:
+          files: [wire/json_test.go, internal/codegen/emit_lineage_test.go]
+          tests: [TestGeneratedJSONDepthMatchesVerification, TestGeneratedJSONInspectorsRejectExtraSalts]
+          checks: [periwinkle.generated-code]
+          commands: [periwinkle-rh check-generated]
+      - id: P-LINEAGE-CAPS
+        sources:
+          - file: lineage.go
+          - file: internal/compatibility/lineage.go
+            symbols: [lineageVersionsValid]
+          - file: cmd/periwinkle/lineage.go
+        contract: >-
+          The library limits revision counts. The CLI also limits directory entries, bytes per file and total
+          bytes. A lineage must contain at least one revision, with no missing, duplicate or nil revisions.
+        relations: [Eq, Refuse]
+        premises: [E-ROCQ, E-RH, E-GOTC]
+        grades: [K, N, T]
+        evidence:
+          proofs: [rocq/proofs/compatibility/lineageVersionsValid.v]
+          files:
+            - lineage.go
+            - lineage_test.go
+            - internal/compatibility/lineage_test.go
+            - cmd/periwinkle/lineage_test.go
+          checks: [periwinkle.lineage-oracle]
+      - id: P-LINEAGE-CONFINEMENT
+        sources:
+          - file: cmd/periwinkle/lineage.go
+          - file: cmd/periwinkle/files.go
+        contract: >-
+          The CLI scans a bounded number of directory entries and ignores names without the `.pwk` suffix.
+          Revision files must have names of the form `v<N>[_<label>].pwk` and be regular files with one link.
+          The CLI rejects symbolic links, hard links, directories and named pipes as revisions.
+        relations: [Refuse]
+        premises: [E-ROCQ, E-RH, E-OS-FS]
+        grades: [K, N, I, T]
+        evidence:
+          files: [cmd/periwinkle/lineage_test.go, cmd/periwinkle/lineage_unix_test.go]
+          contracts: [isRevisionLabelByte]
+          notes: [The safedisk model]
+
+  - id: P-DIGEST
+    title: Logical value digests
+    claims:
+      - id: P-DIGEST-ENCODE
+        sources:
+          - file: wire/digest/digest.go
+            symbols:
+              - Digester
+              - putUvarint
+              - countValue
+              - countValueUint
+              - encodeIntKindMagnitude
+              - wordHasNonASCII
+              - Begin
+              - Sum
+              - BeginLink
+              - EndLink
+              - AcquireDigesterFor
+              - ReleaseDigester
+          - text: "The node writers in `wire/digest/digest.go`"
+        contract: >-
+          PWKD1 hashes the root prefix `PWKD 0x01 R`, the length-prefixed domain and a node. Links hash `PWKD
+          0x01 L` and a record node. Each node starts with its kind. Lengths and counts use minimal unsigned
+          LEB128. The streaming encoder matches the reference encoder across buffer boundaries. A buffer
+          position outside the buffer fails the digest with an error wrapping `wire.ErrInvalidValue` instead
+          of omitting input.
+        relations: [Eq, Refuse]
+        premises: [E-ROCQ, E-RH, E-GOTC]
+        grades: [K, X, N, I, T]
+        evidence:
+          proofs:
+            - rocq/proofs/lib/PWKD1.v
+            - rocq/proofs/digest/putUvarint.v
+            - rocq/proofs/digest/countValue.v
+            - rocq/proofs/digest/countValueUint.v
+            - rocq/proofs/digest/encodeIntKindMagnitude.v
+            - rocq/proofs/digest/wordHasNonASCII.v
+          tests:
+            - TestEncodingIsPrefixFree
+            - TestDigesterMatchesReferenceEncoder
+            - FuzzDigesterMatchesReferenceEncoder
+            - FuzzDigesterStringsAndBytes
+            - TestDigesterMatchesPublishedWorkedVector
+            - TestDigesterDomainSeparation
+            - TestDigesterBufferStateFailsDigest
+          probes: [probeEquivPWKD1Tree, probeAcquireDigesterFor, probeUnflushedMatchesFlushedSum]
+          directives: ["equiv extern:pwkd1#tree"]
+      - id: P-DIGEST-CANONICAL
+        sources:
+          - file: wire/digest/digest.go
+            symbols:
+              - Float64
+              - Float32
+              - RawFloat32
+              - RawFloat64
+              - String
+              - SetTrustedUTF8
+              - MapKey
+              - SortedKeys
+              - ReserveOrder
+          - file: internal/codegen/emit_digest.go
+          - file: internal/codegen/emit_digest_values.go
+        contract: >-
+          Ordinary floats use `wire.CanonicalF64Bits` after widening. `@raw_ieee754` preserves the original
+          bits. Equal integers hash alike across widths. Maps use bytewise key order and `@sorted_by` lists
+          use encoder key order. Duplicate sort keys yield `ErrDuplicateKey`. Invalid text yields
+          `ErrInvalidUTF8` unless the caller disabled checks with `SetTrustedUTF8(true)`. `Begin` restores
+          checking.
+        relations: [Eq, Refuse]
+        premises: [E-ROCQ, E-RH, E-GOTC]
+        grades: [K, N, T]
+        evidence:
+          proofs: [rocq/proofs/lib/PWKD1.v]
+          tests:
+            - TestDigesterCanonicalisesFloatsButKeepsRawBits
+            - TestFloatBitsCanonicaliseNegativeZeroAndNaN
+            - TestSortedKeysAndSortedOrderFollowByteOrder
+            - TestDigesterSumReportsInvalidInput
+          generated_tests: [TestKitchenDigestIsCanonical]
+          probes:
+            - probeIntMatchesUintForNonNegative
+            - probeCanonicalFloatZeroAndNaN
+            - probeInvalidUTF8Error
+            - probeDuplicateKeyError
+            - probeTrustedUTF8ToggleAndReset
+      - id: P-DIGEST-ZEROALLOC
+        sources:
+          - file: wire/digest/digest.go
+            symbols: [Digester, AcquireDigesterFor, ReleaseDigester]
+          - text: "Generated `<Root>.DigestTo`, `<Root>View.DigestTo` and `<Root>.Digest`"
+        contract: >-
+          With enough scratch space, `DigestTo` can hash a value or verified view without allocating. `Begin`
+          clears the previous error, links and scratch reservations while retaining the depth limit. `Digest`
+          uses a pooled digester. An empty pool or larger input can require allocations. `ReleaseDigester`
+          keeps at most 65,536 key and order entries, 4,096 memoised links and 64 spare hashes and link
+          frames, so one large digest neither pins its scratch space in the pool nor makes later releases pay
+          for its capacity.
+        relations: [Eq]
+        premises: [E-RH, E-GOTC, E-GORT]
+        grades: [C, N, T]
+        evidence:
+          tests:
+            - TestDigesterZeroAllocations
+            - TestReleaseDigesterTrimsOversizedScratch
+            - TestReleaseDigesterKeepsSmallScratch
+          generated_tests: [Test<Root>DigestZeroAlloc, BenchmarkDigest]
+          probes: [probeReuseIdempotenceAfterReset]
+          directives: [allocates 0]
+          notes: ["`BenchmarkDigest` in the exported benchmark suite"]
+      - id: P-DIGEST-OFF
+        sources:
+          - file: internal/codegen/emit.go
+          - file: internal/codegen/emit_digest.go
+          - file: internal/codegen/emit_lineage.go
+          - file: internal/codegen/surface.go
+          - file: internal/archtest/dependencies.go
+          - file: options.go
+            symbols: [WithEmitDigest]
+        contract: >-
+          Generation with digests disabled matches the fixture hashes in `off-baseline.txt`. Enabling digests
+          adds `<prefix>_digest_pwk.go` and, with tests, `<prefix>_digest_pwk_test.go`. Other generated files
+          stay unchanged. Importing `wire` alone does not link `wire/digest`.
+        relations: [Eq]
+        premises: [E-GOTC]
+        grades: [T]
+        evidence:
+          tests:
+            - TestDigestOffMatchesBaseline
+            - TestDigestOptionOnlyAddsFiles
+            - TestGenerateEmitDigestFlag
+            - TestGeneratedDependencies
+            - TestRuntimeDependencies
+            - TestExportedFacadeSurfaceGolden
+          checks: [periwinkle.dependency-closure]
+      - id: P-DIGEST-PATHS
+        sources:
+          - file: internal/codegen/emit_digest.go
+          - text: "Generated `Digest<Root>Frame`"
+        contract: >-
+          For the same logical value and domain, successful digests agree across the Go value, frame, verified
+          view and decoded value. Frame verification errors take precedence over digest errors.
+        relations: [Eq]
+        premises: [E-GOTC]
+        grades: [T]
+        evidence:
+          generated_tests: [Fuzz<Root>DigestPaths, TestKitchenDigestPathsAgree, TestPermanentVectors]
+      - id: P-DIGEST-EVOLVE
+        sources:
+          - file: internal/schema/digest.go
+            symbols: [FieldDigestIDs, resolveFieldDigestID]
+          - file: internal/codegen/emit_digest.go
+        contract: >-
+          Field IDs, variant tags and enum numbers determine identity. Names and absent fields do not
+          contribute. After verification, a fingerprint mismatch and a wider known record table yield
+          `ErrNewerRevision`, which wraps `wire.ErrSchemaMismatch`, unless `AllowProjection` is set.
+          Projection hashes just the fields the reader decodes.
+        relations: [Eq, Refuse]
+        premises: [E-ROCQ, E-RH, E-GOTC]
+        grades: [K, T]
+        evidence:
+          proofs: [rocq/proofs/schema/resolveFieldDigestID.v]
+          tests:
+            - TestFieldDigestIDsFollowEpochOrder
+            - TestDigestFixturesAreCompatible
+            - TestDigestErrorsWrapWireSentinels
+          generated_tests:
+            - TestEvolutionDigestsAcrossRevisions
+            - TestRenamesKeepDigests
+            - TestLineageDigestContinuity
+      - id: P-DIGEST-IDENTITY
+        sources:
+          - file: internal/compatibility/digest.go
+          - file: internal/compatibility/compatibility.go
+          - file: internal/compatibility/lineage.go
+        contract: >-
+          Duplicate or changed field IDs produce `P095`. With digests enabled, lineage checks reject an ID
+          reused for a different node shape or for a rename without `@renamed_from`. Generation rejects
+          deprecated fields with nonzero defaults (`P096`). Neither `@field_id` nor `@renamed_from` changes
+          the fingerprint.
+        relations: [Refuse]
+        premises: [E-GOTC]
+        grades: [T]
+        evidence:
+          tests:
+            - TestVetRejectsSharedDigestFieldIDs
+            - TestCheckRejectsChangedDigestFieldID
+            - TestVetDigestRejectsDeprecatedNonzeroDefault
+            - TestVetLineageDigestIdentity
+            - TestDigestFieldAttributes
+            - TestGenerateWithDigestReportsDeprecatedDefault
+      - id: P-DIGEST-GRAPH
+        sources:
+          - file: wire/digest/digest.go
+            symbols: [normaliseMaxDepth, CheckDepth, ReuseLink, BeginLink, EndLink, RecordKey]
+          - file: internal/codegen/emit_digest.go
+        contract: >-
+          Tree and DAG paths beyond the digester's depth limit fail with `ErrDepth`. Repeated references to a
+          completed `@dag` or `@shared` record reuse its digest. Sharing and copying equal nodes give the same
+          hash. Revisiting a link in progress yields `ErrCycle`. An unfinished link prevents `Sum` from
+          returning a valid digest.
+        relations: [Eq, Refuse]
+        premises: [E-ROCQ, E-RH, E-GOTC, E-GORT]
+        grades: [K, N, T]
+        evidence:
+          proofs: [rocq/proofs/digest/normaliseMaxDepth.v]
+          tests:
+            - TestDigesterLinksMemoiseAndReuse
+            - TestDigesterSumReportsInvalidInput
+            - TestSetMaxDepthZeroRestoresTheDefault
+          generated_tests: [TestDeepTreeDigest, TestDAGAndSharedIdentity]
+          probes: [probeCycleError, probeDepthLimit, probeUnbalancedLinkError]
+          contracts: [RecordKey]
+          notes: ["`RecordKey` is proved automatically"]
+      - id: P-DIGEST-VECTORS
+        sources:
+          - file: internal/codegen/testdata/digest/vectors.json
+        contract: >-
+          Generated code, the Go runtime and a separate reference encoder in the tests agree with the
+          published PWKD1 test vectors, which the Rocq vectors proof also checks.
+        relations: [Eq]
+        premises: [E-ROCQ, E-GOTC]
+        grades: [K, N, T]
+        evidence:
+          proofs: [rocq/proofs/lib/PWKD1Vectors.v]
+          tests: [TestDigestVectorsMatchReferenceEncoder, TestDigesterMatchesPublishedWorkedVector]
+          generated_tests: [TestPermanentVectors]
+
+  - id: P-ZSTD
+    title: Compressed frames
+    claims:
+      - id: P-ZSTD-FRAMING
+        sources:
+          - file: zstd/codec.go
+          - file: zstd/shuffle.go
+          - file: zstd/frontcode.go
+          - file: wire/section_check.go
+        contract: >-
+          The codec restores the original `PWK1` frame after compression, including when shuffling uses
+          `PWS1`. Decompression enforces the frame and window limits. Every size refusal, including the
+          Zstandard decoder's window and memory refusals, matches `wire.ErrLimitExceeded`. Every other decoder
+          failure matches `ErrCorrupt` and keeps the decoder's error, such as `io.ErrUnexpectedEOF`, in the
+          chain. Before restoration slices the frame, every `PWS1` descriptor passes
+          `wire.CheckSectionDescriptor`, the per-entry rule `OpenDirectory` applies. Restoring shuffled
+          sections checks section bounds and rejects malformed transforms. Encoding never skips a section: an
+          unreadable descriptor fails the call.
+        relations: [Eq, Refuse]
+        premises: [E-ROCQ, E-RH, E-GOTC]
+        grades: [K, C, N, T]
+        evidence:
+          proofs:
+            - zstd/rocq/proofs/lib/ZstdAlgebra.v
+            - zstd/rocq/proofs/deltaMaskBytes.v
+            - zstd/rocq/proofs/slabTableBytes.v
+            - zstd/rocq/proofs/frontCodeFits.v
+            - zstd/rocq/proofs/compressedBound.v
+            - zstd/rocq/proofs/pws1Overhead.v
+            - zstd/rocq/proofs/maxCompressedSizeCore.v
+            - zstd/rocq/proofs/isShuffleEligible.v
+            - zstd/rocq/proofs/commonPrefixLength.v
+          tests:
+            - TestCodecRoundTripAppendsToDestinationPrefix
+            - TestShuffledCodecRoundTripsIntoDestinationAndRefusesUseAfterClose
+            - TestShuffledStringSlabFrontCoding
+            - TestShuffledStringSlabNibbleFrontCoding
+            - TestAdaptiveColumnDeltaAndWideStrides
+            - TestShuffledCodecFallsBackToPlainStreamWithoutEligibleSections
+            - TestShuffledDecompressRestoresRawAndTransposedModes
+            - TestShuffledDecompressRejectsMalformedPWS1Bodies
+            - TestShuffledCodecEnforcesEveryVerifyLimit
+            - TestCodecRejectsFramesAndStreamsOverTheByteLimit
+            - TestMaxCompressedSizeFollowsTheFrameByteLimit
+            - TestDecompressRejectsOversizedWindowsAsLimitErrors
+            - TestDecoderErrorsAreCorrupt
+            - TestEncodeShuffledReportsUnreadableDescriptors
+            - TestCheckSectionDescriptor
+            - TestCodecRejectsTruncatedDamagedAndInvalidFrames
+            - FuzzDecompress
+            - FuzzShuffledFrame
+          directives: [allocates 0]
+      - id: P-ZSTD-SIMD
+        sources:
+          - file: zstd/features_*.go
+          - file: zstd/asm_features_amd64.s
+          - file: zstd/transpose*.go
+          - file: zstd/asm_transpose_*.s
+          - file: zstd/delta*.go
+          - file: zstd/asm_delta_*.s
+        contract: >-
+          The AVX2 and NEON implementations of byte transposition and column deltas match the Go fallback byte
+          for byte and allocate no heap memory.
+        relations: [Eq]
+        premises: [E-ROCQ, E-RH, E-GOTC]
+        grades: [K, C, N, T]
+        evidence:
+          proofs:
+            - zstd/rocq/proofs/lib/TileTranspose.v
+            - zstd/rocq/proofs/lib/DeltaProof.v
+            - zstd/rocq/proofs/lib/TransposeProof.v
+            - zstd/rocq/proofs/swapGroups.v
+            - zstd/rocq/proofs/transpose8x8Words.v
+            - zstd/rocq/proofs/deltaEncodeBytesGo.v
+            - zstd/rocq/proofs/deltaDecodeBytesGo.v
+          tests:
+            - TestTransposeMatchesReferenceAndInvertsAcrossShapes
+            - TestTransposeRoundTripDoesNotAllocate
+            - TestShuffleOffsetsStoresLengthColumnsAndRestoresOffsets
+            - TestShouldDeltaColumnSelectsOnlySmoothlyChangingColumns
+            - TestShouldDeltaColumnDoesNotAllocate
+            - TestDeltaSIMDMatchesPortableGoForEveryLength
+            - TestDeltaSIMDMatchesPortableGoOnEdgePatterns
+            - TestDeltaRoundTripDoesNotAllocate
+          directives: [preserves, writes, terminates, alias, agrees, allocates 0]
+          notes: ["`goasm` `preserves`/`writes`/`terminates`/`alias` on all 9 kernels"]
+      - id: P-ZSTD-LIFECYCLE
+        sources:
+          - file: zstd/codec.go
+            symbols:
+              - New
+              - NewShuffled
+              - Codec.Compress
+              - Codec.Decompress
+              - Codec.Close
+              - WithLevel
+              - WithRawDictionary
+              - encoderLevelValid
+        contract: >-
+          Both constructors reject invalid levels with `ErrInvalidLevel`. `Close` releases codec resources and
+          can be repeated. The caller owns the result bytes, which remain valid after `Close`. Compressing or
+          decompressing with a zero or closed codec returns `ErrClosed`.
+        relations: [Eq, Refuse]
+        premises: [E-ROCQ, E-RH, E-GOTC, E-GORT]
+        grades: [K, I, N, T]
+        evidence:
+          proofs: [zstd/rocq/proofs/encoderLevelValid.v]
+          files: [zstd/goleak_test.go]
+          tests:
+            - TestClosedAndZeroValueCodecsReturnErrClosed
+            - TestCodecAcceptsNilLimitsAndOptions
+            - TestConstructorsRejectInvalidEncoderLevels
+            - TestCodecRoundTripsAtEveryEncoderLevel
+            - TestRawDictionaryShrinksStreamsAndMustMatchToDecode
+            - TestCodecInteroperatesWithIndependentZstandardImplementation
+            - TestDecompressSkipsSkippableFramesAndRejectsTruncatedOnes
+            - TestReusedCodecCompressesAndDecompressesWithoutAllocating
+            - TestReusedShuffledCodecDoesNotAllocate
+          directives: [owns, releases]
+      - id: P-ZSTD-SCRATCH
+        sources:
+          - file: zstd/codec.go
+            symbols: [Codec.Compress, Codec.Decompress, WithMaxRetainedScratch, DefaultMaxRetainedScratch]
+        contract: >-
+          After every `Compress` and `Decompress` call, successful or not, the scratch capacity a codec keeps
+          is at most its retention threshold: `DefaultMaxRetainedScratch` (8 MiB) unless
+          `WithMaxRetainedScratch` sets a positive limit. A peer that sends one maximal message therefore
+          cannot pin a buffer of up to `MaxBytes + MaxBytes/16` for the life of a reused codec. Messages
+          within the threshold keep reusing the buffer, so steady-state reuse still allocates nothing.
+        relations: [Eq]
+        premises: [E-RH, E-GOTC]
+        grades: [C, T]
+        evidence:
+          tests:
+            - TestScratchRetentionIsBounded
+            - TestScratchRetentionDefaultsWhenUnsetOrNotPositive
+            - TestReusedShuffledCodecDoesNotAllocate
+          contracts: [releaseScratch]
+          directives: [inline, allocates 0]
+
+  - id: P-CLI
+    title: Command-line tools
+    claims:
+      - id: P-CLI-OUTPUT-PATH
+        sources:
+          - file: output.go
+            symbols: [ValidOutputPath]
+          - file: cmd/periwinkle/files.go
+            symbols: [validateGeneratedRelativePath]
+        contract: >-
+          `generate` accepts exactly the output names that `WriteFilesContext` accepts, so it also rejects
+          line breaks, backslashes, NUL bytes, empty and dot components and absolute or escaping paths. Like
+          the library, it checks the whole batch, including that every existing parent is a directory, before
+          it writes any file. A replaced file keeps its permission bits and a new file is created with mode
+          0600.
+        relations: [Eq, Refuse]
+        premises: [E-RH, E-OS-FS]
+        grades: [N, T]
+        evidence:
+          tests: [FuzzGeneratedFilePath, TestWriteFilesInSandboxMock, TestRegeneratePreservesExistingFileMode]
+          contracts: [validateGeneratedRelativePath]
+      - id: P-CLI-EXIT
+        sources:
+          - file: cmd/periwinkle/main.go
+            symbols: [classifyReadError]
+          - file: cmd/periwinkle/generate.go
+          - file: cmd/periwinkle/lineage.go
+            symbols: [reportLineageDiagnostics, checkPreservedRevisions]
+        contract: >-
+          `periwinkle` exits with 0 on success, 1 for diagnostics, failed checks and rejected inputs or
+          outputs, 2 for usage errors and 3 for cancellation and operational failures. A missing, refused,
+          escaping or non-directory `--out` gives 1 in write, `--check` and `--diff` modes. A failure inside
+          the library while vetting or comparing a lineage gives 3, not 1. `--check` and `--diff` report every
+          stale or missing file, including an existing file too large to read, and a diff for a missing file
+          starts from `/dev/null`.
+        relations: [EqClass]
+        premises: [E-RH, E-OS-FS]
+        grades: [N, T]
+        evidence:
+          tests:
+            - TestClassifyReadError
+            - TestGenerateOutputErrorsAreInputErrors
+            - TestSymbolicLinkPolicyDoesNotDependOnPathSpelling
+            - TestLineageLibraryFailuresAreInternal
+            - TestGenerateCheckReportsEveryStaleFile
+            - TestWriteUnifiedDiffMissingFile
+          contracts: [classifyReadError]
+      - id: P-CLI-INSPECT
+        sources:
+          - file: cmd/periwinkle/inspect.go
+        contract: >-
+          Without a schema, `inspect` accepts a frame exactly when `OpenHeader`, `VerifyChecksum`,
+          `OpenSection` for the root and the slab verifiers accept it. Directory checks come from
+          `VerifyDirectory`. A frame that passes prints `structure: OK`, which covers the header, checksum,
+          directory and slabs but not record contents.
+        relations: [EqClass]
+        premises: [E-RH, E-GOTC]
+        grades: [T]
+        evidence:
+          tests:
+            - FuzzVerifyWireForInspectMatchesWire
+            - TestVerifyWireForInspectUnknownSectionKind
+            - TestInspectSubcommandValidAndCorrupted

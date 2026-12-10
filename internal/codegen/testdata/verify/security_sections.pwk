@@ -1,0 +1,52 @@
+package sec_pwk
+
+schema sec_matrix
+
+type ClosedKind enum uint8 {
+	Zero = 0
+	One  = 1
+}
+
+@open
+type OpenKind enum uint8 {
+	Base = 0
+	Next = 1
+}
+
+type InlineUnion union {
+	Empty            = 1
+	Flag      bool   = 2
+	SmallByte uint8  = 3
+	Text      string = 4
+	Raw       []byte = 5
+}
+
+@tree
+type TreeNode record {
+	Val      uint32
+	Children []TreeNode
+}
+
+@sorted_by(Key)
+type ChildItem record {
+	Key   string
+	Value uint32
+}
+
+@root
+type SecRoot record {
+	Name     string
+	Blob     []byte
+	Closed   ClosedKind
+	Open     OpenKind
+	OptU32   ?uint32
+	OptF64   ?float64
+	CanonF32 float32
+	CanonF64 float64
+	RawF64   float64      @raw_ieee754
+	Legacy   uint32       @deprecated
+	U        ?InlineUnion
+	Tree     ?TreeNode
+	Items    []ChildItem
+	Nums     []uint32
+}

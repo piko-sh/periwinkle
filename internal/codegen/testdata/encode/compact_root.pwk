@@ -1,0 +1,22 @@
+package compactprobe
+
+schema compactprobe
+
+type Mode enum uint8 {
+	Off = 0
+	On  = 1
+}
+
+@root
+type Sample record {
+	ID     uint64
+	Score  ?uint32
+	Mode   Mode
+	Active bool
+}
+
+@root
+type Series record {
+	Label  string
+	Values []uint32
+}

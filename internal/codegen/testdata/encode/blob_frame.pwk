@@ -1,0 +1,9 @@
+package blobframe_pwk
+schema blobframe
+
+@root
+type Attachment record {
+	ID    uint64
+	Label string
+	Data  []byte
+}

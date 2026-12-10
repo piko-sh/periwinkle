@@ -1,0 +1,107 @@
+package fixedframe
+
+import (
+	"bytes"
+	"errors"
+	"reflect"
+	"testing"
+
+	"piko.sh/periwinkle/wire"
+)
+
+func TestFixedFrame(t *testing.T) {
+	var encoder SampleEncoder
+	salt := []byte("test")
+	identity := NewSampleIdentity(salt)
+	message := Sample{ID: 5, Mode: 1, Score: new(uint32(9)), Points: [2]Point{{X: -2}, {Y: 13}}}
+	limits := wire.DefaultVerifyLimits(wire.WithStrictCanonical(), wire.WithRequireChecksum(true))
+	for _, present := range []bool{true, false} {
+		if !present {
+			message.Score = nil
+		}
+		frame, err := EncodeSample(nil, &message, wire.WithFingerprintSalt(salt), wire.WithChecksum(true))
+		if err != nil {
+			t.Fatal(err)
+		}
+		descriptor, err := wire.ParseSectionDescriptor(frame[wire.HeaderSize:])
+		if err != nil {
+			t.Fatal(err)
+		}
+		slots := []uint32{0}
+		entries := []wire.SectionDescriptor{descriptor}
+		size, err := wire.LayoutFrame(entries, []uint16{0}, slots, 0)
+		if err != nil || size != uint64(len(frame)) || descriptor != entries[0] ||
+			descriptor.ID != RootSampleSectionID || descriptor.RecordCount != 1 ||
+			descriptor.Kind != wire.SectionKindRecordTable || descriptor.RecordStride != descriptor.ByteLength {
+			t.Fatalf("invalid fixed layout %v, size %d, error %v", descriptor, size, err)
+		}
+		storage := bytes.Repeat([]byte{0xff}, 3+len(frame))
+		options := wire.EncodeOptions{Checksum: true, Limits: &limits}
+		output, err := encoder.EncodeWithIdentity(storage[:3], &message, identity, options)
+		if err != nil || &output[0] != &storage[0] || !bytes.Equal(output[:3], []byte{255, 255, 255}) ||
+			!bytes.Equal(output[3:], frame) {
+			t.Fatalf("dirty destination differs from fresh output: %v", err)
+		}
+		view, err := OpenSampleWithIdentity(frame, &limits, identity)
+		if err != nil || !reflect.DeepEqual(view.Decode(), message) {
+			t.Fatalf("wrong value from verified view: %v", err)
+		}
+		clone, err := OpenSampleCloneWithIdentity(frame, &limits, identity)
+		clear(frame)
+		if err != nil || !reflect.DeepEqual(clone.Decode(), message) {
+			t.Fatalf("clone depended on caller storage: %v", err)
+		}
+	}
+	tight := wire.WithEncodeLimits(wire.DefaultVerifyLimits(wire.WithMaxBytes(1)))
+	if frame, err := encoder.Encode(nil, &message, tight); frame != nil || !errors.Is(err, wire.ErrLimitExceeded) {
+		t.Fatalf("expected size rejection, got %v", err)
+	}
+	message.Mode = 99
+	if frame, err := encoder.Encode(nil, &message, tight); frame != nil || !errors.Is(err, wire.ErrInvalidValue) {
+		t.Fatalf("expected enum error before size rejection, got %v", err)
+	}
+	message.Mode = 0
+	frame, err := encoder.Encode(nil, &message)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ordinary := wire.DefaultVerifyLimits(wire.WithStrictCanonical())
+	tooNarrow := wire.DefaultVerifyLimits(wire.WithMaxRecordStride(1))
+	diagnostic, err := VerifySampleDetailed(frame, &tooNarrow)
+	if !errors.Is(err, wire.ErrLimitExceeded) || diagnostic.Phase != wire.PhaseDirectory ||
+		diagnostic.SectionID != RootSampleSectionID {
+		t.Fatalf("missing stride limit failure, got %+v and %v", diagnostic, err)
+	}
+	for i := wire.HeaderSize; i < wire.HeaderSize+wire.SectionDescriptorSize; i++ {
+		frame[i] ^= 1
+		if err := VerifySample(frame, &ordinary); err == nil {
+			t.Fatalf("changed descriptor byte %d passed strict verification", i)
+		}
+		frame[i] ^= 1
+	}
+	message.Mode = 1
+	enabled, err := encoder.Encode(nil, &message)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range frame {
+		if frame[i] != enabled[i] {
+			frame[i] = 99
+		}
+	}
+	if err := VerifySample(frame, &ordinary); err == nil {
+		t.Fatal("accepted invalid record contents after matching the directory")
+	}
+	copy(frame, enabled)
+	frame[wire.HeaderSize+1] = 255
+	for _, open := range []func() (SampleView, error){
+		func() (SampleView, error) { return OpenSample(frame, &ordinary) },
+		func() (SampleView, error) { return OpenSampleClone(frame, &ordinary) },
+		func() (SampleView, error) { return OpenSampleWithIdentity(frame, &ordinary, NewSampleIdentity(nil)) },
+	} {
+		view, err := open()
+		if err == nil || !reflect.DeepEqual(view, SampleView{}) {
+			t.Fatalf("expected a zero view on error, got %v", err)
+		}
+	}
+}

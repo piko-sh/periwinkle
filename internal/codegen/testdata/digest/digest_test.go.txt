@@ -1,0 +1,982 @@
+// Copyright 2026 PolitePixels Limited
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package digesttest
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"math/rand/v2"
+	"os"
+	"reflect"
+	"runtime/debug"
+	"slices"
+	"testing"
+
+	"piko.sh/periwinkle/wire"
+	"piko.sh/periwinkle/wire/digest"
+
+	"pwktestconsumer/chargeorder"
+	"pwktestconsumer/evo0"
+	"pwktestconsumer/evo1"
+	"pwktestconsumer/evo2"
+	"pwktestconsumer/evorenamed"
+	"pwktestconsumer/kitchen"
+	"pwktestconsumer/ledger"
+)
+
+const randomIterations = 3000
+
+type filler struct {
+	random    *rand.Rand
+	variants  map[reflect.Type][]reflect.Type
+	records   map[reflect.Type]bool
+	shareable map[reflect.Type]bool
+	pool      map[reflect.Type][]reflect.Value
+	optional  map[string]bool
+	sortKeys  map[reflect.Type]string
+	depth     int
+	maxDepth  int
+}
+
+func newFiller(seed uint64) *filler {
+	return &filler{
+		random:    rand.New(rand.NewPCG(seed, seed^0x9e3779b97f4a7c15)),
+		variants:  map[reflect.Type][]reflect.Type{},
+		records:   map[reflect.Type]bool{},
+		shareable: map[reflect.Type]bool{},
+		pool:      map[reflect.Type][]reflect.Value{},
+		optional:  map[string]bool{},
+		sortKeys:  map[reflect.Type]string{},
+		maxDepth:  3,
+	}
+}
+
+func (f *filler) union(sample any, variants ...any) {
+	kind := reflect.TypeOf(sample).Elem()
+	for _, variant := range variants {
+		f.variants[kind] = append(f.variants[kind], reflect.TypeOf(variant))
+	}
+}
+
+func (f *filler) record(samples ...any) {
+	for _, sample := range samples {
+		f.records[reflect.TypeOf(sample)] = true
+	}
+}
+
+func (f *filler) share(samples ...any) {
+	for _, sample := range samples {
+		f.shareable[reflect.TypeOf(sample)] = true
+	}
+}
+
+func (f *filler) reset() {
+	clear(f.pool)
+	f.depth = 0
+}
+
+func (f *filler) chance(percent int) bool {
+	return f.random.IntN(100) < percent
+}
+
+var sampleStrings = []string{"", "", "a", "b", "héllo", "日本語", "x y", "longer text value"}
+
+var sampleFloats = []float64{0, 0, math.Copysign(0, -1), 1.5, -2.25, math.NaN(), math.Inf(1), math.Inf(-1), 1e300, 5e-324}
+
+func (f *filler) fill(value reflect.Value, key string) {
+	kind := value.Type()
+	switch value.Kind() {
+	case reflect.Bool:
+		value.SetBool(f.chance(50))
+	case reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		if f.fillEnum(value) {
+			return
+		}
+		choices := []int64{0, 0, 1, -1, 7, -9, int64(f.random.Uint64())}
+		number := choices[f.random.IntN(len(choices))]
+		bits := uint(kind.Bits())
+		number = number << (64 - bits) >> (64 - bits)
+		value.SetInt(number)
+	case reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		if f.fillEnum(value) {
+			return
+		}
+		choices := []uint64{0, 0, 1, 3, 200, f.random.Uint64()}
+		number := choices[f.random.IntN(len(choices))]
+		bits := uint(kind.Bits())
+		number = number << (64 - bits) >> (64 - bits)
+		value.SetUint(number)
+	case reflect.Float32, reflect.Float64:
+		number := sampleFloats[f.random.IntN(len(sampleFloats))]
+		if f.chance(10) {
+			number = math.Float64frombits(0x7ff8000000000000 | f.random.Uint64()&0xfffffffffffff)
+		}
+		value.SetFloat(number)
+	case reflect.String:
+		value.SetString(sampleStrings[f.random.IntN(len(sampleStrings))])
+	case reflect.Slice:
+		f.fillSlice(value, key)
+	case reflect.Array:
+		if f.chance(30) {
+			return
+		}
+		for index := range value.Len() {
+			f.fill(value.Index(index), key)
+		}
+	case reflect.Map:
+		count := f.random.IntN(4)
+		if f.depth >= f.maxDepth {
+			count = 0
+		}
+		entries := reflect.MakeMapWithSize(kind, count)
+		for range count {
+			entry := reflect.New(kind.Elem()).Elem()
+			f.fill(entry, key+"[]")
+			entries.SetMapIndex(reflect.ValueOf(sampleStrings[f.random.IntN(len(sampleStrings))]), entry)
+		}
+		if count > 0 || f.chance(50) {
+			value.Set(entries)
+		}
+	case reflect.Pointer:
+		f.fillPointer(value, key)
+	case reflect.Interface:
+		variants := f.variants[kind]
+		if len(variants) == 0 || (f.optional[key] && f.chance(30)) {
+			return
+		}
+		variant := reflect.New(variants[f.random.IntN(len(variants))]).Elem()
+		if variant.NumField() > 0 {
+			f.fill(variant.Field(0), key+".Value")
+			if variant.Field(0).Kind() == reflect.Pointer && variant.Field(0).IsNil() {
+				variant.Field(0).Set(reflect.New(variant.Field(0).Type().Elem()))
+			}
+		}
+		value.Set(variant)
+	case reflect.Struct:
+		f.depth++
+		for index := range value.NumField() {
+			field := kind.Field(index)
+			if field.IsExported() {
+				f.fill(value.Field(index), kind.Name()+"."+field.Name)
+			}
+		}
+		f.depth--
+	default:
+		panic(fmt.Sprintf("cannot fill %s", kind))
+	}
+}
+
+func (f *filler) fillEnum(value reflect.Value) bool {
+	valid := value.Addr().MethodByName("Valid")
+	if !valid.IsValid() {
+		valid = value.MethodByName("Valid")
+	}
+	if !valid.IsValid() {
+		return false
+	}
+	for range 64 {
+		candidate := f.random.IntN(9) - 3
+		if value.CanInt() {
+			value.SetInt(int64(candidate))
+		} else {
+			if candidate < 0 {
+				continue
+			}
+			value.SetUint(uint64(candidate))
+		}
+		if valid.Call(nil)[0].Bool() {
+			return true
+		}
+	}
+	panic(fmt.Sprintf("no valid value for enum %s", value.Type()))
+}
+
+func (f *filler) fillSlice(value reflect.Value, key string) {
+	kind := value.Type()
+	count := f.random.IntN(4)
+	if f.depth >= f.maxDepth {
+		count = 0
+	}
+	if kind.Elem().Kind() == reflect.Uint8 {
+		data := make([]byte, count*2)
+		for index := range data {
+			data[index] = byte(f.random.Uint32())
+		}
+		if count > 0 || f.chance(50) {
+			value.SetBytes(data)
+		}
+		return
+	}
+	items := reflect.MakeSlice(kind, count, count)
+	for index := range count {
+		f.fill(items.Index(index), key+"[]")
+	}
+	element := kind.Elem()
+	if element.Kind() == reflect.Pointer {
+		element = element.Elem()
+	}
+	if field, sorted := f.sortKeys[element]; sorted {
+		for index := range count {
+			item := items.Index(index)
+			if item.Kind() == reflect.Pointer {
+				item = item.Elem()
+			}
+			sortKey := item.FieldByName(field)
+			if sortKey.Kind() == reflect.String {
+				sortKey.SetString(fmt.Sprintf("k%d-%d", index, f.random.IntN(3)))
+			} else {
+				sortKey.SetInt(int64(index*3 - f.random.IntN(3)))
+			}
+		}
+	}
+	if count > 0 || f.chance(50) {
+		value.Set(items)
+	}
+}
+
+func (f *filler) fillPointer(value reflect.Value, key string) {
+	element := value.Type().Elem()
+	if f.records[element] {
+		if f.optional[key] && (f.depth >= f.maxDepth || f.chance(40)) {
+			return
+		}
+	} else if f.chance(40) || f.depth >= f.maxDepth+2 {
+		return
+	}
+	if f.shareable[element] && len(f.pool[element]) > 0 && f.chance(35) {
+		pool := f.pool[element]
+		value.Set(pool[f.random.IntN(len(pool))])
+		return
+	}
+	created := reflect.New(element)
+	f.fill(created.Elem(), key)
+	value.Set(created)
+	if f.shareable[element] {
+		f.pool[element] = append(f.pool[element], created)
+	}
+}
+
+func kitchenFiller(seed uint64) *filler {
+	f := newFiller(seed)
+	f.union((*kitchen.Choice)(nil), kitchen.ChoiceNothing{}, kitchen.ChoiceSmall{}, kitchen.ChoiceCol{}, kitchen.ChoiceText{},
+		kitchen.ChoiceRaw{}, kitchen.ChoiceLeaf{}, kitchen.ChoiceFlag{}, kitchen.ChoiceNeg{})
+	f.record(kitchen.Leaf{}, kitchen.Tag{}, kitchen.Entry{}, kitchen.Ranked{}, kitchen.TreeNode{}, kitchen.DagNode{}, kitchen.Kitchen{})
+	f.share(kitchen.Tag{}, kitchen.DagNode{})
+	f.sortKeys[reflect.TypeOf(kitchen.Entry{})] = "Key"
+	f.sortKeys[reflect.TypeOf(kitchen.Ranked{})] = "Rank"
+	for _, name := range []string{"Kitchen.OptLeaf", "Kitchen.Tree", "Kitchen.Dag", "Kitchen.OptChoice", "TreeNode.Next", "DagNode.Tag", "Kitchen.MOptLeaf[]"} {
+		f.optional[name] = true
+	}
+	return f
+}
+
+func evolutionFiller(seed uint64, shape, note, label, entry, branch, event any, variants ...any) *filler {
+	f := newFiller(seed)
+	f.union(shape, variants...)
+	f.record(note, label, entry, branch, event)
+	f.share(label)
+	f.sortKeys[reflect.TypeOf(entry)] = "Key"
+	for _, name := range []string{"Event.Primary", "Event.Tree", "Event.Child", "Event.Alt"} {
+		f.optional[name] = true
+	}
+	return f
+}
+
+func evo0Filler(seed uint64) *filler {
+	return evolutionFiller(seed, (*evo0.Shape)(nil), evo0.Note{}, evo0.Label{}, evo0.Entry{}, evo0.Branch{}, evo0.Event{},
+		evo0.ShapeEmpty{}, evo0.ShapeSize{}, evo0.ShapeTitle{}, evo0.ShapeNote{})
+}
+
+func evo1Filler(seed uint64) *filler {
+	return evolutionFiller(seed, (*evo1.Shape)(nil), evo1.Note{}, evo1.Label{}, evo1.Entry{}, evo1.Branch{}, evo1.Event{},
+		evo1.ShapeEmpty{}, evo1.ShapeSize{}, evo1.ShapeTitle{}, evo1.ShapeNote{})
+}
+
+func evo2Filler(seed uint64) *filler {
+	return evolutionFiller(seed, (*evo2.Shape)(nil), evo2.Note{}, evo2.Label{}, evo2.Entry{}, evo2.Branch{}, evo2.Event{},
+		evo2.ShapeEmpty{}, evo2.ShapeSize{}, evo2.ShapeTitle{}, evo2.ShapeNote{})
+}
+
+func pathCheck[T any](t *testing.T, value *T, encode func(*T) ([]byte, error), valueDigest func(*T) (digest.Digest, error),
+	frameDigest func([]byte, *wire.VerifyLimits, *digest.FrameOptions) (digest.Digest, error),
+	decode func([]byte) (T, error),
+) bool {
+	t.Helper()
+	want, err := valueDigest(value)
+	if err != nil {
+		t.Fatalf("value digest failed: %v", err)
+	}
+	frame, err := encode(value)
+	if err != nil {
+		return false
+	}
+	got, err := frameDigest(frame, nil, nil)
+	if err != nil || got != want {
+		t.Fatalf("frame digest %x (%v) differs from value digest %x", got, err, want)
+	}
+	decoded, err := decode(frame)
+	if err != nil {
+		t.Fatal(err)
+	}
+	again, err := valueDigest(&decoded)
+	if err != nil || again != want {
+		t.Fatalf("decoded value digest %x (%v) differs from %x", again, err, want)
+	}
+	return true
+}
+
+func TestKitchenDigestPathsAgree(t *testing.T) {
+	f := kitchenFiller(1)
+	encoded := 0
+	for range randomIterations {
+		f.reset()
+		var value kitchen.Kitchen
+		f.fill(reflect.ValueOf(&value).Elem(), "Kitchen")
+		if pathCheck(t, &value,
+			func(value *kitchen.Kitchen) ([]byte, error) { return kitchen.EncodeKitchen(nil, value) },
+			(*kitchen.Kitchen).Digest, kitchen.DigestKitchenFrame,
+			func(frame []byte) (kitchen.Kitchen, error) {
+				view, err := kitchen.OpenKitchen(frame, nil)
+				if err != nil {
+					return kitchen.Kitchen{}, err
+				}
+				digester := digest.NewDigester()
+				digester.Begin(nil)
+				view.DigestTo(digester)
+				viewSum, viewErr := digester.Sum()
+				decoded := view.Decode()
+				valueSum, valueErr := decoded.Digest()
+				if viewErr != nil || valueErr != nil || viewSum != valueSum {
+					return kitchen.Kitchen{}, fmt.Errorf("view digest %x (%v) differs from %x (%v)", viewSum, viewErr, valueSum, valueErr)
+				}
+				return view.Decode(), nil
+			}) {
+			encoded++
+		}
+	}
+	if encoded < randomIterations/2 {
+		t.Fatalf("only %d of %d random values encoded", encoded, randomIterations)
+	}
+	t.Logf("%d of %d random values encoded and checked", encoded, randomIterations)
+}
+
+func newKitchen() kitchen.Kitchen {
+	return kitchen.Kitchen{BD: true, I64: -7, U32: 9, F64: 1.5, M: kitchen.MoodHappy, C: kitchen.ColourGreen, Choice: kitchen.ChoiceNothing{}, Leaf: &kitchen.Leaf{}}
+}
+
+func TestKitchenDigestIsCanonical(t *testing.T) {
+	base := newKitchen()
+	digestOf := func(value kitchen.Kitchen) digest.Digest {
+		t.Helper()
+		sum, err := value.Digest()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return sum
+	}
+	empty := digestOf(base)
+
+	withNegativeZero := base
+	withNegativeZero.F32 = float32(math.Copysign(0, -1))
+	withNegativeZero.Floats = [3]float64{math.Copysign(0, -1)}
+	if digestOf(withNegativeZero) != empty {
+		t.Fatal("negative zero or the default changed the digest of an absent float")
+	}
+	rawNegative := base
+	rawNegative.Raw64 = math.Copysign(0, -1)
+	if digestOf(rawNegative) == empty {
+		t.Fatal("@raw_ieee754 negative zero must differ from zero")
+	}
+	nanA, nanB := base, base
+	nanA.F64 = math.NaN()
+	nanB.F64 = math.Float64frombits(0xfff0000000000123)
+	if digestOf(nanA) != digestOf(nanB) {
+		t.Fatal("NaN payloads changed a canonical float digest")
+	}
+	rawNaNA, rawNaNB := base, base
+	rawNaNA.Raw64 = math.NaN()
+	rawNaNB.Raw64 = math.Float64frombits(0xfff0000000000123)
+	if digestOf(rawNaNA) == digestOf(rawNaNB) {
+		t.Fatal("@raw_ieee754 NaN payloads must differ")
+	}
+
+	ordered, reversed := base, base
+	ordered.Entries = []kitchen.Entry{{Key: "a", Value: 1}, {Key: "b", Value: 2}}
+	reversed.Entries = []kitchen.Entry{{Key: "b", Value: 2}, {Key: "a", Value: 1}}
+	ordered.MS = map[string]string{"x": "1", "y": "2", "z": "3"}
+	reversed.MS = map[string]string{"z": "3", "y": "2", "x": "1"}
+	if digestOf(ordered) != digestOf(reversed) {
+		t.Fatal("@sorted_by or map order changed the digest")
+	}
+	duplicate := base
+	duplicate.Entries = []kitchen.Entry{{Key: "a"}, {Key: "a"}}
+	if _, err := duplicate.Digest(); !errors.Is(err, digest.ErrDuplicateKey) {
+		t.Fatalf("duplicate @sorted_by keys gave %v", err)
+	}
+
+	presentZero, absent := base, base
+	zero := ""
+	presentZero.Opt = &zero
+	if digestOf(presentZero) == digestOf(absent) {
+		t.Fatal("a present empty @nullable string must differ from an absent one")
+	}
+	optionalZero := base
+	var small uint8
+	optionalZero.OptU = &small
+	if digestOf(optionalZero) == empty {
+		t.Fatal("a present zero option must differ from an absent one")
+	}
+
+	invalid := base
+	invalid.S = "\xff"
+	if _, err := invalid.Digest(); !errors.Is(err, digest.ErrInvalidUTF8) {
+		t.Fatalf("invalid UTF-8 gave %v", err)
+	}
+	missing := base
+	missing.Leaf = nil
+	if _, err := missing.Digest(); !errors.Is(err, digest.ErrNilValue) {
+		t.Fatalf("a nil required record gave %v", err)
+	}
+}
+
+func TestDAGAndSharedIdentity(t *testing.T) {
+	leaf := &kitchen.DagNode{ID: 7, Tag: &kitchen.Tag{Label: "t"}}
+	shared := newKitchen()
+	shared.Dags = []*kitchen.DagNode{{ID: 1, Deps: []*kitchen.DagNode{leaf, leaf}}, leaf}
+	copies := newKitchen()
+	copies.Dags = []*kitchen.DagNode{
+		{ID: 1, Deps: []*kitchen.DagNode{{ID: 7, Tag: &kitchen.Tag{Label: "t"}}, {ID: 7, Tag: &kitchen.Tag{Label: "t"}}}},
+		{ID: 7, Tag: &kitchen.Tag{Label: "t"}},
+	}
+	sharedSum, err := shared.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	copiesSum, err := copies.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sharedSum != copiesSum {
+		t.Fatal("sharing a @dag node changed the digest")
+	}
+	for _, value := range []*kitchen.Kitchen{&shared, &copies} {
+		frame, err := kitchen.EncodeKitchen(nil, value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		frameSum, err := kitchen.DigestKitchenFrame(frame, nil, nil)
+		if err != nil || frameSum != sharedSum {
+			t.Fatalf("frame digest %x (%v) differs from %x", frameSum, err, sharedSum)
+		}
+	}
+	tagsShared := newKitchen()
+	tag := &kitchen.Tag{Label: "same"}
+	tagsShared.Tags = []*kitchen.Tag{tag, tag}
+	tagsCopied := newKitchen()
+	tagsCopied.Tags = []*kitchen.Tag{{Label: "same"}, {Label: "same"}}
+	first, _ := tagsShared.Digest()
+	second, _ := tagsCopied.Digest()
+	if first != second {
+		t.Fatal("sharing a @shared record changed the digest")
+	}
+
+	cycle := &kitchen.DagNode{ID: 1}
+	cycle.Deps = []*kitchen.DagNode{cycle}
+	cyclic := newKitchen()
+	cyclic.Dag = cycle
+	if _, err := cyclic.Digest(); !errors.Is(err, digest.ErrCycle) {
+		t.Fatalf("a cyclic @dag value gave %v", err)
+	}
+	loop := &kitchen.TreeNode{Value: 1}
+	loop.Next = loop
+	looped := newKitchen()
+	looped.Tree = loop
+	if _, err := looped.Digest(); !errors.Is(err, digest.ErrDepth) {
+		t.Fatalf("a cyclic @tree value gave %v", err)
+	}
+}
+
+func TestDeepTreeDigest(t *testing.T) {
+	const depth = 20000
+	previous := debug.SetMaxStack(64 << 20)
+	defer debug.SetMaxStack(previous)
+	var head *kitchen.TreeNode
+	for index := range depth {
+		head = &kitchen.TreeNode{Value: int32(index), Next: head}
+	}
+	value := newKitchen()
+	value.Tree = head
+	if _, err := value.Digest(); !errors.Is(err, digest.ErrDepth) {
+		t.Fatalf("default depth limit gave %v", err)
+	}
+	digester := digest.NewDigester()
+	digester.SetMaxDepth(depth)
+	digester.Begin(nil)
+	value.DigestTo(digester)
+	want, err := digester.Sum()
+	if err != nil {
+		t.Fatal(err)
+	}
+	limits := wire.DefaultVerifyLimits(wire.WithMaxDepth(depth))
+	frame, err := kitchen.EncodeKitchen(nil, &value, wire.WithEncodeLimits(limits))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := kitchen.DigestKitchenFrame(frame, &limits, nil)
+	if err != nil || got != want {
+		t.Fatalf("deep frame digest %x (%v) differs from %x", got, err, want)
+	}
+	shallow := wire.DefaultVerifyLimits(wire.WithMaxDepth(depth - 1))
+	if _, err := kitchen.DigestKitchenFrame(frame, &shallow, nil); err == nil {
+		t.Fatal("a frame deeper than MaxDepth was digested")
+	}
+}
+
+func encodeEvo0(value *evo0.Event) ([]byte, error) { return evo0.EncodeEvent(nil, value) }
+func encodeEvo1(value *evo1.Event) ([]byte, error) { return evo1.EncodeEvent(nil, value) }
+func encodeEvo2(value *evo2.Event) ([]byte, error) { return evo2.EncodeEvent(nil, value) }
+
+type revisionReader struct {
+	name   string
+	digest func([]byte, *wire.VerifyLimits, *digest.FrameOptions) (digest.Digest, error)
+	decode func([]byte) (digest.Digest, error)
+}
+
+var evolutionReaders = []revisionReader{
+	{"r0", evo0.DigestEventFrame, func(frame []byte) (digest.Digest, error) {
+		view, err := evo0.OpenEvent(frame, nil)
+		if err != nil {
+			return digest.Digest{}, err
+		}
+		decoded := view.Decode()
+		return decoded.Digest()
+	}},
+	{"r1", evo1.DigestEventFrame, func(frame []byte) (digest.Digest, error) {
+		view, err := evo1.OpenEvent(frame, nil)
+		if err != nil {
+			return digest.Digest{}, err
+		}
+		decoded := view.Decode()
+		return decoded.Digest()
+	}},
+	{"r2", evo2.DigestEventFrame, func(frame []byte) (digest.Digest, error) {
+		view, err := evo2.OpenEvent(frame, nil)
+		if err != nil {
+			return digest.Digest{}, err
+		}
+		decoded := view.Decode()
+		return decoded.Digest()
+	}},
+}
+
+type writtenValue struct {
+	frame []byte
+	sum   digest.Digest
+	unseen [3]bool
+}
+
+func writeEvolutionValues(t *testing.T, revision int, seed uint64) []writtenValue {
+	t.Helper()
+	var values []writtenValue
+	for iteration := range randomIterations {
+		var written writtenValue
+		var err error
+		switch revision {
+		case 0:
+			f := evo0Filler(seed + uint64(iteration))
+			var value evo0.Event
+			f.fill(reflect.ValueOf(&value).Elem(), "Event")
+			if written.frame, err = encodeEvo0(&value); err != nil {
+				continue
+			}
+			written.sum, err = value.Digest()
+			written.unseen[2] = value.Retired != 0
+		case 1:
+			f := evo1Filler(seed + uint64(iteration))
+			var value evo1.Event
+			f.fill(reflect.ValueOf(&value).Elem(), "Event")
+			if iteration%2 == 0 {
+				clearEpochOne(reflect.ValueOf(&value).Elem())
+			}
+			if written.frame, err = encodeEvo1(&value); err != nil {
+				continue
+			}
+			written.sum, err = value.Digest()
+			written.unseen[0] = evo1SetsEpochOne(&value)
+			written.unseen[2] = value.Retired != 0 || len(value.More) != 0
+		case 2:
+			f := evo2Filler(seed + uint64(iteration))
+			var value evo2.Event
+			f.fill(reflect.ValueOf(&value).Elem(), "Event")
+			if iteration%2 == 0 {
+				clearEpochOne(reflect.ValueOf(&value).Elem())
+			}
+			if written.frame, err = encodeEvo2(&value); err != nil {
+				continue
+			}
+			written.sum, err = value.Digest()
+			written.unseen[0] = evo2SetsEpochOne(&value)
+		}
+		if err != nil {
+			t.Fatalf("revision %d value digest failed: %v", revision, err)
+		}
+		values = append(values, written)
+	}
+	if len(values) < randomIterations/2 {
+		t.Fatalf("only %d of %d random values encoded", len(values), randomIterations)
+	}
+	return values
+}
+
+func clearEpochOne(event reflect.Value) {
+	for _, name := range []string{"Inserted", "Later", "More", "Bag", "Alt", "Child"} {
+		if field := event.FieldByName(name); field.IsValid() {
+			field.SetZero()
+		}
+	}
+	event.FieldByName("Extra").SetUint(3)
+	if level := event.FieldByName("Level"); level.Uint() == 2 {
+		level.SetUint(1)
+	}
+	clearLang(event)
+}
+
+func clearLang(value reflect.Value) {
+	switch value.Kind() {
+	case reflect.Struct:
+		if lang := value.FieldByName("Lang"); lang.IsValid() {
+			lang.SetString("")
+		}
+		for index := range value.NumField() {
+			if value.Type().Field(index).IsExported() {
+				clearLang(value.Field(index))
+			}
+		}
+	case reflect.Pointer, reflect.Interface:
+		if !value.IsNil() {
+			clearLang(value.Elem())
+		}
+	case reflect.Slice, reflect.Array:
+		for index := range value.Len() {
+			clearLang(value.Index(index))
+		}
+	case reflect.Map:
+		for _, key := range value.MapKeys() {
+			entry := reflect.New(value.Type().Elem()).Elem()
+			entry.Set(value.MapIndex(key))
+			clearLang(entry)
+			value.SetMapIndex(key, entry)
+		}
+	}
+}
+
+func evo1SetsEpochOne(value *evo1.Event) bool {
+	if value.Inserted != "" || value.Extra != 3 || value.Later != nil || len(value.More) != 0 || len(value.Bag) != 0 ||
+		value.Alt != nil || value.Child != nil || value.Level == evo1.LevelMax {
+		return true
+	}
+	notes := slices.Clone(value.Notes)
+	if value.Primary != nil {
+		notes = append(notes, *value.Primary)
+	}
+	if note, ok := value.Shape.(evo1.ShapeNote); ok {
+		notes = append(notes, *note.Value)
+	}
+	for _, note := range notes {
+		if note.Lang != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func evo2SetsEpochOne(value *evo2.Event) bool {
+	if value.Inserted != "" || value.Extra != 3 || value.Later != nil || len(value.Bag) != 0 ||
+		value.Alt != nil || value.Child != nil || value.Level == evo2.LevelMax {
+		return true
+	}
+	notes := slices.Clone(value.Notes)
+	if value.Primary != nil {
+		notes = append(notes, *value.Primary)
+	}
+	if note, ok := value.Shape.(evo2.ShapeNote); ok {
+		notes = append(notes, *note.Value)
+	}
+	for _, note := range notes {
+		if note.Lang != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func TestEvolutionDigestsAcrossRevisions(t *testing.T) {
+	for writer := range 3 {
+		values := writeEvolutionValues(t, writer, uint64(1000*(writer+1)))
+		for readerIndex, reader := range evolutionReaders {
+			equal, differ := 0, 0
+			for _, written := range values {
+				strict, strictErr := reader.digest(written.frame, nil, nil)
+				projected, projectedErr := reader.digest(written.frame, nil, &digest.FrameOptions{AllowProjection: true})
+				decoded, decodedErr := reader.decode(written.frame)
+				if projectedErr != nil || decodedErr != nil {
+					t.Fatalf("writer r%d reader %s: %v, %v", writer, reader.name, projectedErr, decodedErr)
+				}
+				if projected != decoded {
+					t.Fatalf("writer r%d reader %s: projection %x differs from decoded value %x", writer, reader.name, projected, decoded)
+				}
+				newer := writer == 1 && readerIndex == 0 || writer == 2 && readerIndex == 0
+				switch {
+				case newer && !errors.Is(strictErr, digest.ErrNewerRevision):
+					t.Fatalf("writer r%d reader %s: a newer frame gave %v", writer, reader.name, strictErr)
+				case !newer && (strictErr != nil || strict != projected):
+					t.Fatalf("writer r%d reader %s: strict digest %x (%v) differs from %x", writer, reader.name, strict, strictErr, projected)
+				}
+				if written.unseen[readerIndex] {
+					if projected == written.sum {
+						t.Fatalf("writer r%d reader %s: a value with unseen fields kept its digest", writer, reader.name)
+					}
+					differ++
+					continue
+				}
+				if projected != written.sum {
+					t.Fatalf("writer r%d reader %s: digest %x differs from the writer's %x", writer, reader.name, projected, written.sum)
+				}
+				equal++
+			}
+			t.Logf("writer r%d reader %s: %d equal, %d differ", writer, reader.name, equal, differ)
+			if equal == 0 {
+				t.Fatalf("writer r%d reader %s: no value kept its digest", writer, reader.name)
+			}
+		}
+	}
+}
+
+func copyRenamed(destination, source reflect.Value, names map[string]string, variants map[string]reflect.Type) {
+	switch source.Kind() {
+	case reflect.Struct:
+		for index := range source.NumField() {
+			field := source.Type().Field(index)
+			name := field.Name
+			if renamed, ok := names[source.Type().Name()+"."+name]; ok {
+				name = renamed
+			}
+			copyRenamed(destination.FieldByName(name), source.Field(index), names, variants)
+		}
+	case reflect.Pointer:
+		if source.IsNil() {
+			return
+		}
+		created := reflect.New(destination.Type().Elem())
+		copyRenamed(created.Elem(), source.Elem(), names, variants)
+		destination.Set(created)
+	case reflect.Slice:
+		if source.IsNil() {
+			return
+		}
+		items := reflect.MakeSlice(destination.Type(), source.Len(), source.Len())
+		for index := range source.Len() {
+			copyRenamed(items.Index(index), source.Index(index), names, variants)
+		}
+		destination.Set(items)
+	case reflect.Array:
+		for index := range source.Len() {
+			copyRenamed(destination.Index(index), source.Index(index), names, variants)
+		}
+	case reflect.Map:
+		if source.IsNil() {
+			return
+		}
+		entries := reflect.MakeMapWithSize(destination.Type(), source.Len())
+		for _, key := range source.MapKeys() {
+			entry := reflect.New(destination.Type().Elem()).Elem()
+			copyRenamed(entry, source.MapIndex(key), names, variants)
+			entries.SetMapIndex(key, entry)
+		}
+		destination.Set(entries)
+	case reflect.Interface:
+		if source.IsNil() {
+			return
+		}
+		concrete := source.Elem()
+		variant := reflect.New(variants[concrete.Type().Name()]).Elem()
+		copyRenamed(variant, concrete, names, variants)
+		destination.Set(variant)
+	default:
+		destination.Set(source.Convert(destination.Type()))
+	}
+}
+
+func TestRenamesKeepDigests(t *testing.T) {
+	names := map[string]string{"Event.ID": "Identifier", "Event.Notes": "Remarks", "Note.Text": "Body"}
+	variants := map[string]reflect.Type{
+		"ShapeEmpty": reflect.TypeOf(evorenamed.ShapeEmpty{}), "ShapeSize": reflect.TypeOf(evorenamed.ShapeSize{}),
+		"ShapeTitle": reflect.TypeOf(evorenamed.ShapeHeading{}), "ShapeNote": reflect.TypeOf(evorenamed.ShapeNote{}),
+	}
+	for iteration := range randomIterations {
+		f := evo0Filler(uint64(77 + iteration))
+		var value evo0.Event
+		f.fill(reflect.ValueOf(&value).Elem(), "Event")
+		want, err := value.Digest()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var renamed evorenamed.Event
+		copyRenamed(reflect.ValueOf(&renamed).Elem(), reflect.ValueOf(value), names, variants)
+		got, err := renamed.Digest()
+		if err != nil || got != want {
+			t.Fatalf("renamed digest %x (%v) differs from %x", got, err, want)
+		}
+		frame, err := evorenamed.EncodeEvent(nil, &renamed)
+		if err != nil {
+			continue
+		}
+		fromFrame, err := evorenamed.DigestEventFrame(frame, nil, nil)
+		if err != nil || fromFrame != want {
+			t.Fatalf("renamed frame digest %x (%v) differs from %x", fromFrame, err, want)
+		}
+	}
+}
+
+func TestLineageDigestContinuity(t *testing.T) {
+	for iteration := range randomIterations {
+		f := newFiller(uint64(500 + iteration))
+		var old ledger.EntryV1
+		f.fill(reflect.ValueOf(&old).Elem(), "Entry")
+		oldSum, err := old.Digest()
+		if err != nil {
+			t.Fatal(err)
+		}
+		frame, err := ledger.EncodeEntryV1(nil, &old)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fromFrame, err := ledger.DigestEntryFrame(frame, nil, nil)
+		if err != nil || fromFrame != oldSum {
+			t.Fatalf("lineage frame digest %x (%v) differs from %x", fromFrame, err, oldSum)
+		}
+		current := ledger.Entry{OrderID: old.OrderID, Note: old.Memo, Customer: old.Customer}
+		currentSum, err := current.Digest()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if (currentSum == oldSum) != (old.AmountPence == 0) {
+			t.Fatalf("digest continuity broken for %+v", old)
+		}
+		currentFrame, err := ledger.EncodeEntry(nil, &current)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fromCurrent, err := ledger.DigestEntryFrame(currentFrame, nil, nil)
+		if err != nil || fromCurrent != currentSum {
+			t.Fatalf("latest frame digest %x (%v) differs from %x", fromCurrent, err, currentSum)
+		}
+	}
+}
+
+type vector struct {
+	Name   string          `json:"name"`
+	Schema string          `json:"schema"`
+	Root   string          `json:"root"`
+	Domain string          `json:"domain"`
+	Frame  string          `json:"frame"`
+	Node   string          `json:"node"`
+	Tree   json.RawMessage `json:"tree"`
+	Digest string          `json:"digest"`
+}
+
+var vectorDigesters = map[string]func([]byte, []byte) (digest.Digest, digest.Digest, error){
+	"kitchen.pwk/Kitchen": func(frame, domain []byte) (digest.Digest, digest.Digest, error) {
+		fromFrame, err := kitchen.DigestKitchenFrame(frame, nil, &digest.FrameOptions{Domain: domain})
+		if err != nil {
+			return digest.Digest{}, digest.Digest{}, err
+		}
+		view, err := kitchen.OpenKitchen(frame, nil)
+		if err != nil {
+			return digest.Digest{}, digest.Digest{}, err
+		}
+		value := view.Decode()
+		digester := digest.NewDigester()
+		digester.Begin(domain)
+		value.DigestTo(digester)
+		fromValue, err := digester.Sum()
+		return fromFrame, fromValue, err
+	},
+	"charge_order/v3.pwk/ChargeOrder": func(frame, domain []byte) (digest.Digest, digest.Digest, error) {
+		fromFrame, err := chargeorder.DigestChargeOrderFrame(frame, nil, &digest.FrameOptions{Domain: domain})
+		if err != nil {
+			return digest.Digest{}, digest.Digest{}, err
+		}
+		view, err := chargeorder.OpenChargeOrder(frame, nil)
+		if err != nil {
+			return digest.Digest{}, digest.Digest{}, err
+		}
+		value := view.Decode()
+		digester := digest.NewDigester()
+		digester.Begin(domain)
+		value.DigestTo(digester)
+		fromValue, err := digester.Sum()
+		return fromFrame, fromValue, err
+	},
+}
+
+func TestPermanentVectors(t *testing.T) {
+	data, err := os.ReadFile(os.Getenv("PWK_DIGEST_VECTORS"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var vectors []vector
+	if err := json.Unmarshal(data, &vectors); err != nil {
+		t.Fatal(err)
+	}
+	if len(vectors) == 0 {
+		t.Fatal("no vectors")
+	}
+	for _, current := range vectors {
+		frame, err := hex.DecodeString(current.Frame)
+		if err != nil {
+			t.Fatal(err)
+		}
+		digester, ok := vectorDigesters[current.Schema+"/"+current.Root]
+		if !ok {
+			t.Fatalf("%s: unknown schema %s root %s", current.Name, current.Schema, current.Root)
+		}
+		fromFrame, fromValue, err := digester(frame, []byte(current.Domain))
+		if err != nil {
+			t.Fatalf("%s: %v", current.Name, err)
+		}
+		if got := hex.EncodeToString(fromFrame[:]); got != current.Digest {
+			t.Errorf("%s: frame digest %s, vector %s", current.Name, got, current.Digest)
+		}
+		if got := hex.EncodeToString(fromValue[:]); got != current.Digest {
+			t.Errorf("%s: value digest %s, vector %s", current.Name, got, current.Digest)
+		}
+		if len(current.Domain) > 127 || current.Node == "" {
+			t.Fatalf("%s: the vector needs a node encoding and a domain shorter than 128 bytes", current.Name)
+		}
+		prefix := "50574b440152" + hex.EncodeToString([]byte{byte(len(current.Domain))}) + hex.EncodeToString([]byte(current.Domain))
+		input, err := hex.DecodeString(prefix + current.Node)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sum := sha256.Sum256(input); hex.EncodeToString(sum[:]) != current.Digest {
+			t.Errorf("%s: SHA-256 of the node encoding is %x, vector %s", current.Name, sum, current.Digest)
+		}
+	}
+}

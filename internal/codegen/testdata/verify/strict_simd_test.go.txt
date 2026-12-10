@@ -1,0 +1,113 @@
+package strictsimd_pwk
+
+import (
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"testing"
+
+	"piko.sh/periwinkle/wire"
+)
+
+func TestStrictSIMDBitsetBoundaries(t *testing.T) {
+	const totalEntries = 200
+	for _, uniqueStrings := range []int{20, 64, 100} {
+		t.Run(fmt.Sprintf("strings=%d", uniqueStrings), func(t *testing.T) {
+			entries := make([]Entry, totalEntries)
+			for index := range entries {
+				if index < uniqueStrings {
+					entries[index] = Entry{
+						ID:    uint64(index + 1),
+						Key:   fmt.Sprintf("k%03d", index),
+						Label: "k000",
+						Code:  uint32(index),
+					}
+				} else {
+					entries[index] = Entry{
+						ID:    uint64(index + 1),
+						Key:   "k000",
+						Label: "k001",
+						Code:  uint32(index),
+					}
+				}
+			}
+
+			frame, err := EncodeBatch(nil, &Batch{Entries: entries})
+			if err != nil {
+				t.Fatalf("EncodeBatch: %v", err)
+			}
+			compatible := wire.DefaultVerifyLimits()
+			strict := wire.DefaultVerifyLimits(wire.WithStrictCanonical())
+
+			if err := VerifyBatch(frame, &strict); err != nil {
+				t.Fatalf("strict verify valid frame: %v", err)
+			}
+			if allocs := testing.AllocsPerRun(10, func() {
+				if err := VerifyBatch(frame, &strict); err != nil {
+					t.Fatal(err)
+				}
+			}); allocs != 0 {
+				t.Fatalf("strict verify allocated %g times, want 0", allocs)
+			}
+
+			stringSection, err := wire.OpenSection(frame, wire.SectionIDStringSlab, &compatible)
+			if err != nil {
+				t.Fatalf("OpenSection(StringSlab): %v", err)
+			}
+			if stringSection.Descriptor.RecordCount != uint32(uniqueStrings) {
+				t.Fatalf("string count = %d, want %d", stringSection.Descriptor.RecordCount, uniqueStrings)
+			}
+
+			entrySection, err := wire.OpenSection(frame, pwkSectionID_Entry, &compatible)
+			if err != nil {
+				t.Fatalf("OpenSection(Entry): %v", err)
+			}
+			stride := entrySection.Descriptor.RecordStride
+			base := entrySection.Descriptor.ByteOffset
+
+			// Clearing the last distinct key leaves its string unreferenced.
+			orphan := bytes.Clone(frame)
+			orphanRecord := uint32(uniqueStrings - 1)
+			const keyOffset = 8
+			binary.LittleEndian.PutUint32(orphan[base+orphanRecord*stride+keyOffset:], 0)
+			if err := VerifyBatch(orphan, &compatible); err != nil {
+				t.Fatalf("compatible verify rejected orphan string: %v", err)
+			}
+			diagnostic, err := VerifyBatchDetailed(orphan, &strict)
+			if !errors.Is(err, wire.ErrNonCanonical) || diagnostic.Phase != wire.PhaseOrphanStrings {
+				t.Fatalf("strict orphan check gave (%+v, %v), want PhaseOrphanStrings/ErrNonCanonical", diagnostic, err)
+			}
+
+			// The same error must identify the offending field near either
+			// end of the table.
+			for _, badIndex := range []uint32{5, totalEntries - 2} {
+				oob := bytes.Clone(frame)
+				badOffset := base + badIndex*stride + keyOffset
+				binary.LittleEndian.PutUint32(oob[badOffset:], uint32(uniqueStrings)+1)
+				for _, limits := range []wire.VerifyLimits{compatible, strict} {
+					diag, verifyErr := VerifyBatchDetailed(oob, &limits)
+					if !errors.Is(verifyErr, wire.ErrBoundsViolation) || diag.Phase != wire.PhaseRecords ||
+						diag.SectionID != pwkSectionID_Entry || diag.RecordIndex != badIndex ||
+						diag.ByteOffset != uint64(badOffset) {
+						t.Fatalf("mode %v record %d OOB ref gave (%+v, %v)", limits.Mode, badIndex, diag, verifyErr)
+					}
+				}
+			}
+
+			badPad := bytes.Clone(frame)
+			const padRecord = 7
+			const padFieldOffset = 20
+			padByte := base + padRecord*stride + padFieldOffset
+			badPad[padByte] = 1
+			for _, limits := range []wire.VerifyLimits{compatible, strict} {
+				diag, verifyErr := VerifyBatchDetailed(badPad, &limits)
+				if !errors.Is(verifyErr, wire.ErrNonCanonical) || diag.Phase != wire.PhaseRecords ||
+					diag.SectionID != pwkSectionID_Entry || diag.RecordIndex != padRecord ||
+					diag.ByteOffset != uint64(padByte) {
+					t.Fatalf("mode %v bad pad gave (%+v, %v)", limits.Mode, diag, verifyErr)
+				}
+			}
+		})
+	}
+}

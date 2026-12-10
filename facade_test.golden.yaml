@@ -1,0 +1,776 @@
+periwinkle:
+    types:
+        - AccessorSet uint8
+        - CompatibilityError struct{Code string; Message string; Subject string}
+        - DecodeMode uint8
+        - Diagnostic struct{Code string; Message string; File string; Line int; Column int; Severity Severity}
+        - GenerateOption func(*generateConfig)
+        - GeneratedFile struct{Name string; Content []byte}
+        - Lineage struct
+        - LineageOption func(*lineageConfig)
+        - LineageRevision struct{Schema *Schema; Version uint32}
+        - ParseError struct{Diagnostics []Diagnostic}
+        - ParseOption func(*parseConfig)
+        - Schema struct
+        - SectionInfo struct{Name string; EpochStrides []uint32; Stride uint32; ID uint16; Kind uint8; IsRoot bool; IsRecursiveRoot bool}
+        - Severity uint8
+        - VetError struct{Diagnostics []Diagnostic}
+    functions:
+        - func CheckCompatibility(oldSchema, newSchema *Schema) []CompatibilityError
+        - func CheckCompatibilityContext(ctx context.Context, oldSchema, newSchema *Schema) ([]CompatibilityError, error)
+        - func Format(source []byte, options ...ParseOption) ([]byte, error)
+        - func FormatContext(ctx context.Context, source []byte, options ...ParseOption) ([]byte, error)
+        - func Generate(parsedSchema *Schema, options ...GenerateOption) ([]GeneratedFile, error)
+        - func GenerateContext(ctx context.Context, parsedSchema *Schema, options ...GenerateOption) ([]GeneratedFile, error)
+        - func GenerateLineage(lineage *Lineage, options ...GenerateOption) ([]GeneratedFile, error)
+        - func GenerateLineageContext(ctx context.Context, lineage *Lineage, options ...GenerateOption) ([]GeneratedFile, error)
+        - func NewLineage(revisions []LineageRevision, options ...LineageOption) (*Lineage, error)
+        - func Parse(source []byte, options ...ParseOption) (*Schema, error)
+        - func ParseContext(ctx context.Context, source []byte, options ...ParseOption) (*Schema, error)
+        - func ParseNamed(filename string, source []byte, options ...ParseOption) (*Schema, error)
+        - func ParseNamedContext(ctx context.Context, filename string, source []byte, options ...ParseOption) (*Schema, error)
+        - func ValidOutputPath(name string) bool
+        - func Vet(parsedSchema *Schema) []Diagnostic
+        - func VetContext(ctx context.Context, parsedSchema *Schema) ([]Diagnostic, error)
+        - func VetLineage(lineage *Lineage, options ...GenerateOption) []Diagnostic
+        - func VetLineageContext(ctx context.Context, lineage *Lineage, options ...GenerateOption) ([]Diagnostic, error)
+        - func WithAccessors(accessors AccessorSet) GenerateOption
+        - func WithDecodeMode(mode DecodeMode) GenerateOption
+        - func WithEmitBuilder(enabled bool) GenerateOption
+        - func WithEmitDecode(enabled bool) GenerateOption
+        - func WithEmitDigest(enabled bool) GenerateOption
+        - func WithEmitEncoder(enabled bool) GenerateOption
+        - func WithEmitJSONInspect(enabled bool) GenerateOption
+        - func WithEmitPartialViews(enabled bool) GenerateOption
+        - func WithEmitRocqDirectives(enabled bool) GenerateOption
+        - func WithEmitSaltedIdentity(enabled bool) GenerateOption
+        - func WithEmitTests(enabled bool) GenerateOption
+        - func WithEmitTrustedView(enabled bool) GenerateOption
+        - func WithEmitVerifyOnEncode(enabled bool) GenerateOption
+        - func WithEmitViews(enabled bool) GenerateOption
+        - func WithFilePrefix(prefix string) GenerateOption
+        - func WithMaxDeclarations(limit int) ParseOption
+        - func WithMaxDiagnostics(limit int) ParseOption
+        - func WithMaxFields(limit int) ParseOption
+        - func WithMaxFormattedBytes(limit int) ParseOption
+        - func WithMaxGeneratedFileBytes(limit int) GenerateOption
+        - func WithMaxGeneratedTotalBytes(limit int) GenerateOption
+        - func WithMaxGraphPathDepth(limit int) ParseOption
+        - func WithMaxGraphWalkSteps(limit int) ParseOption
+        - func WithMaxIdentifierBytes(limit int) ParseOption
+        - func WithMaxRevisions(limit int) LineageOption
+        - func WithMaxRoots(limit int) ParseOption
+        - func WithMaxSchemaBytes(limit int) ParseOption
+        - func WithMaxTokens(limit int) ParseOption
+        - func WithMaxTypeDepth(limit int) ParseOption
+        - func WithMaxTypeExpansion(limit int) ParseOption
+        - func WithPackageOverride(packageName string) GenerateOption
+        - func WriteFiles(root *os.Root, files []GeneratedFile) error
+        - func WriteFilesContext(ctx context.Context, root *os.Root, files []GeneratedFile) error
+    methods:
+        - func (*VetError) Unwrap() error
+        - func (d Diagnostic) String() string
+        - func (e *ParseError) Error() string
+        - func (e *ParseError) Unwrap() error
+        - func (e *VetError) Error() string
+        - func (e CompatibilityError) String() string
+        - func (l *Lineage) Latest() (LineageRevision, bool)
+        - func (l *Lineage) Name() string
+        - func (l *Lineage) Package() string
+        - func (l *Lineage) Revisions() []LineageRevision
+        - func (s *Schema) CompatibilityID() uint64
+        - func (s *Schema) Fingerprint() [FingerprintSize]byte
+        - func (s *Schema) Name() string
+        - func (s *Schema) Package() string
+        - func (s *Schema) RootRecord() string
+        - func (s *Schema) RootSectionID() uint16
+        - func (s *Schema) Roots() []string
+        - func (s *Schema) Sections() []SectionInfo
+        - func (s Severity) String() string
+    vars:
+        - ErrDuplicateRevisionVersion
+        - ErrEmptyLineage
+        - ErrGeneratedOutputLimit
+        - ErrIncompatibleGenerateOptions
+        - ErrInvalidPackageName
+        - ErrInvalidPath
+        - ErrInvalidRevisionVersion
+        - ErrNilLineage
+        - ErrNilRoot
+        - ErrNilSchema
+        - ErrNonContiguousRevision
+        - ErrSchemaEncoding
+        - ErrSchemaLimit
+        - ErrSchemaSyntax
+        - ErrTooManyRevisions
+        - ErrVetFailed
+    consts:
+        - AccessorBytes
+        - AccessorCounts
+        - AccessorIter
+        - AccessorPinned
+        - AccessorReference
+        - AccessorsAll
+        - DecodeModeDefault
+        - DecodeModeFull
+        - DecodeModeNone
+        - DecodeModeRoot
+        - DefaultMaxDeclarations
+        - DefaultMaxDiagnostics
+        - DefaultMaxFields
+        - DefaultMaxFormattedBytes
+        - DefaultMaxGeneratedFileBytes
+        - DefaultMaxGeneratedTotalBytes
+        - DefaultMaxGraphPathDepth
+        - DefaultMaxGraphWalkSteps
+        - DefaultMaxIdentifierBytes
+        - DefaultMaxLineageRevisions
+        - DefaultMaxRoots
+        - DefaultMaxSchemaBytes
+        - DefaultMaxTokens
+        - DefaultMaxTypeDepth
+        - DefaultMaxTypeExpansion
+        - FingerprintSize
+        - MaximumTypeDepth
+        - SeverityError Severity
+        - SeverityWarning
+        - Version
+        - WireFormatVersion
+wire:
+    types:
+        - BlobWriter struct
+        - BuildArena[T any] struct
+        - DAGEdgeKind uint8
+        - DAGEdgeSpec struct{FieldOffset uint32; MinStride uint32; TargetSlot uint16; ArmStart uint16; ArmCount uint16; TargetVertex int16; TargetNode int16; Kind DAGEdgeKind}
+        - DAGEncodeGraph struct{Stack []uint32; VisitState []uint8; NodeKind []uint8; NodeLocalIndex []uint32}
+        - DAGNodeSpec struct{Slot uint16; EdgeStart uint16; EdgeCount uint16}
+        - DAGSpec struct{Vertices []DAGNodeSpec; Intermediates []DAGNodeSpec; ExternalSources []DAGNodeSpec; Edges []DAGEdgeSpec; UnionArms []DAGUnionArm; AnchorSectionID uint16; AnchorIsRoot bool}
+        - DAGUnionArm struct{TargetVertex int16; TargetNode int16; Tag uint8}
+        - DecodeArena[T any] struct
+        - DetachedStrings struct
+        - Directory struct
+        - EncodeOption func(EncodeOptions) EncodeOptions
+        - EncodeOptions struct{Limits *VerifyLimits; FingerprintSalt []byte; Checksum bool; InvalidUTF8 UTF8Policy; CompactRoot bool; ShortHeader bool}
+        - Header struct{SchemaCompatibilityID uint64; TotalByteLength uint32; PayloadCRC32C uint32; FormatVersion uint16; Flags uint16; SectionCount uint16; RootSectionID uint16; SchemaFingerprint [fingerprintSize]byte}
+        - InvalidUTF8Error struct{InternIndex uint32; Offset int; Length int}
+        - JSONEnumEntry struct{Name string; Value uint64}
+        - JSONEnumSpec struct{Name string; Entries []JSONEnumEntry; Underlying JSONKind}
+        - JSONFieldSpec struct{Name string; Type JSONTypeSpec; Offset uint32; EpochEnd uint32; BitmaskOffset uint32; BitmaskSize uint8; BitmaskBit uint8; HasBitmask bool}
+        - JSONFrame struct{Buffer []byte; Sections []SectionMeta; StringOffsets []byte; StringData []byte; BlobOffsets []byte; BlobData []byte; StringCount uint32; BlobCount uint32; StringOffsets16 bool; BlobOffsets16 bool}
+        - JSONKind uint8
+        - JSONRecordSpec struct{Fields []JSONFieldSpec; Slot uint16; Cycle int16; IsDepthNode bool}
+        - JSONSchema struct{Records []JSONRecordSpec; Structs []JSONStructSpec; Unions []JSONUnionSpec; Enums []JSONEnumSpec; Types []JSONTypeSpec}
+        - JSONStructSpec struct{Fields []JSONFieldSpec; Size uint32}
+        - JSONTypeSpec struct{DefaultString string; DefaultBits uint64; ElemStride uint32; ArrayLen uint32; TargetIndex uint16; TargetSlot uint16; Kind JSONKind; Optional bool; IsRefVector bool}
+        - JSONUnionSpec struct{Variants []JSONUnionVariantSpec; Cycle int16}
+        - JSONUnionVariantSpec struct{Name string; Payload JSONTypeSpec; Tag uint8}
+        - PartialOpenConfig struct{Specs []SectionSpec; UnreachableSlots []uint16; CompatibilityID uint64; Fingerprint [fingerprintSize]byte; RootSectionID uint16; RootSlot uint16; StringSlot int16; BlobSlot int16; RequireSingleRoot bool}
+        - PartialSectionCore struct
+        - PendingFill[T any] struct{Output *T; Index uint32}
+        - SectionDescriptor struct{ByteOffset uint32; ByteLength uint32; RecordCount uint32; RecordStride uint32; ID uint16; Kind uint8; Flags uint8}
+        - SectionMeta struct{Offset uint32; ByteLength uint32; Count uint32; Stride uint32; Present bool; Flags uint8}
+        - SectionSlice struct{Data []byte; Descriptor SectionDescriptor}
+        - SectionSpec struct{Strides []uint32; Stride uint32; ID uint16; Kind uint8}
+        - SlabDescriptorSpec struct{Count uint64; ByteLength uint64; ID uint16; Slot uint16; Kind uint8; Flags uint8}
+        - SortKeyKind uint8
+        - StringKeyIndex struct{Buffer []byte; StringOffsets []byte; StringData []byte; Section SectionMeta; RefVector SectionMeta; Start uint32; Count uint32; KeyOffset uint32; StringCount uint32; Offsets16 bool}
+        - StringMode uint8
+        - StringRecordSpec struct{PadOffsets [verifyMaxStringGroupFields]uint32; PadLengths [verifyMaxStringGroupFields]uint32; StrOffsets [verifyMaxStringGroupFields]uint32; Stride uint32; BoundedMask uint32; PaddingMask uint32; SectionID uint16; PadCount uint8}
+        - StringTable struct
+        - TreeSpec struct{Intermediates []DAGNodeSpec; IntermediateSectionIDs []uint16; Edges []DAGEdgeSpec; UnionArms []DAGUnionArm; AnchorSortKeyOffset uint32; AnchorSortKeySize uint32; AnchorSlot uint16; AnchorSectionID uint16; AnchorEdgeStart uint16; AnchorEdgeCount uint16; AnchorSortKeySince uint16; AnchorSortKeyKind SortKeyKind}
+        - UTF8Policy uint8
+        - |-
+          VectorNumber interface {
+              int8 | uint8 | int16 | uint16 | int32 | uint32 | int64 | uint64 | float32 | float64
+          }
+        - VerifyDiagnostic struct{Message string; ByteOffset uint64; RecordIndex uint32; SectionID uint16; Phase VerifyPhase}
+        - VerifyLimits struct{Scratch *VerifyScratch; MaxBytes uint64; MaxRecordsTotal uint64; MaxDAGExpandedPaths uint64; MaxStrings uint32; MaxBlobs uint32; MaxDepth uint32; MaxDAGNodes uint32; MaxRecordStride uint32; MaxStringBytes uint32; MaxBlobBytes uint32; MaxSliceLength uint32; MaxSections uint16; Mode VerifyMode; VerifyChecksum bool; RequireChecksum bool; RequireFingerprint bool; SkipUTF8Check bool; StrictCompactRoot bool; StrictShortHeader bool}
+        - VerifyMode uint8
+        - VerifyOption func(VerifyLimits) VerifyLimits
+        - VerifyPhase uint8
+        - VerifyScratch struct
+        - VerifySite struct{Diagnostic *VerifyDiagnostic; ByteOffset uint64; RecordIndex uint32; SectionID uint16}
+    functions:
+        - func Align8(value uint64) uint64
+        - func AllZero(data []byte) bool
+        - func AppendJSONEnvelopePrefix(destination []byte, revision string, header *Header) []byte
+        - |-
+          func AppendJSONFromSchema(
+              schema *JSONSchema,
+              frame *JSONFrame,
+              recordIndex uint16,
+              destination []byte,
+              maxBytes int,
+              maxDepth uint32,
+          ) ([]byte, error)
+        - |-
+          func AppendJSONRecordFromSchema(
+              schema *JSONSchema,
+              frame *JSONFrame,
+              recordIndex uint16,
+              rowIndex uint32,
+              destination []byte,
+              maxBytes int,
+              maxDepth uint32,
+          ) ([]byte, error)
+        - |-
+          func AppendSlabDescriptor(
+              descriptors []SectionDescriptor,
+              slots []uint16,
+              written int,
+              slab SlabDescriptorSpec,
+          ) (int, error)
+        - func ApplyEncodeOptions(options ...EncodeOption) EncodeOptions
+        - func BlobBytesAt(section []byte, count, reference uint32) ([]byte, bool)
+        - func BlobBytesAt16(section []byte, count, reference uint32) ([]byte, bool)
+        - func BlobBytesAtFlags(section []byte, count, reference uint32, flags uint8) ([]byte, bool)
+        - func BoolByte(value bool) byte
+        - |-
+          func BuildFrameDescriptors(
+              specs []SectionSpec,
+              counts []uint64,
+              descriptors []SectionDescriptor,
+              slots []uint16,
+          ) (int, error)
+        - func BytesToStringPinned(data []byte) string
+        - func CanonicalF32Bits(value float32) uint32
+        - func CanonicalF64Bits(value float64) uint64
+        - func CheckBlobRef(reference, blobCount uint32, cursor *uint64, strict bool, site VerifySite) error
+        - func CheckIndex(index, length int)
+        - func CheckOrphanStrings(seen []uint64, stringMeta SectionMeta, diagnostic *VerifyDiagnostic) error
+        - |-
+          func CheckOwnedRef(
+              reference, targetCount uint32,
+              cursor *uint64,
+              optional, strict bool,
+              site VerifySite,
+          ) error
+        - |-
+          func CheckOwnedSlice(
+              raw8 []byte,
+              targetCount uint32,
+              cursor *uint64,
+              maxSliceLength uint32,
+              strict bool,
+              site VerifySite,
+          ) error
+        - |-
+          func CheckOwnedSliceRange(
+              raw8 []byte,
+              targetCount uint32,
+              cursor *uint64,
+              maxSliceLength uint32,
+              strict bool,
+              site VerifySite,
+          ) (start, count uint32, err error)
+        - func CheckSectionDescriptor(descriptor SectionDescriptor, cursor uint64, minimumID uint32, totalLength uint64, limits *VerifyLimits, totalRecords *uint64) error
+        - |-
+          func CheckSharedRef(
+              reference, targetCount uint32,
+              cursor *uint64,
+              optional, strict bool,
+              site VerifySite,
+          ) error
+        - func CheckStringRef(reference, stringCount uint32, seen []uint64, site VerifySite) error
+        - func CloneStringSlab(section []byte, count uint32) DetachedStrings
+        - func CloneStringSlabWithFlags(section []byte, count uint32, flags uint8) DetachedStrings
+        - func CloneVerifiedStringSlabWithFlags(section []byte, count uint32, flags uint8) DetachedStrings
+        - func CompactSlabLength(count, dataLength uint64) (uint64, uint8)
+        - func CompareBytesString(left []byte, right string) int
+        - func ComputeCRC32C(buffer []byte) uint32
+        - |-
+          func DAGIntern[T any](
+              graph *DAGEncodeGraph,
+              seen *map[*T]uint32,
+              pointers *[]*T,
+              item *T,
+              kind uint8,
+          ) (uint32, error)
+        - func DefaultVerifyLimits(options ...VerifyOption) VerifyLimits
+        - |-
+          func FailVerify(
+              diagnostic *VerifyDiagnostic,
+              phase VerifyPhase,
+              sectionID uint16,
+              byteOffset uint64,
+              recordIndex uint32,
+              message string,
+              err error,
+          ) error
+        - func FindStringKey(index StringKeyIndex, key string) (int, bool)
+        - func FindStringKeyBytes(index StringKeyIndex, key []byte) (int, bool)
+        - func GrowFrameOutput(dst []byte, start int, need uint64) ([]byte, error)
+        - func GrowFrameWithBlob(destination []byte, frameSize int, slabOffset uint32, blob []byte) (frame, copied []byte)
+        - func HasNewerRecordStride(specs []SectionSpec, sections []SectionMeta) bool
+        - func HeaderByteSize(flags uint16) uint64
+        - |-
+          func InitPartialSection(
+              buffer []byte,
+              sectionID uint16,
+              config *PartialOpenConfig,
+              sections []SectionMeta,
+              out *PartialSectionCore,
+          ) error
+        - func InternPtr[T any](seen *map[*T]uint32, queue *[]*T, item *T, limit uint32) (reference uint32, added bool, err error)
+        - func IsCanonicalF32Bits(raw uint32) bool
+        - func IsCanonicalF64Bits(raw uint64) bool
+        - func LayoutFrame(descriptors []SectionDescriptor, slots []uint16, sectionOffsets []uint32, destinationLength int) (uint64, error)
+        - func LayoutFrameWithFlags(flags uint16, descriptors []SectionDescriptor, slots []uint16, sectionOffsets []uint32, destinationLength int) (uint64, error)
+        - func LowerBoundStringKey(index StringKeyIndex, key string) int
+        - func LowerBoundStringKeyBytes(index StringKeyIndex, key []byte) int
+        - func MapIdentity[M ~map[K]V, K comparable, V any](m M) uintptr
+        - |-
+          func MatchLineageRevision(
+              fullHeader bool,
+              exactRequired bool,
+              headerFPLo uint64,
+              headerFPHi uint64,
+              headerCompatID uint64,
+              fpLo []uint64,
+              fpHi []uint64,
+              compatIDs []uint64,
+          ) int
+        - func OpenDirectory(buffer []byte, limits *VerifyLimits) (Directory, error)
+        - |-
+          func OpenDirectoryBase(
+              buffer []byte,
+              limits *VerifyLimits,
+              config *PartialOpenConfig,
+              sections []SectionMeta,
+          ) error
+        - func OpenHeader(buffer []byte, limits *VerifyLimits) (header Header, err error)
+        - func OpenHeaderAndVerifyChecksum(buffer []byte, limits *VerifyLimits) (header Header, err error)
+        - func OpenHeaderAndVerifyChecksumInto(buffer []byte, limits *VerifyLimits, header *Header) error
+        - func OpenHeaderInto(buffer []byte, limits *VerifyLimits, header *Header) error
+        - func OpenHeaderNormalisedAndVerifyChecksumInto(buffer []byte, activeLimits *VerifyLimits, header *Header) error
+        - func OpenSection(buffer []byte, sectionID uint16, limits *VerifyLimits) (SectionSlice, error)
+        - |-
+          func OpenSectionBase(
+              buffer []byte,
+              sectionID uint16,
+              limits *VerifyLimits,
+              config *PartialOpenConfig,
+              sections []SectionMeta,
+              out *PartialSectionCore,
+          ) error
+        - func ParseHeader(buffer []byte) (Header, error)
+        - func ParseSectionDescriptor(buffer []byte) (SectionDescriptor, error)
+        - func PartialBlobBytesAt(section *PartialSectionCore, reference uint32) ([]byte, bool)
+        - |-
+          func PartialEpochBytes(
+              section *PartialSectionCore,
+              recordOffset, recordStride, epochStart, epochEnd uint32,
+          ) ([]byte, bool)
+        - |-
+          func PartialRecordRawAt(
+              section *PartialSectionCore,
+              expectedSectionID uint16,
+              index, minStride uint32,
+          ) (raw []byte, offset, stride uint32, ok bool)
+        - |-
+          func PartialRefRawAt(
+              section *PartialSectionCore,
+              targetMeta SectionMeta,
+              reference, minStride uint32,
+          ) (raw []byte, offset, stride uint32, ok bool)
+        - func PartialReferenceValid(sections []SectionMeta, slot uint16, slotOK bool, reference uint32) bool
+        - func PartialSliceRange(raw8 []byte, targetMeta SectionMeta) (start, count uint32, ok bool)
+        - func PartialSliceValid(sections []SectionMeta, slot uint16, slotOK bool, start, count uint32) bool
+        - func PartialStringAt(section *PartialSectionCore, reference uint32) (string, bool)
+        - func PartialStringBytesAt(section *PartialSectionCore, reference uint32) ([]byte, bool)
+        - func PutScalarVector[T VectorNumber](destination []byte, source []T) error
+        - func ReadScalarVector[T VectorNumber](destination []T, source []byte) error
+        - func ReadVerifiedScalarVector[T VectorNumber](destination []T, source []byte)
+        - func ReleaseOversizedSlice[T any](slice *[]T, maxCap int, released *bool)
+        - func ResetSlice[T any](slice *[]T)
+        - func ResolveVerifyLimits(limits, fallback *VerifyLimits) *VerifyLimits
+        - func SaltedCompatibilityID(lineageAST, salt []byte) uint64
+        - func SaltedFingerprint(canonicalAST, salt []byte) [fingerprintSize]byte
+        - func SaltedHeaderIDs(canonicalAST, lineageAST, salt []byte) ([fingerprintSize]byte, uint64)
+        - func SlabLength(count, dataLength uint64) uint64
+        - func SlabLength16(count, dataLength uint64) uint64
+        - func StringBytesAt(section []byte, count, reference uint32) ([]byte, bool)
+        - func StringBytesAt16(section []byte, count, reference uint32) ([]byte, bool)
+        - func StringBytesAtFlags(section []byte, count, reference uint32, flags uint8) ([]byte, bool)
+        - func TrustedRootRecord(buffer []byte, sectionID uint16, minimumStride uint32) ([]byte, error)
+        - func UseOffsets16(dataLength uint64) bool
+        - func ValidUTF8(data []byte) bool
+        - func ValidUTF8String(text string) bool
+        - func VerifyBlobSlab(section []byte, count uint32, flags uint8, limits *VerifyLimits) error
+        - func VerifyBlobSlabLimits(section []byte, count uint32, limits *VerifyLimits) error
+        - |-
+          func VerifyBlobVector(
+              buffer []byte,
+              meta SectionMeta,
+              sectionID uint16,
+              blobCount uint32,
+              ownedCursor *uint64,
+              strict bool,
+              diagnostic *VerifyDiagnostic,
+          ) error
+        - func VerifyBoolVector(buffer []byte, meta SectionMeta, sectionID uint16, diagnostic *VerifyDiagnostic) error
+        - func VerifyChecksum(buffer []byte, header Header, limits *VerifyLimits) error
+        - |-
+          func VerifyDAG(
+              buffer []byte,
+              limits *VerifyLimits,
+              sections []SectionMeta,
+              spec *DAGSpec,
+              diagnostic *VerifyDiagnostic,
+          ) error
+        - func VerifyDirectory(buffer []byte, sectionCount uint16, limits *VerifyLimits, specs []SectionSpec, sections []SectionMeta, diagnostic *VerifyDiagnostic) error
+        - |-
+          func VerifyEnumVector(
+              buffer []byte,
+              meta SectionMeta,
+              sectionID uint16,
+              open, strict bool,
+              valid func(uint64) bool,
+              diagnostic *VerifyDiagnostic,
+          ) error
+        - |-
+          func VerifyOwnedCursors(
+              strict bool,
+              specs []SectionSpec,
+              owned []bool,
+              sections []SectionMeta,
+              ownedCursor []uint64,
+              diagnostic *VerifyDiagnostic,
+          ) error
+        - |-
+          func VerifyRefVector(
+              buffer []byte,
+              meta SectionMeta,
+              sectionID uint16,
+              targetCount uint32,
+              sharedCursor *uint64,
+              strict bool,
+              diagnostic *VerifyDiagnostic,
+          ) error
+        - |-
+          func VerifySharedCursors(
+              strict bool,
+              specs []SectionSpec,
+              shared []bool,
+              sections []SectionMeta,
+              sharedCursor []uint64,
+              diagnostic *VerifyDiagnostic,
+          ) error
+        - |-
+          func VerifyStringRecords1(
+              buffer []byte,
+              meta SectionMeta,
+              spec StringRecordSpec,
+              stringCount uint32,
+              seen []uint64,
+              diagnostic *VerifyDiagnostic,
+          ) error
+        - |-
+          func VerifyStringRecords2(
+              buffer []byte,
+              meta SectionMeta,
+              spec StringRecordSpec,
+              stringCount uint32,
+              seen []uint64,
+              diagnostic *VerifyDiagnostic,
+          ) error
+        - |-
+          func VerifyStringRecords3(
+              buffer []byte,
+              meta SectionMeta,
+              spec StringRecordSpec,
+              stringCount uint32,
+              seen []uint64,
+              diagnostic *VerifyDiagnostic,
+          ) error
+        - |-
+          func VerifyStringRecords4(
+              buffer []byte,
+              meta SectionMeta,
+              spec StringRecordSpec,
+              stringCount uint32,
+              seen []uint64,
+              diagnostic *VerifyDiagnostic,
+          ) error
+        - func VerifyStringSlab(section []byte, count uint32, flags uint8, limits *VerifyLimits) error
+        - func VerifyStringSlabLimits(section []byte, count uint32, limits *VerifyLimits) error
+        - |-
+          func VerifyStringVector(
+              buffer []byte,
+              meta SectionMeta,
+              sectionID uint16,
+              stringCount uint32,
+              seen []uint64,
+              diagnostic *VerifyDiagnostic,
+          ) error
+        - |-
+          func VerifyTree(
+              buffer []byte,
+              limits *VerifyLimits,
+              sections []SectionMeta,
+              externalCount uint64,
+              spec *TreeSpec,
+              diagnostic *VerifyDiagnostic,
+          ) error
+        - func WithChecksum(enabled bool) EncodeOption
+        - func WithCompactRoot(enabled bool) EncodeOption
+        - func WithEncodeLimits(limits VerifyLimits) EncodeOption
+        - func WithFingerprintSalt(salt []byte) EncodeOption
+        - func WithInvalidUTF8(policy UTF8Policy) EncodeOption
+        - func WithMaxBlobBytes(limit uint32) VerifyOption
+        - func WithMaxBlobs(limit uint32) VerifyOption
+        - func WithMaxBytes(limit uint64) VerifyOption
+        - func WithMaxDAGExpandedPaths(limit uint64) VerifyOption
+        - func WithMaxDAGNodes(limit uint32) VerifyOption
+        - func WithMaxDepth(limit uint32) VerifyOption
+        - func WithMaxRecordStride(limit uint32) VerifyOption
+        - func WithMaxRecordsTotal(limit uint64) VerifyOption
+        - func WithMaxSections(limit uint16) VerifyOption
+        - func WithMaxSliceLength(limit uint32) VerifyOption
+        - func WithMaxStringBytes(limit uint32) VerifyOption
+        - func WithMaxStrings(limit uint32) VerifyOption
+        - func WithRequireChecksum(required bool) VerifyOption
+        - func WithRequireFingerprint() VerifyOption
+        - func WithShortHeader(enabled bool) EncodeOption
+        - func WithSkipUTF8Check(skip bool) VerifyOption
+        - func WithStrictCanonical() VerifyOption
+        - func WithStrictCompactRoot() VerifyOption
+        - func WithStrictShortHeader() VerifyOption
+        - func WithVerifyChecksum(enabled bool) VerifyOption
+        - func WithVerifyScratch(scratch *VerifyScratch) VerifyOption
+        - func WriteFrameDirectory(output []byte, header Header, descriptors []SectionDescriptor) error
+        - func WriteFrameHeader(destination []byte, header Header) error
+        - func WriteFrameHeaderUnchecked(destination []byte, header *Header)
+    methods:
+        - func (*InvalidUTF8Error) Unwrap() error
+        - func (a *BuildArena[T]) Make(count int) []T
+        - func (a *BuildArena[T]) New() *T
+        - func (a *BuildArena[T]) Reset()
+        - func (a *DecodeArena[T]) Copy(source []T) []T
+        - func (a *DecodeArena[T]) Exact(count int) []T
+        - func (a *DecodeArena[T]) Overwrite(count int) []T
+        - func (a *DecodeArena[T]) Reset()
+        - func (d *Directory) Header() Header
+        - func (d *Directory) Section(sectionID uint16) (SectionSlice, error)
+        - func (d DetachedStrings) Bytes(reference uint32) []byte
+        - func (d DetachedStrings) Count() uint32
+        - func (d DetachedStrings) Pinned(reference uint32) string
+        - func (d DetachedStrings) String(reference uint32) string
+        - func (e *InvalidUTF8Error) Error() string
+        - func (e *jsonFieldError) Error() string
+        - func (e *jsonFieldError) Unwrap() error
+        - func (g *DAGEncodeGraph) PushChild(id uint32) error
+        - func (g *DAGEncodeGraph) ReleaseOversized(maxCap int, released *bool)
+        - func (g *DAGEncodeGraph) Reset()
+        - func (p VerifyPhase) String() string
+        - func (s *PartialSectionCore) BlobBytesAt(reference uint32) ([]byte, bool)
+        - func (s *PartialSectionCore) Bytes() []byte
+        - func (s *PartialSectionCore) Count() uint32
+        - func (s *PartialSectionCore) Kind() uint8
+        - func (s *PartialSectionCore) RecordBytesAt(index uint32) ([]byte, bool)
+        - func (s *PartialSectionCore) SectionID() uint16
+        - func (s *PartialSectionCore) Stride() uint32
+        - func (s *PartialSectionCore) StringBytesAt(reference uint32) ([]byte, bool)
+        - func (s *VerifyScratch) EnsureBits(bitCount uint32) []uint64
+        - func (s *VerifyScratch) Reset()
+        - func (t *StringTable) DescribeError(err error) error
+        - func (t *StringTable) Finalise()
+        - func (t *StringTable) Intern(text string) uint32
+        - func (t *StringTable) InternKey(text string) uint32
+        - func (t *StringTable) Len() int
+        - func (t *StringTable) Ranks() []uint32
+        - func (t *StringTable) ReleaseIndex()
+        - func (t *StringTable) ReleaseOversized() bool
+        - func (t *StringTable) Reserve(expectedDistinct int)
+        - func (t *StringTable) Reset()
+        - func (t *StringTable) SetPolicy(policy UTF8Policy)
+        - func (t *StringTable) SetSpillHint(expectedDistinct int)
+        - func (t *StringTable) SlabFlags() uint8
+        - func (t *StringTable) SlabLength() uint64
+        - func (t *StringTable) WriteSlab(slab []byte) error
+        - func (t *StringTable) WriteSlabWithFlags(slab []byte, flags uint8) error
+        - func (w *BlobWriter) Append(blob []byte) uint32
+        - func (w *BlobWriter) Err() error
+        - func (w *BlobWriter) Finish() error
+        - func (w *BlobWriter) Reset(slab []byte, count uint64)
+        - func (w *BlobWriter) ResetWithFlags(slab []byte, count uint64, flags uint8)
+    vars:
+        - ErrBoundsViolation
+        - ErrChecksumMismatch
+        - ErrCycleOrDAGBomb
+        - ErrInvalidDirectory
+        - ErrInvalidMagic
+        - ErrInvalidUTF8
+        - ErrInvalidValue
+        - ErrJSONDepthExceeded
+        - ErrLimitExceeded
+        - ErrNilUpcaster
+        - ErrNonCanonical
+        - ErrSchemaMismatch
+        - ErrTruncated
+        - ErrUnhandledRevision
+        - ErrUnsorted
+        - ErrUnsupportedFlags
+        - ErrUnsupportedVersion
+    consts:
+        - CopyStrings StringMode
+        - DAGEdgeRecordSlice
+        - DAGEdgeRef DAGEdgeKind
+        - DAGEdgeRefVectorSlice
+        - DAGEdgeUnion
+        - DAGEdgeUnionSlice
+        - DefaultMaxBlobBytes uint32
+        - DefaultMaxBlobs uint32
+        - DefaultMaxBytes uint64
+        - DefaultMaxDAGExpandedPaths uint64
+        - DefaultMaxDAGNodes uint32
+        - DefaultMaxDepth uint32
+        - DefaultMaxJSONBytes
+        - DefaultMaxRecordStride uint32
+        - DefaultMaxRecordsTotal uint64
+        - DefaultMaxSections uint16
+        - DefaultMaxSliceLength uint32
+        - DefaultMaxStringBytes uint32
+        - DefaultMaxStrings uint32
+        - FlagCompactRoot uint16
+        - FlagHasChecksum uint16
+        - FlagShortHeader uint16
+        - FormatVersionV1 uint16
+        - GeneratedCodeV1
+        - HeaderSize
+        - JSONKindArray
+        - JSONKindBool
+        - JSONKindBytes
+        - JSONKindEnum
+        - JSONKindF32
+        - JSONKindF64
+        - JSONKindI16
+        - JSONKindI32
+        - JSONKindI64
+        - JSONKindI8
+        - JSONKindMap
+        - JSONKindRecord
+        - JSONKindSlice
+        - JSONKindString
+        - JSONKindStruct
+        - JSONKindU16
+        - JSONKindU32
+        - JSONKindU64
+        - JSONKindU8
+        - JSONKindUnion
+        - JSONKindUnit JSONKind
+        - MaxJSONDepth uint32
+        - MaxWireBytesV1 uint64
+        - PhaseChecksum
+        - PhaseDirectory
+        - PhaseHeader VerifyPhase
+        - PhaseOrphanStrings
+        - PhaseRecords
+        - PhaseSlabs
+        - PinStrings
+        - RecordBlockSize
+        - SafeBuild
+        - SectionDescriptorSize
+        - SectionFlagOffsets16 uint8
+        - SectionIDBlobSlab uint16
+        - SectionIDFirstSchema uint16
+        - SectionIDReservedMax uint16
+        - SectionIDStringSlab uint16
+        - SectionKindBlobSlab uint8
+        - SectionKindFixedVector uint8
+        - SectionKindRecordTable uint8
+        - SectionKindStringSlab uint8
+        - ShortHeaderSize
+        - SortKeyBool
+        - SortKeyF32
+        - SortKeyF64
+        - SortKeyI16
+        - SortKeyI32
+        - SortKeyI64
+        - SortKeyI8
+        - SortKeyNone SortKeyKind
+        - SortKeyString
+        - SortKeyU16
+        - SortKeyU32
+        - SortKeyU64
+        - SortKeyU8
+        - StackDAGNodesMax uint32
+        - StackStringBitsetMax uint32
+        - UTF8Reject UTF8Policy
+        - UTF8Replace
+        - VerifyCompatible VerifyMode
+        - VerifyStrictCanonical
+wire/digest:
+    types:
+        - Digest = [Size]byte
+        - Digester struct
+        - FrameOptions struct{Domain []byte; AllowProjection bool}
+        - LinkKey struct
+    functions:
+        - func AcquireDigester() *Digester
+        - func AcquireDigesterFor(domain []byte, maxDepth uint32) *Digester
+        - func Float32Bits(value float32) uint64
+        - func Float64Bits(value float64) uint64
+        - func NewDigester() *Digester
+        - func PointerKey[T any](pointer *T) LinkKey
+        - func RecordKey(table, index uint32) LinkKey
+        - func ReleaseDigester(d *Digester)
+        - func SortedKeys[V any](d *Digester, entries map[string]V) (start, end int)
+    methods:
+        - func (d *Digester) Begin(domain []byte)
+        - func (d *Digester) BeginLink(key LinkKey)
+        - func (d *Digester) Bool(value bool)
+        - func (d *Digester) Bytes(data []byte)
+        - func (d *Digester) CheckDepth(depth uint32) bool
+        - func (d *Digester) EndLink()
+        - func (d *Digester) Err() error
+        - func (d *Digester) Fail(err error)
+        - func (d *Digester) Field(id uint64)
+        - func (d *Digester) Float32(value float32)
+        - func (d *Digester) Float64(value float64)
+        - func (d *Digester) Int(value int64)
+        - func (d *Digester) KeyAt(position int) string
+        - func (d *Digester) List(count int)
+        - func (d *Digester) Map(count int)
+        - func (d *Digester) MapKey(key string)
+        - func (d *Digester) MapKeyBytes(key []byte)
+        - func (d *Digester) MaxDepth() uint32
+        - func (d *Digester) PopKeys(start int)
+        - func (d *Digester) RawFloat32(value float32)
+        - func (d *Digester) RawFloat64(value float64)
+        - func (d *Digester) Record(count int)
+        - func (d *Digester) ReserveOrder(count int) []int
+        - func (d *Digester) ReuseLink(key LinkKey) bool
+        - func (d *Digester) SetMaxDepth(limit uint32)
+        - func (d *Digester) SetTrustedUTF8(trusted bool)
+        - func (d *Digester) String(text string)
+        - func (d *Digester) StringBytes(text []byte)
+        - func (d *Digester) Sum() (Digest, error)
+        - func (d *Digester) Tagged(tag uint64)
+        - func (d *Digester) Uint(value uint64)
+        - func (d *Digester) Unit()
+    vars:
+        - ErrCycle
+        - ErrDepth
+        - ErrDuplicateKey
+        - ErrInvalidUTF8
+        - ErrNewerRevision
+        - ErrNilValue
+    consts:
+        - AlgorithmV1
+        - KindBytes byte
+        - KindFalse byte
+        - KindFloat byte
+        - KindLink byte
+        - KindList byte
+        - KindMap byte
+        - KindNint byte
+        - KindRaw32 byte
+        - KindRaw64 byte
+        - KindRecord byte
+        - KindString byte
+        - KindTagged byte
+        - KindTrue byte
+        - KindUint byte
+        - KindUnit byte
+        - Size

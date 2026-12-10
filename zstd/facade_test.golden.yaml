@@ -1,0 +1,27 @@
+zstd:
+    types:
+        - Codec struct
+        - EncoderLevel uint8
+        - Option func(*codecConfig)
+    functions:
+        - func New(limits *wire.VerifyLimits, options ...Option) (*Codec, error)
+        - func NewShuffled(limits *wire.VerifyLimits, options ...Option) (*Codec, error)
+        - func WithLevel(level EncoderLevel) Option
+        - func WithMaxRetainedScratch(limit int) Option
+        - func WithRawDictionary(dictionary []byte) Option
+    methods:
+        - func (c *Codec) Close() error
+        - func (c *Codec) Compress(destination, frame []byte) ([]byte, error)
+        - func (c *Codec) Decompress(destination, compressed []byte) ([]byte, error)
+        - func (c *Codec) MaxCompressedSize() int
+        - func (w *frameWriter) Write(block []byte) (int, error)
+    vars:
+        - ErrClosed
+        - ErrCorrupt
+        - ErrInvalidLevel
+    consts:
+        - DefaultMaxRetainedScratch
+        - LevelBest
+        - LevelBetter
+        - LevelDefault EncoderLevel
+        - LevelFastest

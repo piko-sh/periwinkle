@@ -1,0 +1,206 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1238 964" width="1238" height="964" role="img" aria-labelledby="title desc">
+<title id="title">Heap allocations</title>
+<desc id="desc">Labels show allocations / bytes per operation. Bar scales vary by panel. Each attachment comparison shares one scale.</desc>
+<style>
+text {font: 14px "DejaVu Sans", Arial, sans-serif; fill: #25334c; font-variant-numeric: tabular-nums}
+.title {font-size: 27px; font-weight: 700; fill: #141d30}
+.heading {font-size: 15px; font-weight: 700; fill: #141d30}
+.subtitle {font-size: 15px; fill: #43546f}
+.tick {font-size: 12px; fill: #51617a; text-anchor: middle}
+.value {text-anchor: end}
+</style>
+<rect width="100%" height="100%" fill="#f5f7fc"/>
+<text class="title" x="24" y="39">Heap allocations</text>
+<text class="subtitle" x="24" y="67">Labels show allocations / bytes per operation. Bar scales vary by panel. Each attachment comparison shares one scale.</text>
+<text class="heading" x="148" y="100">Sensor reading</text>
+<text class="heading" x="418" y="100">Repeated text</text>
+<text class="heading" x="688" y="100">Distinct text</text>
+<text class="heading" x="958" y="100">Attachment</text>
+<text class="heading" x="24" y="100">Fresh encode</text>
+<text class="value" x="137" y="134">Periwinkle</text>
+<text class="value" x="137" y="161">Protobuf</text>
+<text class="value" x="137" y="188">FlatBuffers</text>
+<text class="value" x="137" y="215">Cap&#39;n Proto</text>
+<rect x="148" y="111" width="253" height="117" rx="5" fill="white"/>
+<rect x="159" y="122" width="22.00" height="14" rx="2" fill="#6546be"/>
+<text class="value" x="390" y="134">1 / 96 B</text>
+<rect x="159" y="149" width="44.00" height="14" rx="2" fill="#147487"/>
+<text class="value" x="390" y="161">2 / 112 B</text>
+<rect x="159" y="176" width="110.00" height="14" rx="2" fill="#a65512"/>
+<text class="value" x="390" y="188">5 / 344 B</text>
+<rect x="159" y="203" width="44.00" height="14" rx="2" fill="#526789"/>
+<text class="value" x="390" y="215">2 / 128 B</text>
+<rect x="418" y="111" width="253" height="117" rx="5" fill="white"/>
+<rect x="429" y="122" width="22.00" height="14" rx="2" fill="#6546be"/>
+<text class="value" x="660" y="134">1 / 6,528 B</text>
+<rect x="429" y="149" width="88.00" height="14" rx="2" fill="#147487"/>
+<text class="value" x="660" y="161">4 / 33,744 B</text>
+<rect x="429" y="176" width="110.00" height="14" rx="2" fill="#a65512"/>
+<text class="value" x="660" y="188">5 / 18,768 B</text>
+<rect x="429" y="203" width="44.00" height="14" rx="2" fill="#526789"/>
+<text class="value" x="660" y="215">2 / 13,654 B</text>
+<rect x="688" y="111" width="253" height="117" rx="5" fill="white"/>
+<rect x="699" y="122" width="11.00" height="14" rx="2" fill="#6546be"/>
+<text class="value" x="930" y="134">2 / 43,648 B</text>
+<rect x="699" y="149" width="22.00" height="14" rx="2" fill="#147487"/>
+<text class="value" x="930" y="161">4 / 33,744 B</text>
+<rect x="699" y="176" width="110.00" height="14" rx="2" fill="#a65512"/>
+<text class="value" x="930" y="188">20 / 72,920 B</text>
+<rect x="699" y="203" width="11.00" height="14" rx="2" fill="#526789"/>
+<text class="value" x="930" y="215">2 / 13,654 B</text>
+<rect x="958" y="111" width="253" height="117" rx="5" fill="white"/>
+<rect x="969" y="122" width="36.67" height="14" rx="2" fill="#6546be"/>
+<text class="value" x="1200" y="134">1 / 73,728 B</text>
+<rect x="969" y="149" width="73.33" height="14" rx="2" fill="#147487"/>
+<text class="value" x="1200" y="161">2 / 73,824 B</text>
+<rect x="969" y="176" width="110.00" height="14" rx="2" fill="#a65512"/>
+<text class="value" x="1200" y="188">3 / 73,808 B</text>
+<rect x="969" y="203" width="73.33" height="14" rx="2" fill="#526789"/>
+<text class="value" x="1200" y="215">2 / 73,833 B</text>
+<text class="heading" x="24" y="256">Fresh decode</text>
+<text class="value" x="137" y="290">Periwinkle</text>
+<text class="value" x="137" y="317">Protobuf</text>
+<text class="value" x="137" y="344">FlatBuffers</text>
+<text class="value" x="137" y="371">Cap&#39;n Proto</text>
+<rect x="148" y="267" width="253" height="117" rx="5" fill="white"/>
+<text class="value" x="390" y="290">0 / 0 B</text>
+<rect x="159" y="305" width="55.00" height="14" rx="2" fill="#147487"/>
+<text class="value" x="390" y="317">1 / 80 B</text>
+<text class="value" x="390" y="344">0 / 0 B</text>
+<rect x="159" y="359" width="110.00" height="14" rx="2" fill="#526789"/>
+<text class="value" x="390" y="371">2 / 128 B</text>
+<rect x="418" y="267" width="253" height="117" rx="5" fill="white"/>
+<rect x="429" y="278" width="0.28" height="14" rx="2" fill="#6546be"/>
+<text class="value" x="660" y="290">2 / 13,648 B</text>
+<rect x="429" y="305" width="110.00" height="14" rx="2" fill="#147487"/>
+<text class="value" x="660" y="317">779 / 46,792 B</text>
+<rect x="429" y="332" width="72.44" height="14" rx="2" fill="#a65512"/>
+<text class="value" x="660" y="344">513 / 17,664 B</text>
+<rect x="429" y="359" width="72.72" height="14" rx="2" fill="#526789"/>
+<text class="value" x="660" y="371">515 / 17,792 B</text>
+<rect x="688" y="267" width="253" height="117" rx="5" fill="white"/>
+<rect x="699" y="278" width="0.28" height="14" rx="2" fill="#6546be"/>
+<text class="value" x="930" y="290">2 / 18,432 B</text>
+<rect x="699" y="305" width="110.00" height="14" rx="2" fill="#147487"/>
+<text class="value" x="930" y="317">779 / 46,792 B</text>
+<rect x="699" y="332" width="72.44" height="14" rx="2" fill="#a65512"/>
+<text class="value" x="930" y="344">513 / 17,664 B</text>
+<rect x="699" y="359" width="72.72" height="14" rx="2" fill="#526789"/>
+<text class="value" x="930" y="371">515 / 17,792 B</text>
+<rect x="958" y="267" width="253" height="117" rx="5" fill="white"/>
+<rect x="969" y="278" width="55.00" height="14" rx="2" fill="#6546be"/>
+<text class="value" x="1200" y="290">2 / 65,560 B</text>
+<rect x="969" y="305" width="82.50" height="14" rx="2" fill="#147487"/>
+<text class="value" x="1200" y="317">3 / 65,656 B</text>
+<rect x="969" y="332" width="55.00" height="14" rx="2" fill="#a65512"/>
+<text class="value" x="1200" y="344">2 / 65,560 B</text>
+<rect x="969" y="359" width="110.00" height="14" rx="2" fill="#526789"/>
+<text class="value" x="1200" y="371">4 / 65,691 B</text>
+<text class="heading" x="24" y="412">Open + ID</text>
+<text class="value" x="137" y="446">Periwinkle</text>
+<text class="value" x="137" y="473">Protobuf</text>
+<text class="value" x="137" y="500">FlatBuffers</text>
+<text class="value" x="137" y="527">Cap&#39;n Proto</text>
+<rect x="148" y="423" width="253" height="117" rx="5" fill="white"/>
+<text class="value" x="390" y="446">0 / 0 B</text>
+<rect x="159" y="461" width="55.00" height="14" rx="2" fill="#147487"/>
+<text class="value" x="390" y="473">1 / 80 B</text>
+<text class="value" x="390" y="500">0 / 0 B</text>
+<rect x="159" y="515" width="110.00" height="14" rx="2" fill="#526789"/>
+<text class="value" x="390" y="527">2 / 128 B</text>
+<rect x="418" y="423" width="253" height="117" rx="5" fill="white"/>
+<text class="value" x="660" y="446">0 / 0 B</text>
+<rect x="429" y="461" width="110.00" height="14" rx="2" fill="#147487"/>
+<text class="value" x="660" y="473">778 / 33,224 B</text>
+<text class="value" x="660" y="500">0 / 0 B</text>
+<rect x="429" y="515" width="0.28" height="14" rx="2" fill="#526789"/>
+<text class="value" x="660" y="527">2 / 128 B</text>
+<rect x="688" y="423" width="253" height="117" rx="5" fill="white"/>
+<text class="value" x="930" y="446">0 / 0 B</text>
+<rect x="699" y="461" width="110.00" height="14" rx="2" fill="#147487"/>
+<text class="value" x="930" y="473">778 / 33,224 B</text>
+<text class="value" x="930" y="500">0 / 0 B</text>
+<rect x="699" y="515" width="0.28" height="14" rx="2" fill="#526789"/>
+<text class="value" x="930" y="527">2 / 128 B</text>
+<rect x="958" y="423" width="253" height="117" rx="5" fill="white"/>
+<text class="value" x="1200" y="446">0 / 0 B</text>
+<rect x="969" y="461" width="110.00" height="14" rx="2" fill="#147487"/>
+<text class="value" x="1200" y="473">3 / 65,656 B</text>
+<text class="value" x="1200" y="500">0 / 0 B</text>
+<rect x="969" y="515" width="73.33" height="14" rx="2" fill="#526789"/>
+<text class="value" x="1200" y="527">2 / 128 B</text>
+<text class="title" x="24" y="597">64 KiB attachment</text>
+<text class="subtitle" x="335" y="597">Reused decoders copy a new payload each time. Only the last column changes the content type.</text>
+<text class="heading" x="148" y="634">Encode</text>
+<path d="M148 645h415" stroke="#bcc9de" stroke-width="2"/>
+<text class="heading" x="148" y="675">Fresh</text>
+<text class="heading" x="364" y="675">Reused</text>
+<text class="heading" x="580" y="634">Decode from bytes</text>
+<path d="M580 645h631" stroke="#bcc9de" stroke-width="2"/>
+<text class="heading" x="580" y="675">Fresh</text>
+<text class="heading" x="796" y="675">Reused, same type</text>
+<text class="heading" x="1012" y="675">Reused, changed type</text>
+<text class="value" x="137" y="710">Periwinkle</text>
+<text class="value" x="137" y="737">Protobuf</text>
+<text class="value" x="137" y="764">FlatBuffers</text>
+<text class="value" x="137" y="791">Cap&#39;n Proto</text>
+<rect x="148" y="687" width="199" height="117" rx="5" fill="white"/>
+<rect x="159" y="698" width="14.00" height="14" rx="2" fill="#6546be"/>
+<text class="value" x="336" y="710">1 / 73,728 B</text>
+<rect x="159" y="725" width="28.00" height="14" rx="2" fill="#147487"/>
+<text class="value" x="336" y="737">2 / 73,824 B</text>
+<rect x="159" y="752" width="42.00" height="14" rx="2" fill="#a65512"/>
+<text class="value" x="336" y="764">3 / 73,808 B</text>
+<rect x="159" y="779" width="28.00" height="14" rx="2" fill="#526789"/>
+<text class="value" x="336" y="791">2 / 73,833 B</text>
+<rect x="364" y="687" width="199" height="117" rx="5" fill="white"/>
+<text class="value" x="552" y="710">0 / 0 B</text>
+<text class="value" x="552" y="737">0 / 0 B</text>
+<text class="value" x="552" y="764">0 / 0 B</text>
+<rect x="375" y="779" width="14.00" height="14" rx="2" fill="#526789"/>
+<text class="value" x="552" y="791">1 / 24 B</text>
+<rect x="580" y="687" width="199" height="117" rx="5" fill="white"/>
+<rect x="591" y="698" width="28.00" height="14" rx="2" fill="#6546be"/>
+<text class="value" x="768" y="710">2 / 65,560 B</text>
+<rect x="591" y="725" width="42.00" height="14" rx="2" fill="#147487"/>
+<text class="value" x="768" y="737">3 / 65,656 B</text>
+<rect x="591" y="752" width="28.00" height="14" rx="2" fill="#a65512"/>
+<text class="value" x="768" y="764">2 / 65,560 B</text>
+<rect x="591" y="779" width="56.00" height="14" rx="2" fill="#526789"/>
+<text class="value" x="768" y="791">4 / 65,691 B</text>
+<rect x="796" y="687" width="199" height="117" rx="5" fill="white"/>
+<text class="value" x="984" y="710">0 / 0 B</text>
+<rect x="807" y="725" width="28.00" height="14" rx="2" fill="#147487"/>
+<text class="value" x="984" y="737">2 / 65,560 B</text>
+<text class="value" x="984" y="764">0 / 0 B</text>
+<rect x="807" y="779" width="28.00" height="14" rx="2" fill="#526789"/>
+<text class="value" x="984" y="791">2 / 128 B</text>
+<rect x="1012" y="687" width="199" height="117" rx="5" fill="white"/>
+<rect x="1023" y="698" width="14.00" height="14" rx="2" fill="#6546be"/>
+<text class="value" x="1200" y="710">1 / 24 B</text>
+<rect x="1023" y="725" width="28.00" height="14" rx="2" fill="#147487"/>
+<text class="value" x="1200" y="737">2 / 65,560 B</text>
+<rect x="1023" y="752" width="14.00" height="14" rx="2" fill="#a65512"/>
+<text class="value" x="1200" y="764">1 / 24 B</text>
+<rect x="1023" y="779" width="42.00" height="14" rx="2" fill="#526789"/>
+<text class="value" x="1200" y="791">3 / 152 B</text>
+<text class="title" x="24" y="861">64 growing attachments</text>
+<text class="subtitle" x="430" y="861">Batch totals. Payloads start at 64 KiB and grow by one byte. The content type stays the same.</text>
+<text class="heading" x="148" y="901">Fresh encode</text>
+<text class="heading" x="418" y="901">Reused encode</text>
+<text class="heading" x="688" y="901">Fresh decode</text>
+<text class="heading" x="958" y="901">Reused decode</text>
+<text class="value" x="137" y="936">Periwinkle</text>
+<rect x="148" y="913" width="253" height="36" rx="5" fill="white"/>
+<rect x="159" y="924" width="55.00" height="14" rx="2" fill="#6546be"/>
+<text class="value" x="390" y="936">64 / 4,718,592 B</text>
+<rect x="418" y="913" width="253" height="36" rx="5" fill="white"/>
+<rect x="429" y="924" width="0.86" height="14" rx="2" fill="#6546be"/>
+<text class="value" x="660" y="936">1 / 73,728 B</text>
+<rect x="688" y="913" width="253" height="36" rx="5" fill="white"/>
+<rect x="699" y="924" width="110.00" height="14" rx="2" fill="#6546be"/>
+<text class="value" x="930" y="936">128 / 4,711,936 B</text>
+<rect x="958" y="913" width="253" height="36" rx="5" fill="white"/>
+<rect x="969" y="924" width="2.58" height="14" rx="2" fill="#6546be"/>
+<text class="value" x="1200" y="936">3 / 155,672 B</text>
+</svg>

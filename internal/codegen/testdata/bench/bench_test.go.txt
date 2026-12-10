@@ -1,0 +1,982 @@
+// Copyright 2026 PolitePixels Limited
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package benchsuite_test
+
+import (
+	"bytes"
+	"fmt"
+	"testing"
+
+	"piko.sh/periwinkle/wire"
+	"pwkbenchconsumer/artefactmeta_pwk"
+	"pwkbenchconsumer/ast_pwk"
+	"pwkbenchconsumer/bytecode_pwk"
+	"pwkbenchconsumer/i18n_pwk"
+	"pwkbenchconsumer/replay_pwk"
+	"pwkbenchconsumer/searchindex_pwk"
+	"pwkbenchconsumer/telemetry_pwk"
+	"pwkbenchconsumer/typedata_pwk"
+)
+
+var (
+	sinkBytes    []byte
+	sinkUint64   uint64
+	sinkInt      int
+	sinkBool     bool
+	sinkHeader   wire.Header
+	sinkDetached wire.DetachedStrings
+	sinkAny      any
+)
+
+func mustEncode[T any](b *testing.B, function func([]byte, *T, ...wire.EncodeOption) ([]byte, error), root *T, options ...wire.EncodeOption) []byte {
+	b.Helper()
+	out, err := function(nil, root, options...)
+	if err != nil {
+		b.Fatal(err)
+	}
+	return out
+}
+
+func BenchmarkEncode(b *testing.B) {
+	bytecodeDTO := buildBytecodeFixture()
+	searchDTO := buildSearchIndexFixture(4096, 16)
+	telemetryDTO := buildTelemetryFixture(64)
+	astDTO := buildTemplateASTFixture()
+	replayDTO := buildWorkflowReplayFixture()
+
+	b.Run("Bytecode_Warm", func(b *testing.B) {
+		var encoder bytecode_pwk.CompiledFileSetEncoder
+		buffer := mustEncode(b, encoder.Encode, bytecodeDTO)
+		b.SetBytes(int64(len(buffer)))
+		b.ReportAllocs()
+		for b.Loop() {
+			var err error
+			buffer, err = encoder.Encode(buffer[:0], bytecodeDTO)
+			if err != nil {
+				b.Fatal(err)
+			}
+			sinkBytes = buffer
+		}
+	})
+
+	b.Run("Bytecode_WarmCRC", func(b *testing.B) {
+		var encoder bytecode_pwk.CompiledFileSetEncoder
+		buffer := mustEncode(b, encoder.Encode, bytecodeDTO, wire.WithChecksum(true))
+		b.SetBytes(int64(len(buffer)))
+		b.ReportAllocs()
+		for b.Loop() {
+			var err error
+			buffer, err = encoder.Encode(buffer[:0], bytecodeDTO, wire.WithChecksum(true))
+			if err != nil {
+				b.Fatal(err)
+			}
+			sinkBytes = buffer
+		}
+	})
+
+	b.Run("Bytecode_Cold", func(b *testing.B) {
+		sample := mustEncode(b, bytecode_pwk.EncodeCompiledFileSet, bytecodeDTO)
+		b.SetBytes(int64(len(sample)))
+		b.ReportAllocs()
+		for b.Loop() {
+			out, err := bytecode_pwk.EncodeCompiledFileSet(nil, bytecodeDTO)
+			if err != nil {
+				b.Fatal(err)
+			}
+			sinkBytes = out
+		}
+	})
+
+	b.Run("SearchIndex_Warm", func(b *testing.B) {
+		var encoder searchindex_pwk.SearchIndexEncoder
+		buffer := mustEncode(b, encoder.Encode, searchDTO)
+		b.SetBytes(int64(len(buffer)))
+		b.ReportAllocs()
+		for b.Loop() {
+			var err error
+			buffer, err = encoder.Encode(buffer[:0], searchDTO)
+			if err != nil {
+				b.Fatal(err)
+			}
+			sinkBytes = buffer
+		}
+	})
+
+	b.Run("SearchIndex_Cold", func(b *testing.B) {
+		sample := mustEncode(b, searchindex_pwk.EncodeSearchIndex, searchDTO)
+		b.SetBytes(int64(len(sample)))
+		b.ReportAllocs()
+		for b.Loop() {
+			out, err := searchindex_pwk.EncodeSearchIndex(nil, searchDTO)
+			if err != nil {
+				b.Fatal(err)
+			}
+			sinkBytes = out
+		}
+	})
+
+	b.Run("Telemetry_Warm", func(b *testing.B) {
+		var encoder telemetry_pwk.TelemetryBatchEncoder
+		buffer := mustEncode(b, encoder.Encode, telemetryDTO)
+		b.SetBytes(int64(len(buffer)))
+		b.ReportAllocs()
+		for b.Loop() {
+			var err error
+			buffer, err = encoder.Encode(buffer[:0], telemetryDTO)
+			if err != nil {
+				b.Fatal(err)
+			}
+			sinkBytes = buffer
+		}
+	})
+
+	b.Run("Telemetry_WarmCRC", func(b *testing.B) {
+		var encoder telemetry_pwk.TelemetryBatchEncoder
+		buffer := mustEncode(b, encoder.Encode, telemetryDTO, wire.WithChecksum(true))
+		b.SetBytes(int64(len(buffer)))
+		b.ReportAllocs()
+		for b.Loop() {
+			var err error
+			buffer, err = encoder.Encode(buffer[:0], telemetryDTO, wire.WithChecksum(true))
+			if err != nil {
+				b.Fatal(err)
+			}
+			sinkBytes = buffer
+		}
+	})
+
+	b.Run("Telemetry_AppendFrames_Cold", func(b *testing.B) {
+		const frames = 8
+		var encoder telemetry_pwk.TelemetryBatchEncoder
+		sample := mustEncode(b, encoder.Encode, telemetryDTO)
+		b.SetBytes(int64(frames * len(sample)))
+		b.ReportAllocs()
+		for b.Loop() {
+			var out []byte
+			for range frames {
+				var err error
+				out, err = encoder.Encode(out, telemetryDTO)
+				if err != nil {
+					b.Fatal(err)
+				}
+			}
+			sinkBytes = out
+		}
+	})
+
+	b.Run("Telemetry_AppendFrames_Warm", func(b *testing.B) {
+		const frames = 8
+		var encoder telemetry_pwk.TelemetryBatchEncoder
+		sample := mustEncode(b, encoder.Encode, telemetryDTO)
+		buffer := make([]byte, 0, frames*len(sample))
+		b.SetBytes(int64(frames * len(sample)))
+		b.ReportAllocs()
+		for b.Loop() {
+			out := buffer[:0]
+			for range frames {
+				var err error
+				out, err = encoder.Encode(out, telemetryDTO)
+				if err != nil {
+					b.Fatal(err)
+				}
+			}
+			sinkBytes = out
+		}
+	})
+
+	b.Run("Telemetry_Cold", func(b *testing.B) {
+		sample := mustEncode(b, telemetry_pwk.EncodeTelemetryBatch, telemetryDTO)
+		b.SetBytes(int64(len(sample)))
+		b.ReportAllocs()
+		for b.Loop() {
+			out, err := telemetry_pwk.EncodeTelemetryBatch(nil, telemetryDTO)
+			if err != nil {
+				b.Fatal(err)
+			}
+			sinkBytes = out
+		}
+	})
+
+	b.Run("TemplateAST_Warm", func(b *testing.B) {
+		var encoder ast_pwk.TemplateASTEncoder
+		buffer := mustEncode(b, encoder.Encode, astDTO)
+		b.SetBytes(int64(len(buffer)))
+		b.ReportAllocs()
+		for b.Loop() {
+			var err error
+			buffer, err = encoder.Encode(buffer[:0], astDTO)
+			if err != nil {
+				b.Fatal(err)
+			}
+			sinkBytes = buffer
+		}
+	})
+
+	b.Run("TemplateAST_Builder_Warm", func(b *testing.B) {
+		var builder ast_pwk.TemplateASTBuilder
+		inputs := newTemplateASTBuilderInputs()
+		want := mustEncode(b, ast_pwk.EncodeTemplateAST, astDTO)
+		buffer := make([]byte, 0, len(want))
+		encode := func() {
+			var err error
+			buffer, err = builder.Encode(buffer[:0], buildTemplateASTWithBuilder(&builder, inputs))
+			if err != nil {
+				b.Fatal(err)
+			}
+		}
+		encode()
+		if !bytes.Equal(buffer, want) {
+			b.Fatal("builder output differs from the heap-built fixture")
+		}
+		if allocations := testing.AllocsPerRun(5, encode); allocations != 0 {
+			b.Fatalf("warm builder encode allocated %v times, want 0", allocations)
+		}
+		b.SetBytes(int64(len(buffer)))
+		b.ReportAllocs()
+		for b.Loop() {
+			encode()
+			sinkBytes = buffer
+		}
+	})
+
+	b.Run("TemplateAST_Cold", func(b *testing.B) {
+		sample := mustEncode(b, ast_pwk.EncodeTemplateAST, astDTO)
+		b.SetBytes(int64(len(sample)))
+		b.ReportAllocs()
+		for b.Loop() {
+			out, err := ast_pwk.EncodeTemplateAST(nil, astDTO)
+			if err != nil {
+				b.Fatal(err)
+			}
+			sinkBytes = out
+		}
+	})
+
+	b.Run("WorkflowReplay_Warm", func(b *testing.B) {
+		var encoder replay_pwk.RunSnapshotEncoder
+		buffer := mustEncode(b, encoder.Encode, replayDTO)
+		b.SetBytes(int64(len(buffer)))
+		b.ReportAllocs()
+		for b.Loop() {
+			var err error
+			buffer, err = encoder.Encode(buffer[:0], replayDTO)
+			if err != nil {
+				b.Fatal(err)
+			}
+			sinkBytes = buffer
+		}
+	})
+
+	b.Run("WorkflowReplay_Cold", func(b *testing.B) {
+		sample := mustEncode(b, replay_pwk.EncodeRunSnapshot, replayDTO)
+		b.SetBytes(int64(len(sample)))
+		b.ReportAllocs()
+		for b.Loop() {
+			out, err := replay_pwk.EncodeRunSnapshot(nil, replayDTO)
+			if err != nil {
+				b.Fatal(err)
+			}
+			sinkBytes = out
+		}
+	})
+}
+
+func BenchmarkVerify(b *testing.B) {
+	compatibleLimits := wire.DefaultVerifyLimits()
+	strictLimits := wire.DefaultVerifyLimits(wire.WithStrictCanonical())
+	strictCRCLimits := wire.DefaultVerifyLimits(wire.WithStrictCanonical(), wire.WithRequireChecksum(true))
+
+	type verifyTarget struct {
+		name   string
+		raw    []byte
+		rawCRC []byte
+		verify func([]byte, *wire.VerifyLimits) error
+	}
+
+	bytecodeDTO := buildBytecodeFixture()
+	searchDTO := buildSearchIndexFixture(4096, 16)
+	telemetryDTO := buildTelemetryFixture(64)
+	astDTO := buildTemplateASTFixture()
+	replayDTO := buildWorkflowReplayFixture()
+
+	targets := []verifyTarget{
+		{
+			name:   "Bytecode",
+			raw:    mustEncode(b, bytecode_pwk.EncodeCompiledFileSet, bytecodeDTO),
+			rawCRC: mustEncode(b, bytecode_pwk.EncodeCompiledFileSet, bytecodeDTO, wire.WithChecksum(true)),
+			verify: bytecode_pwk.VerifyCompiledFileSet,
+		},
+		{
+			name:   "SearchIndex",
+			raw:    mustEncode(b, searchindex_pwk.EncodeSearchIndex, searchDTO),
+			rawCRC: mustEncode(b, searchindex_pwk.EncodeSearchIndex, searchDTO, wire.WithChecksum(true)),
+			verify: searchindex_pwk.VerifySearchIndex,
+		},
+		{
+			name:   "Telemetry",
+			raw:    mustEncode(b, telemetry_pwk.EncodeTelemetryBatch, telemetryDTO),
+			rawCRC: mustEncode(b, telemetry_pwk.EncodeTelemetryBatch, telemetryDTO, wire.WithChecksum(true)),
+			verify: telemetry_pwk.VerifyTelemetryBatch,
+		},
+		{
+			name:   "TemplateAST",
+			raw:    mustEncode(b, ast_pwk.EncodeTemplateAST, astDTO),
+			rawCRC: mustEncode(b, ast_pwk.EncodeTemplateAST, astDTO, wire.WithChecksum(true)),
+			verify: ast_pwk.VerifyTemplateAST,
+		},
+		{
+			name:   "WorkflowReplay",
+			raw:    mustEncode(b, replay_pwk.EncodeRunSnapshot, replayDTO),
+			rawCRC: mustEncode(b, replay_pwk.EncodeRunSnapshot, replayDTO, wire.WithChecksum(true)),
+			verify: replay_pwk.VerifyRunSnapshot,
+		},
+	}
+
+	for _, target := range targets {
+		b.Run(target.name+"_Compatible", func(b *testing.B) {
+			b.SetBytes(int64(len(target.raw)))
+			b.ReportAllocs()
+			for b.Loop() {
+				if err := target.verify(target.raw, &compatibleLimits); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+		b.Run(target.name+"_Strict", func(b *testing.B) {
+			b.SetBytes(int64(len(target.raw)))
+			b.ReportAllocs()
+			for b.Loop() {
+				if err := target.verify(target.raw, &strictLimits); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+		b.Run(target.name+"_StrictCRC", func(b *testing.B) {
+			b.SetBytes(int64(len(target.rawCRC)))
+			b.ReportAllocs()
+			for b.Loop() {
+				if err := target.verify(target.rawCRC, &strictCRCLimits); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkVerifyStringSlabScaling(b *testing.B) {
+	raw60k := mustEncode(b, searchindex_pwk.EncodeSearchIndex, buildSearchIndexStringSlabFixture(60_000))
+	raw70k := mustEncode(b, searchindex_pwk.EncodeSearchIndex, buildSearchIndexStringSlabFixture(70_000))
+
+	b.Run("Strings60k_StackBitset", func(b *testing.B) {
+		limits := wire.DefaultVerifyLimits(wire.WithStrictCanonical())
+		b.SetBytes(int64(len(raw60k)))
+		b.ReportAllocs()
+		for b.Loop() {
+			if err := searchindex_pwk.VerifySearchIndex(raw60k, &limits); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+
+	b.Run("Strings70k_VerifyScratch", func(b *testing.B) {
+		var scratch wire.VerifyScratch
+		limits := wire.DefaultVerifyLimits(wire.WithStrictCanonical(), wire.WithVerifyScratch(&scratch))
+		if err := searchindex_pwk.VerifySearchIndex(raw70k, &limits); err != nil {
+			b.Fatal(err)
+		}
+		b.SetBytes(int64(len(raw70k)))
+		b.ReportAllocs()
+		for b.Loop() {
+			if err := searchindex_pwk.VerifySearchIndex(raw70k, &limits); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+
+	b.Run("Strings70k_Unpooled", func(b *testing.B) {
+		limits := wire.DefaultVerifyLimits(wire.WithStrictCanonical())
+		b.SetBytes(int64(len(raw70k)))
+		b.ReportAllocs()
+		for b.Loop() {
+			if err := searchindex_pwk.VerifySearchIndex(raw70k, &limits); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+}
+
+func BenchmarkPartialDecode(b *testing.B) {
+	limits := wire.DefaultVerifyLimits()
+	artefactRaw := mustEncode(b, artefactmeta_pwk.EncodeArtefactMeta, buildArtefactMetaFixture())
+	bytecodeRaw := mustEncode(b, bytecode_pwk.EncodeCompiledFileSet, buildBytecodeFixture())
+	searchRaw := mustEncode(b, searchindex_pwk.EncodeSearchIndex, buildSearchIndexFixture(4096, 16))
+
+	b.Run("ArtefactMeta_OpenHeader", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			header, err := artefactmeta_pwk.OpenArtefactMetaHeader(artefactRaw, &limits)
+			if err != nil {
+				b.Fatal(err)
+			}
+			sinkHeader = header
+		}
+	})
+	b.Run("ArtefactMeta_OpenSection", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			sec, err := artefactmeta_pwk.OpenArtefactMetaSection(artefactRaw, artefactmeta_pwk.RootArtefactMetaSectionID, &limits)
+			if err != nil {
+				b.Fatal(err)
+			}
+			sinkInt = int(sec.Count())
+		}
+	})
+	b.Run("ArtefactMeta_OpenFull", func(b *testing.B) {
+		b.SetBytes(int64(len(artefactRaw)))
+		b.ReportAllocs()
+		for b.Loop() {
+			view, err := artefactmeta_pwk.OpenArtefactMeta(artefactRaw, &limits)
+			if err != nil {
+				b.Fatal(err)
+			}
+			sinkInt = view.VariantsLen()
+		}
+	})
+
+	b.Run("Bytecode_OpenHeader", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			header, err := bytecode_pwk.OpenCompiledFileSetHeader(bytecodeRaw, &limits)
+			if err != nil {
+				b.Fatal(err)
+			}
+			sinkHeader = header
+		}
+	})
+	b.Run("Bytecode_OpenSection", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			sec, err := bytecode_pwk.OpenCompiledFileSetSection(bytecodeRaw, bytecode_pwk.RootCompiledFileSetSectionID, &limits)
+			if err != nil {
+				b.Fatal(err)
+			}
+			sinkInt = int(sec.Count())
+		}
+	})
+	b.Run("Bytecode_OpenFull", func(b *testing.B) {
+		b.SetBytes(int64(len(bytecodeRaw)))
+		b.ReportAllocs()
+		for b.Loop() {
+			view, err := bytecode_pwk.OpenCompiledFileSet(bytecodeRaw, &limits)
+			if err != nil {
+				b.Fatal(err)
+			}
+			sinkInt = view.SourceFilesLen()
+		}
+	})
+
+	b.Run("SearchIndex_OpenHeader", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			header, err := searchindex_pwk.OpenSearchIndexHeader(searchRaw, &limits)
+			if err != nil {
+				b.Fatal(err)
+			}
+			sinkHeader = header
+		}
+	})
+	b.Run("SearchIndex_OpenSection", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			sec, err := searchindex_pwk.OpenSearchIndexSection(searchRaw, searchindex_pwk.RootSearchIndexSectionID, &limits)
+			if err != nil {
+				b.Fatal(err)
+			}
+			sinkInt = int(sec.Count())
+		}
+	})
+	b.Run("SearchIndex_OpenFull", func(b *testing.B) {
+		b.SetBytes(int64(len(searchRaw)))
+		b.ReportAllocs()
+		for b.Loop() {
+			view, err := searchindex_pwk.OpenSearchIndex(searchRaw, &limits)
+			if err != nil {
+				b.Fatal(err)
+			}
+			sinkInt = view.TermsLen()
+		}
+	})
+}
+
+// largeFrameSectionCounts lists how many sections each large-frame benchmark opens.
+var largeFrameSectionCounts = []int{1, 5, 50}
+
+// largeBytecodeFrames encodes the same large bytecode fixture twice.
+//
+// Takes b (*testing.B) which reports encoding and directory errors.
+//
+// Returns []byte which holds the frame without a checksum.
+// Returns []byte which holds the frame with a checksum.
+// Returns []uint16 which lists the section IDs in directory order.
+func largeBytecodeFrames(b *testing.B) ([]byte, []byte, []uint16) {
+	b.Helper()
+	fixture := buildLargeBytecodeFixture(96)
+	plain := mustEncode(b, bytecode_pwk.EncodeCompiledFileSet, fixture)
+	checksummed := mustEncode(b, bytecode_pwk.EncodeCompiledFileSet, fixture, wire.WithChecksum(true))
+	header, err := wire.ParseHeader(plain)
+	if err != nil {
+		b.Fatal(err)
+	}
+	identifiers := make([]uint16, 0, header.SectionCount)
+	for index := range int(header.SectionCount) {
+		descriptor, err := wire.ParseSectionDescriptor(plain[wire.HeaderSize+index*wire.SectionDescriptorSize:])
+		if err != nil {
+			b.Fatal(err)
+		}
+		identifiers = append(identifiers, descriptor.ID)
+	}
+	return plain, checksummed, identifiers
+}
+
+func BenchmarkLargeFrameOpenSection(b *testing.B) {
+	plain, checksummed, identifiers := largeBytecodeFrames(b)
+	limits := wire.DefaultVerifyLimits()
+	for _, frame := range []struct {
+		name   string
+		buffer []byte
+	}{{"crc=off", plain}, {"crc=on", checksummed}} {
+		for _, count := range largeFrameSectionCounts {
+			b.Run(fmt.Sprintf("%s/sections=%d", frame.name, count), func(b *testing.B) {
+				b.ReportAllocs()
+				for b.Loop() {
+					for index := range count {
+						section, err := bytecode_pwk.OpenCompiledFileSetSection(frame.buffer, identifiers[index%len(identifiers)], &limits)
+						if err != nil {
+							b.Fatal(err)
+						}
+						sinkInt += int(section.Count())
+					}
+				}
+			})
+		}
+	}
+}
+
+func BenchmarkOpenCloneTelemetry(b *testing.B) {
+	telemetryDTO := buildTelemetryFixture(64)
+	raw := mustEncode(b, telemetry_pwk.EncodeTelemetryBatch, telemetryDTO)
+	rawCRC := mustEncode(b, telemetry_pwk.EncodeTelemetryBatch, telemetryDTO, wire.WithChecksum(true))
+	compatibleLimits := wire.DefaultVerifyLimits()
+	strictCRC := wire.DefaultVerifyLimits(wire.WithStrictCanonical(), wire.WithRequireChecksum(true))
+
+	b.Run("Open_Compatible", func(b *testing.B) {
+		b.SetBytes(int64(len(raw)))
+		b.ReportAllocs()
+		for b.Loop() {
+			view, err := telemetry_pwk.OpenTelemetryBatch(raw, &compatibleLimits)
+			if err != nil {
+				b.Fatal(err)
+			}
+			sinkInt = view.LogsLen()
+		}
+	})
+
+	b.Run("OpenClone_Compatible", func(b *testing.B) {
+		b.SetBytes(int64(len(raw)))
+		b.ReportAllocs()
+		for b.Loop() {
+			view, err := telemetry_pwk.OpenTelemetryBatchClone(raw, &compatibleLimits)
+			if err != nil {
+				b.Fatal(err)
+			}
+			sinkInt = view.LogsLen()
+		}
+	})
+
+	b.Run("OpenClone_StrictCRC", func(b *testing.B) {
+		b.SetBytes(int64(len(rawCRC)))
+		b.ReportAllocs()
+		for b.Loop() {
+			view, err := telemetry_pwk.OpenTelemetryBatchClone(rawCRC, &strictCRC)
+			if err != nil {
+				b.Fatal(err)
+			}
+			sinkInt = view.LogsLen()
+		}
+	})
+}
+
+func BenchmarkReadWalkLookup(b *testing.B) {
+	limits := wire.DefaultVerifyLimits()
+
+	telemetryRaw := mustEncode(b, telemetry_pwk.EncodeTelemetryBatch, buildTelemetryFixture(64))
+	telemetryView, err := telemetry_pwk.OpenTelemetryBatch(telemetryRaw, &limits)
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	b.Run("Telemetry_WalkFieldBytes", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			var total int
+			for index := range telemetryView.LogsLen() {
+				entry := telemetryView.LogsAt(index)
+				total += len(entry.LevelBytes()) + len(entry.LoggerBytes()) + len(entry.MessageBytes()) + len(entry.TraceIDBytes())
+			}
+			sinkInt = total
+		}
+	})
+
+	b.Run("Telemetry_WalkFieldCopy", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			var total int
+			for index := range telemetryView.LogsLen() {
+				entry := telemetryView.LogsAt(index)
+				total += len(entry.Level()) + len(entry.Logger()) + len(entry.Message()) + len(entry.TraceID())
+			}
+			sinkInt = total
+		}
+	})
+
+	b.Run("Telemetry_WalkFieldPinned", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			var total int
+			for index := range telemetryView.LogsLen() {
+				entry := telemetryView.LogsAt(index)
+				total += len(entry.LevelPinned()) + len(entry.LoggerPinned()) + len(entry.MessagePinned()) + len(entry.TraceIDPinned())
+			}
+			sinkInt = total
+		}
+	})
+
+	b.Run("Telemetry_CloneStringSlab", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			sinkDetached = telemetryView.CloneStringSlab()
+		}
+	})
+
+	searchRaw := mustEncode(b, searchindex_pwk.EncodeSearchIndex, buildSearchIndexFixture(4096, 16))
+	searchView, err := searchindex_pwk.OpenSearchIndex(searchRaw, &limits)
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	b.Run("SearchIndex_Terms_AtIndex", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			var total uint64
+			count := searchView.TermsLen()
+			for index := range count {
+				term := searchView.TermsAt(index)
+				total += uint64(term.PostingsLen()) + uint64(len(term.TextBytes()))
+			}
+			sinkUint64 = total
+		}
+	})
+
+	b.Run("SearchIndex_Terms_IterSeq", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			var total uint64
+			for term := range searchView.Terms() {
+				total += uint64(term.PostingsLen()) + uint64(len(term.TextBytes()))
+			}
+			sinkUint64 = total
+		}
+	})
+
+	b.Run("SearchIndex_PostingHotLoop", func(b *testing.B) {
+		const totalPostings = 4096 * 16
+		b.SetBytes(totalPostings * 8)
+		b.ReportAllocs()
+		for b.Loop() {
+			var acc uint64
+			termCount := searchView.TermsLen()
+			for targetIndex := range termCount {
+				term := searchView.TermsAt(targetIndex)
+				payloadLength := term.PostingsLen()
+				for parentIndex := range payloadLength {
+					posting := term.PostingsAt(parentIndex)
+					acc += uint64(posting.DocumentID()) + uint64(posting.TermFrequency()) + uint64(posting.FieldID())
+				}
+			}
+			sinkUint64 = acc
+		}
+		elapsedSeconds := b.Elapsed().Seconds()
+		if elapsedSeconds > 0 {
+			b.ReportMetric((float64(b.N)*totalPostings)/elapsedSeconds/1e6, "Mrec/s")
+		}
+	})
+
+	b.Run("SearchIndex_FindTerms_Hit", func(b *testing.B) {
+		keys := make([]string, 64)
+		for index := range keys {
+			keys[index] = fmt.Sprintf("term_%06d", (index*63)%4096)
+		}
+		b.ReportAllocs()
+		var step int
+		for b.Loop() {
+			term, ok := searchView.FindTerms(keys[step&63])
+			sinkBool = ok
+			sinkUint64 = uint64(term.TextReference())
+			step++
+		}
+	})
+
+	b.Run("SearchIndex_FindTerms_Miss", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			_, ok := searchView.FindTerms("term_002713_absent")
+			sinkBool = ok
+		}
+	})
+
+	b.Run("SearchIndex_LowerBoundTerms", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			sinkInt = searchView.LowerBoundTerms("term_0027")
+		}
+	})
+
+	b.Run("SearchIndex_RandomAccess", func(b *testing.B) {
+		indices := make([]int, 1024)
+		for index := range indices {
+			indices[index] = (index * 7919) % 4096
+		}
+		b.ReportAllocs()
+		for b.Loop() {
+			var acc uint64
+			for _, index := range indices {
+				term := searchView.TermsAt(index)
+				acc += uint64(term.TextReference()) + uint64(term.PostingsLen())
+			}
+			sinkUint64 = acc
+		}
+	})
+
+	bytecodeRaw := mustEncode(b, bytecode_pwk.EncodeCompiledFileSet, buildBytecodeFixture())
+	bytecodeView, err := bytecode_pwk.OpenCompiledFileSet(bytecodeRaw, &limits)
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	b.Run("Bytecode_WalkTypeDescriptorDAG", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			var acc uint64
+			err := bytecodeView.WalkTypeDescriptor(func(index uint32, node bytecode_pwk.TypeDescriptorView) error {
+				acc += uint64(index) + uint64(node.Kind()) + uint64(len(node.NameBytes())) + uint64(node.ParamsLen())
+				return nil
+			})
+			if err != nil {
+				b.Fatal(err)
+			}
+			sinkUint64 = acc
+		}
+	})
+
+	astRaw := mustEncode(b, ast_pwk.EncodeTemplateAST, buildTemplateASTFixture())
+	astView, err := ast_pwk.OpenTemplateAST(astRaw, &limits)
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	b.Run("TemplateAST_WalkExpressionNodeDAG", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			var acc uint64
+			err := astView.WalkExpressionNode(func(index uint32, node ast_pwk.ExpressionNodeView) error {
+				acc += uint64(index) + uint64(node.PayloadTag()) + uint64(node.SourceLength())
+				return nil
+			})
+			if err != nil {
+				b.Fatal(err)
+			}
+			sinkUint64 = acc
+		}
+	})
+
+	replayRaw := mustEncode(b, replay_pwk.EncodeRunSnapshot, buildWorkflowReplayFixture())
+	replayView, err := replay_pwk.OpenRunSnapshot(replayRaw, &limits)
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	b.Run("WorkflowReplay_WalkBlobPayloads", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			var acc uint64
+			for index := range replayView.EventsLen() {
+				ev := replayView.EventsAt(index)
+				payload := ev.Payload()
+				if len(payload) > 0 {
+					acc += uint64(payload[0]) + uint64(len(payload))
+				}
+			}
+			if batch, ok := replayView.PendingBatch(); ok {
+				for index := range batch.EventsLen() {
+					ev := batch.EventsAt(index)
+					payload := ev.Payload()
+					if len(payload) > 0 {
+						acc += uint64(payload[0]) + uint64(len(payload))
+					}
+				}
+			}
+			sinkUint64 = acc
+		}
+	})
+}
+
+func BenchmarkFullDecode(b *testing.B) {
+	limits := wire.DefaultVerifyLimits()
+
+	bytecodeRaw := mustEncode(b, bytecode_pwk.EncodeCompiledFileSet, buildBytecodeFixture())
+	bytecodeView, err := bytecode_pwk.OpenCompiledFileSet(bytecodeRaw, &limits)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Run("Bytecode", func(b *testing.B) {
+		b.SetBytes(int64(len(bytecodeRaw)))
+		b.ReportAllocs()
+		for b.Loop() {
+			sinkAny = bytecodeView.Decode()
+		}
+	})
+
+	searchRaw := mustEncode(b, searchindex_pwk.EncodeSearchIndex, buildSearchIndexFixture(4096, 16))
+	searchView, err := searchindex_pwk.OpenSearchIndex(searchRaw, &limits)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Run("SearchIndex", func(b *testing.B) {
+		b.SetBytes(int64(len(searchRaw)))
+		b.ReportAllocs()
+		for b.Loop() {
+			sinkAny = searchView.Decode()
+		}
+	})
+
+	telemetryRaw := mustEncode(b, telemetry_pwk.EncodeTelemetryBatch, buildTelemetryFixture(64))
+	telemetryView, err := telemetry_pwk.OpenTelemetryBatch(telemetryRaw, &limits)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Run("Telemetry", func(b *testing.B) {
+		b.SetBytes(int64(len(telemetryRaw)))
+		b.ReportAllocs()
+		for b.Loop() {
+			sinkAny = telemetryView.Decode()
+		}
+	})
+	b.Run("Telemetry_DecodeInto_Pinned", func(b *testing.B) {
+		var decoder telemetry_pwk.TelemetryBatchDecoder
+		decoder.SetStrings(wire.PinStrings)
+		var destination telemetry_pwk.TelemetryBatch
+		b.SetBytes(int64(len(telemetryRaw)))
+		b.ReportAllocs()
+		for b.Loop() {
+			telemetryView.DecodeInto(&destination, &decoder)
+		}
+		sinkAny = destination.Seq
+	})
+
+	astRaw := mustEncode(b, ast_pwk.EncodeTemplateAST, buildTemplateASTFixture())
+	astView, err := ast_pwk.OpenTemplateAST(astRaw, &limits)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Run("TemplateAST", func(b *testing.B) {
+		b.SetBytes(int64(len(astRaw)))
+		b.ReportAllocs()
+		for b.Loop() {
+			sinkAny = astView.Decode()
+		}
+	})
+	b.Run("TemplateAST_DecodeInto_Pinned", func(b *testing.B) {
+		var decoder ast_pwk.TemplateASTDecoder
+		decoder.SetStrings(wire.PinStrings)
+		var destination ast_pwk.TemplateAST
+		b.SetBytes(int64(len(astRaw)))
+		b.ReportAllocs()
+		for b.Loop() {
+			astView.DecodeInto(&destination, &decoder)
+		}
+		sinkAny = len(destination.RootNodes)
+	})
+
+	typeDataRaw := mustEncode(b, typedata_pwk.EncodeTypeData, buildTypeDataFixture(8, 24))
+	typeDataView, err := typedata_pwk.OpenTypeData(typeDataRaw, &limits)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Run("TypeData", func(b *testing.B) {
+		b.SetBytes(int64(len(typeDataRaw)))
+		b.ReportAllocs()
+		for b.Loop() {
+			sinkAny = typeDataView.Decode()
+		}
+	})
+	b.Run("TypeData_DecodeInto_Pinned", func(b *testing.B) {
+		var decoder typedata_pwk.TypeDataDecoder
+		decoder.SetStrings(wire.PinStrings)
+		var destination typedata_pwk.TypeData
+		b.SetBytes(int64(len(typeDataRaw)))
+		b.ReportAllocs()
+		for b.Loop() {
+			typeDataView.DecodeInto(&destination, &decoder)
+		}
+		sinkAny = len(destination.Packages)
+	})
+
+	i18nRaw := mustEncode(b, i18n_pwk.EncodeI18nManifest, buildI18nFixture(4, 256))
+	i18nView, err := i18n_pwk.OpenI18nManifest(i18nRaw, &limits)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Run("I18n", func(b *testing.B) {
+		b.SetBytes(int64(len(i18nRaw)))
+		b.ReportAllocs()
+		for b.Loop() {
+			sinkAny = i18nView.Decode()
+		}
+	})
+	b.Run("I18n_DecodeInto_Pinned", func(b *testing.B) {
+		var decoder i18n_pwk.I18nManifestDecoder
+		decoder.SetStrings(wire.PinStrings)
+		var destination i18n_pwk.I18nManifest
+		b.SetBytes(int64(len(i18nRaw)))
+		b.ReportAllocs()
+		for b.Loop() {
+			i18nView.DecodeInto(&destination, &decoder)
+		}
+		sinkAny = len(destination.Locales)
+	})
+
+	replayRaw := mustEncode(b, replay_pwk.EncodeRunSnapshot, buildWorkflowReplayFixture())
+	replayView, err := replay_pwk.OpenRunSnapshot(replayRaw, &limits)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Run("WorkflowReplay", func(b *testing.B) {
+		b.SetBytes(int64(len(replayRaw)))
+		b.ReportAllocs()
+		for b.Loop() {
+			sinkAny = replayView.Decode()
+		}
+	})
+}

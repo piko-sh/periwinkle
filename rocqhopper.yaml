@@ -1,0 +1,86 @@
+# Copyright 2026 PolitePixels Limited
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# This project stands against fascism, authoritarianism, and all forms of
+# oppression. We built this to empower people, not to enable those who would
+# strip others of their rights and dignity.
+
+version: 1
+preset: default
+
+rules:
+  enable:
+    - release-unheld
+    - self-deadlock
+    - try-acquire-unchecked
+    - waitgroup-protocol
+    - once-reentry
+    - go/copylock
+    - go/contradictory-lock-order
+    - go/read-lock-write
+    - nil-dereference
+    - unchecked-null-result
+    - go/pool-value
+    - go/unbounded-size
+    - release-at-exit-in-loop
+    - go/process-not-waited
+    - go/stack-in-error
+    - go/perf-invariant-lookup
+    - go/perf-nested-scan
+    - go/perf-unsized-growth
+
+language:
+  goasm:
+    enabled: true
+  go:
+    configs:
+      - name: default
+        goos: linux
+        goarch: amd64
+      - name: safe
+        goos: linux
+        goarch: amd64
+        tags: [safe]
+      - name: linux-386
+        goos: linux
+        goarch: "386"
+      - name: linux-arm64
+        goos: linux
+        goarch: arm64
+    tests: false
+
+models:
+  - hack/rocqhopper/models
+
+proofs:
+  axioms: scoped
+  certify: true
+  limits:
+    jobs: 4
+    batch: 4
+    timeout: 120s
+    memory: 3GiB
+
+coverage:
+  critical:
+    - wire/...
+    - internal/schema/...
+    - internal/compatibility/...
+    - periwinkle.go
+    - diagnostics.go
+    - lineage.go
+    - options.go
+    - output.go
+    - output_links*.go
+    - internal/codegen/output.go

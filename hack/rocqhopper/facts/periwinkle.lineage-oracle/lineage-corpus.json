@@ -1,0 +1,25 @@
+{
+  "schema": "periwinkle-rh.lineage-corpus/1",
+  "reviewed": "63a30086738eb7826249cd3a7d501a945f532892",
+  "recorded_by": "periwinkle-rh record-facts",
+  "generated_sha256": "1897202e748de948e2e94c59352a54c4cd64b8b8b30b451b1baf21d99871166a",
+  "revisions": [
+    {
+      "fingerprint": "4690d06b38a9887f3570f96cc446a733",
+      "compatibility_id": 16365411128292697926,
+      "version": 1
+    },
+    {
+      "fingerprint": "14408d3c4b7e282e90924fd785824240",
+      "compatibility_id": 13345980541935320326,
+      "version": 2
+    },
+    {
+      "fingerprint": "17a1682e83d3971f69ab770b4fc07829",
+      "compatibility_id": 12548587516766458446,
+      "version": 3
+    }
+  ],
+  "generated_files": 5,
+  "negative_controls": 4
+}

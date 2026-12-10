@@ -1,0 +1,15 @@
+package treerev
+
+schema treerev
+
+@tree
+type Node record {
+	Label string
+	Kids map[string]Node
+	Next ?Node
+}
+
+@root
+type Doc record {
+	Tree ?Node
+}

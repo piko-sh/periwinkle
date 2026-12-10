@@ -1,0 +1,101 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1238 399" width="1238" height="399" role="img" aria-labelledby="title desc">
+<title id="title">Wire size</title>
+<desc id="desc">Bytes per message before and after Zstandard compression. Both rows share the same scale within each workload.</desc>
+<style>
+text {font: 14px "DejaVu Sans", Arial, sans-serif; fill: #25334c; font-variant-numeric: tabular-nums}
+.title {font-size: 27px; font-weight: 700; fill: #141d30}
+.heading {font-size: 15px; font-weight: 700; fill: #141d30}
+.subtitle {font-size: 15px; fill: #43546f}
+.tick {font-size: 12px; fill: #51617a; text-anchor: middle}
+.value {text-anchor: end}
+</style>
+<rect width="100%" height="100%" fill="#f5f7fc"/>
+<text class="title" x="24" y="39">Wire size</text>
+<text class="subtitle" x="24" y="67">Bytes per message before and after Zstandard compression. Both rows share the same scale within each workload.</text>
+<text class="heading" x="148" y="100">Sensor reading</text>
+<text class="heading" x="418" y="100">Repeated text</text>
+<text class="heading" x="688" y="100">Distinct text</text>
+<text class="heading" x="958" y="100">Attachment</text>
+<text class="heading" x="24" y="100">Raw</text>
+<text class="value" x="137" y="134">Periwinkle</text>
+<text class="value" x="137" y="161">Protobuf</text>
+<text class="value" x="137" y="188">FlatBuffers</text>
+<text class="value" x="137" y="215">Cap&#39;n Proto</text>
+<rect x="148" y="111" width="253" height="117" rx="5" fill="white"/>
+<rect x="159" y="122" width="150.18" height="14" rx="2" fill="#6546be"/>
+<text class="value" x="390" y="134">96</text>
+<rect x="159" y="149" width="39.11" height="14" rx="2" fill="#147487"/>
+<text class="value" x="390" y="161">25</text>
+<rect x="159" y="176" width="87.60" height="14" rx="2" fill="#a65512"/>
+<text class="value" x="390" y="188">56</text>
+<rect x="159" y="203" width="75.09" height="14" rx="2" fill="#526789"/>
+<text class="value" x="390" y="215">48</text>
+<rect x="418" y="111" width="253" height="117" rx="5" fill="white"/>
+<rect x="429" y="122" width="74.88" height="14" rx="2" fill="#6546be"/>
+<text class="value" x="660" y="134">6,328</text>
+<rect x="429" y="149" width="77.28" height="14" rx="2" fill="#147487"/>
+<text class="value" x="660" y="161">6,531</text>
+<rect x="429" y="176" width="87.00" height="14" rx="2" fill="#a65512"/>
+<text class="value" x="660" y="188">7,352</text>
+<rect x="429" y="203" width="158.00" height="14" rx="2" fill="#526789"/>
+<text class="value" x="660" y="215">13,352</text>
+<rect x="688" y="111" width="253" height="117" rx="5" fill="white"/>
+<rect x="699" y="122" width="116.48" height="14" rx="2" fill="#6546be"/>
+<text class="value" x="930" y="134">10,616</text>
+<rect x="699" y="149" width="71.66" height="14" rx="2" fill="#147487"/>
+<text class="value" x="930" y="161">6,531</text>
+<rect x="699" y="176" width="158.00" height="14" rx="2" fill="#a65512"/>
+<text class="value" x="930" y="188">14,400</text>
+<rect x="699" y="203" width="146.50" height="14" rx="2" fill="#526789"/>
+<text class="value" x="930" y="215">13,352</text>
+<rect x="958" y="111" width="253" height="117" rx="5" fill="white"/>
+<rect x="969" y="122" width="157.97" height="14" rx="2" fill="#6546be"/>
+<text class="value" x="1200" y="134">65,688</text>
+<rect x="969" y="149" width="157.68" height="14" rx="2" fill="#147487"/>
+<text class="value" x="1200" y="161">65,570</text>
+<rect x="969" y="176" width="157.79" height="14" rx="2" fill="#a65512"/>
+<text class="value" x="1200" y="188">65,616</text>
+<rect x="969" y="203" width="157.77" height="14" rx="2" fill="#526789"/>
+<text class="value" x="1200" y="215">65,608</text>
+<text class="heading" x="24" y="256">Zstandard</text>
+<text class="value" x="137" y="290">Periwinkle</text>
+<text class="value" x="137" y="317">Protobuf</text>
+<text class="value" x="137" y="344">FlatBuffers</text>
+<text class="value" x="137" y="371">Cap&#39;n Proto</text>
+<rect x="148" y="267" width="253" height="117" rx="5" fill="white"/>
+<rect x="159" y="278" width="158.00" height="14" rx="2" fill="#6546be"/>
+<text class="value" x="390" y="290">101</text>
+<rect x="159" y="305" width="59.45" height="14" rx="2" fill="#147487"/>
+<text class="value" x="390" y="317">38</text>
+<rect x="159" y="332" width="107.94" height="14" rx="2" fill="#a65512"/>
+<text class="value" x="390" y="344">69</text>
+<rect x="159" y="359" width="87.60" height="14" rx="2" fill="#526789"/>
+<text class="value" x="390" y="371">56</text>
+<rect x="418" y="267" width="253" height="117" rx="5" fill="white"/>
+<rect x="429" y="278" width="12.69" height="14" rx="2" fill="#6546be"/>
+<text class="value" x="660" y="290">1,072</text>
+<rect x="429" y="305" width="12.85" height="14" rx="2" fill="#147487"/>
+<text class="value" x="660" y="317">1,086</text>
+<rect x="429" y="332" width="36.98" height="14" rx="2" fill="#a65512"/>
+<text class="value" x="660" y="344">3,125</text>
+<rect x="429" y="359" width="29.04" height="14" rx="2" fill="#526789"/>
+<text class="value" x="660" y="371">2,454</text>
+<rect x="688" y="267" width="253" height="117" rx="5" fill="white"/>
+<rect x="699" y="278" width="41.01" height="14" rx="2" fill="#6546be"/>
+<text class="value" x="930" y="290">3,738</text>
+<rect x="699" y="305" width="22.57" height="14" rx="2" fill="#147487"/>
+<text class="value" x="930" y="317">2,057</text>
+<rect x="699" y="332" width="38.60" height="14" rx="2" fill="#a65512"/>
+<text class="value" x="930" y="344">3,518</text>
+<rect x="699" y="359" width="31.18" height="14" rx="2" fill="#526789"/>
+<text class="value" x="930" y="371">2,842</text>
+<rect x="958" y="267" width="253" height="117" rx="5" fill="white"/>
+<rect x="969" y="278" width="158.00" height="14" rx="2" fill="#6546be"/>
+<text class="value" x="1200" y="290">65,702</text>
+<rect x="969" y="305" width="157.72" height="14" rx="2" fill="#147487"/>
+<text class="value" x="1200" y="317">65,584</text>
+<rect x="969" y="332" width="157.83" height="14" rx="2" fill="#a65512"/>
+<text class="value" x="1200" y="344">65,630</text>
+<rect x="969" y="359" width="157.81" height="14" rx="2" fill="#526789"/>
+<text class="value" x="1200" y="371">65,622</text>
+</svg>

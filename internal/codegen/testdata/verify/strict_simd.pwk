@@ -1,0 +1,15 @@
+package strictsimd_pwk
+
+schema strictsimd
+
+type Entry record {
+	ID    uint64
+	Key   string
+	Label string
+	Code  uint32
+}
+
+@root
+type Batch record {
+	Entries []Entry
+}

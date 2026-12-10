@@ -1,0 +1,79 @@
+// Copyright 2026 PolitePixels Limited
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// This project stands against fascism, authoritarianism, and all forms of
+// oppression. We built this to empower people, not to enable those who would
+// strip others of their rights and dignity.
+
+package searchindex_pwk
+
+schema search_index
+
+type SearchMode enum uint8 {
+	Fast  = 0
+	Smart = 1
+}
+
+type Posting struct {
+	DocumentID    uint32
+	TermFrequency uint16
+	FieldID       uint8
+	Reserved      uint8
+}
+
+@sorted_by(Text)
+type Term record {
+	Text                     string
+	Original                 string
+	Phonetic                 string
+	Postings                 []Posting
+	InverseDocumentFrequency float32
+}
+
+type DocumentMetadata record {
+	DocumentID         uint32
+	FieldLength        uint32
+	FieldLengthsPacked uint32
+	Route              string
+}
+
+@sorted_by(Code)
+type PhoneticMapping record {
+	Code        string
+	TermIndices []uint32
+}
+
+type IndexParams record {
+	BM25K1           float32   = 1.2
+	BM25B            float32   = 0.75
+	MinTokenLength   uint16    = 2
+	MaxTokenLength   uint16    = 50
+	StopWordsEnabled bool      = true
+	FieldWeights     []float32
+}
+
+@root
+type SearchIndex record {
+	Mode               SearchMode
+	Terms              []Term
+	Documents          []DocumentMetadata
+	PhoneticMap        []PhoneticMapping
+	TotalDocuments     uint32
+	AverageFieldLength float32
+	VocabularySize     uint32
+	CollectionName     string
+	Language           string
+	Version            uint32
+	Params             ?IndexParams
+}

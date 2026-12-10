@@ -1,0 +1,175 @@
+package treeedges_pwk
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"testing"
+
+	"piko.sh/periwinkle/wire"
+)
+
+func describeBranch(builder *strings.Builder, branch Branch) {
+	switch value := branch.(type) {
+	case nil:
+		builder.WriteString("-")
+	case BranchNode:
+		describeNode(builder, value.Value)
+	case BranchLeaf:
+		fmt.Fprintf(builder, "leaf(%s)", value.Value.Name)
+	}
+}
+
+func describeNode(builder *strings.Builder, node *Node) {
+	if node == nil {
+		builder.WriteString("-")
+		return
+	}
+	fmt.Fprintf(builder, "node(%s kids[", node.Label)
+	for index := range node.Kids {
+		describeNode(builder, &node.Kids[index])
+	}
+	builder.WriteString("] alt[")
+	describeBranch(builder, node.Alt)
+	builder.WriteString("] alts[")
+	for _, branch := range node.Alts {
+		describeBranch(builder, branch)
+	}
+	builder.WriteString("] named[")
+	keys := make([]string, 0, len(node.Named))
+	for key := range node.Named {
+		keys = append(keys, key)
+	}
+	slices.Sort(keys)
+	for _, key := range keys {
+		value := node.Named[key]
+		builder.WriteString(key + "=")
+		describeNode(builder, &value)
+	}
+	builder.WriteString("] leaf[")
+	if node.Leaf != nil {
+		builder.WriteString(node.Leaf.Name)
+	}
+	builder.WriteString("])")
+}
+
+func describe(doc *Doc) string {
+	var builder strings.Builder
+	describeBranch(&builder, doc.Pick)
+	builder.WriteString(" picks[")
+	for _, branch := range doc.Picks {
+		describeBranch(&builder, branch)
+	}
+	builder.WriteString("] top[")
+	describeNode(&builder, doc.Top)
+	builder.WriteString("] nodes[")
+	for index := range doc.Nodes {
+		describeNode(&builder, &doc.Nodes[index])
+	}
+	builder.WriteString("] leaves[")
+	for _, leaf := range doc.Leaves {
+		builder.WriteString(leaf.Name + " ")
+	}
+	builder.WriteString("]")
+	return builder.String()
+}
+
+func treeNode(label string) BranchNode { return BranchNode{Value: &Node{Label: label}} }
+
+func treeEdgeCases() map[string]Doc {
+	return map[string]Doc{
+		"union arm outside the tree then a node slice": {Pick: treeNode("picked"), Nodes: []Node{{Label: "listed"}}},
+		"union slice outside the tree then a node slice": {Picks: []Branch{treeNode("p0"), BranchLeaf{Value: &Leaf{Name: "l"}}, treeNode("p1")}, Nodes: []Node{{Label: "listed"}}, Leaves: []Leaf{{Name: "root-leaf"}}},
+		"union arm inside the tree after kids": {Top: &Node{Label: "a", Kids: []Node{{Label: "k"}}, Alt: treeNode("b")}},
+		"union slice inside the tree after kids": {Top: &Node{Label: "a", Kids: []Node{{Label: "k0"}, {Label: "k1"}}, Alts: []Branch{treeNode("b0"), BranchLeaf{Value: &Leaf{Name: "in"}}, treeNode("b1")}}},
+		"map value inside the tree after kids": {Top: &Node{Label: "a", Kids: []Node{{Label: "k"}}, Named: map[string]Node{"y": {Label: "my"}, "x": {Label: "mx"}}}},
+		"every edge on several levels": {
+			Pick:  treeNode("outside"),
+			Picks: []Branch{treeNode("outside-0")},
+			Top: &Node{
+				Label: "root",
+				Kids:  []Node{{Label: "k0", Alt: treeNode("k0-alt"), Named: map[string]Node{"m": {Label: "k0-m", Kids: []Node{{Label: "deep"}}}}}, {Label: "k1", Leaf: &Leaf{Name: "k1-leaf"}}},
+				Alt:   treeNode("root-alt"),
+				Alts:  []Branch{treeNode("root-alts-0"), BranchLeaf{Value: &Leaf{Name: "root-alts-leaf"}}},
+				Named: map[string]Node{"b": {Label: "root-b", Alts: []Branch{treeNode("root-b-alts")}}, "a": {Label: "root-a"}},
+				Leaf:  &Leaf{Name: "root-leaf"},
+			},
+			Nodes:  []Node{{Label: "n0", Kids: []Node{{Label: "n0-k"}}, Alt: treeNode("n0-alt")}, {Label: "n1"}},
+			Leaves: []Leaf{{Name: "doc-leaf"}},
+		},
+	}
+}
+
+func TestTreeEdgesThroughUnionsAndMaps(t *testing.T) {
+	for name, doc := range treeEdgeCases() {
+		frame, err := EncodeDoc(nil, &doc)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		for _, limits := range []wire.VerifyLimits{wire.DefaultVerifyLimits(wire.WithStrictCanonical()), wire.DefaultVerifyLimits()} {
+			if diagnostic, err := VerifyDocDetailed(frame, &limits); err != nil {
+				t.Fatalf("%s: verification rejected the encoder's own frame: %v (%s)", name, err, diagnostic.Message)
+			}
+		}
+		strictLimits := wire.DefaultVerifyLimits(wire.WithStrictCanonical())
+		view, err := OpenDoc(frame, &strictLimits)
+		if err != nil {
+			t.Fatal(err)
+		}
+		decoded := view.Decode()
+		if got, want := describe(&decoded), describe(&doc); got != want {
+			t.Fatalf("%s: decoded\n%s\nwant\n%s", name, got, want)
+		}
+		again, err := EncodeDoc(nil, &decoded)
+		if err != nil || !bytes.Equal(again, frame) {
+			t.Fatalf("%s: re-encoding the decoded value gave a different frame: %v", name, err)
+		}
+	}
+}
+
+func deepChain(depth int) *Node {
+	root := &Node{Label: "0"}
+	current := root
+	for level := 1; level < depth; level++ {
+		current.Kids = []Node{{Label: fmt.Sprint(level)}}
+		current = &current.Kids[0]
+	}
+	return root
+}
+
+func TestEncodeLimitsRefuseFramesReadersReject(t *testing.T) {
+	doc := Doc{Top: deepChain(300)}
+	plain, err := EncodeDoc(nil, &doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := VerifyDoc(plain, nil); !errors.Is(err, wire.ErrLimitExceeded) {
+		t.Fatalf("default limits on a 300-level tree gave %v", err)
+	}
+	frame, err := EncodeDoc([]byte("prefix"), &doc, wire.WithEncodeLimits(wire.DefaultVerifyLimits()))
+	if !errors.Is(err, wire.ErrLimitExceeded) || frame != nil {
+		t.Fatalf("encoding past the readers' depth gave %d bytes and %v", len(frame), err)
+	}
+	deeper := wire.DefaultVerifyLimits(wire.WithMaxDepth(512), wire.WithStrictCanonical())
+	frame, err = EncodeDoc([]byte("prefix"), &doc, wire.WithEncodeLimits(deeper))
+	if err != nil || !bytes.Equal(frame, append([]byte("prefix"), plain...)) {
+		t.Fatalf("encoding within the readers' limits gave %v", err)
+	}
+	salt := []byte("salt")
+	sealed := wire.DefaultVerifyLimits(wire.WithMaxDepth(512), wire.WithStrictCanonical(), wire.WithRequireChecksum(true))
+	salted, err := EncodeDoc(nil, &doc, wire.WithFingerprintSalt(salt), wire.WithChecksum(true), wire.WithEncodeLimits(sealed))
+	if err != nil {
+		t.Fatalf("salted encode with limits: %v", err)
+	}
+	var encoder DocEncoder
+	identity := NewDocIdentity(salt)
+	withIdentity, err := encoder.EncodeWithIdentity(nil, &doc, identity, wire.ApplyEncodeOptions(wire.WithChecksum(true), wire.WithEncodeLimits(sealed)))
+	if err != nil || !bytes.Equal(withIdentity, salted) {
+		t.Fatalf("identity encode with limits: %v", err)
+	}
+	if _, err := encoder.EncodeWithIdentity(nil, &doc, identity, wire.ApplyEncodeOptions(wire.WithEncodeLimits(wire.DefaultVerifyLimits()))); !errors.Is(err, wire.ErrLimitExceeded) {
+		t.Fatalf("identity encode past the readers' depth gave %v", err)
+	}
+}

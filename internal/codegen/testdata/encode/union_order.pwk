@@ -1,0 +1,33 @@
+package unionorder_pwk
+
+schema unionorder
+
+type Leaf record {
+	Name string
+}
+
+@shared
+type Badge record {
+	Label string
+}
+
+type Choice union {
+	Leaf  Leaf   = 1
+	Text  string = 2
+	Badge Badge  = 3
+}
+
+type Holder record {
+	One    ?Choice
+	Many   []Choice
+	Leaves []Leaf
+	Badges []Badge
+}
+
+@root
+type Doc record {
+	Choices []Choice
+	Leaves  []Leaf
+	Holders []Holder
+	Badges  []Badge
+}

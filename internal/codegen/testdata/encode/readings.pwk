@@ -1,0 +1,13 @@
+package readings
+
+schema readings
+
+type Sample record {
+	ID    uint64
+	Count uint64
+}
+
+@root
+type Batch record {
+	Samples []Sample
+}

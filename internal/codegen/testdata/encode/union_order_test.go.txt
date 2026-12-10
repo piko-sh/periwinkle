@@ -1,0 +1,40 @@
+package unionorder_pwk
+
+import (
+	"bytes"
+	"reflect"
+	"testing"
+
+	"piko.sh/periwinkle/wire"
+)
+
+func leaf(name string) Choice { return ChoiceLeaf{Value: &Leaf{Name: name}} }
+
+func TestUnionSliceRecordsDecodeInPlace(t *testing.T) {
+	doc := Doc{
+		Choices: []Choice{leaf("choice-0"), ChoiceText{Value: "text"}, ChoiceBadge{Value: &Badge{Label: "other"}}, leaf("choice-1")},
+		Leaves:  []Leaf{{Name: "leaf-0"}, {Name: "leaf-1"}},
+		Holders: []Holder{
+			{One: leaf("one-0"), Many: []Choice{leaf("many-0"), ChoiceBadge{Value: &Badge{Label: "shared"}}}, Leaves: []Leaf{{Name: "holder-leaf-0"}}, Badges: []*Badge{{Label: "holder-badge-0"}}},
+			{One: leaf("one-1"), Many: []Choice{leaf("many-1"), leaf("many-2")}, Leaves: []Leaf{{Name: "holder-leaf-1"}}, Badges: []*Badge{{Label: "holder-badge-1"}}},
+		},
+		Badges: []*Badge{{Label: "root-badge"}},
+	}
+	frame, err := EncodeDoc(nil, &doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	strictLimits := wire.DefaultVerifyLimits(wire.WithStrictCanonical())
+	view, err := OpenDoc(frame, &strictLimits)
+	if err != nil {
+		t.Fatalf("strict verification rejected the encoder's own frame: %v", err)
+	}
+	decoded := view.Decode()
+	if !reflect.DeepEqual(decoded, doc) {
+		t.Fatalf("decoded %+v, want %+v", decoded, doc)
+	}
+	again, err := EncodeDoc(nil, &decoded)
+	if err != nil || !bytes.Equal(again, frame) {
+		t.Fatalf("re-encoding the decoded value gave a different frame: %v", err)
+	}
+}

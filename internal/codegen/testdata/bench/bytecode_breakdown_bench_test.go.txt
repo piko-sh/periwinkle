@@ -1,0 +1,144 @@
+// Copyright 2026 PolitePixels Limited
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package bytecode_pwk
+
+import (
+	"fmt"
+	"testing"
+
+	"piko.sh/periwinkle/wire"
+)
+
+var breakdownSink []byte
+
+func buildWhiteboxBytecodeFixture() *CompiledFileSet {
+	intType := &TypeDescriptor{Kind: TypeDescKindBasic, Name: "int64", PackagePath: "builtin", PackageName: "builtin", BasicKind: 2}
+	strType := &TypeDescriptor{Kind: TypeDescKindBasic, Name: "string", PackagePath: "builtin", PackageName: "builtin", BasicKind: 3}
+	types := make([]*TypeDescriptor, 0, 32)
+	types = append(types, intType, strType)
+	for index := range 15 {
+		pointer := &TypeDescriptor{Kind: TypeDescKindPointer, Name: fmt.Sprintf("*Rec%02d", index), PackagePath: "app/model", Element: intType}
+		function := &TypeDescriptor{Kind: TypeDescKindFunction, Name: fmt.Sprintf("fn_%02d", index), PackagePath: "app/handlers", Params: []*TypeDescriptor{pointer, strType}, Results: []*TypeDescriptor{intType}}
+		types = append(types, pointer, function)
+	}
+	makeFn := func(name string, index int, children []CompiledFunction) CompiledFunction {
+		body := make([]Instruction, 64)
+		for pos := range body {
+			body[pos] = Instruction{Opcode: uint8(pos & 0x3F), A: uint8(pos & 0x0F)}
+		}
+		consts := make([]string, 8)
+		for pos := range consts {
+			consts[pos] = fmt.Sprintf("const/%s/%02d", name, pos)
+		}
+		return CompiledFunction{
+			Name:                 name,
+			SourceFile:           fmt.Sprintf("app/file_%02d.go", index%8),
+			RuntimeName:          "app." + name,
+			Body:                 body,
+			StringConstants:      consts,
+			TypeTableDescriptors: types[:4],
+			Functions:            children,
+			MethodTable:          map[string]MethodTableValue{"Render": {FunctionIndex: uint16(index), SignatureShape: "()error"}},
+		}
+	}
+	leaves := make([]CompiledFunction, 18)
+	for index := range leaves {
+		leaves[index] = makeFn(fmt.Sprintf("leaf_%02d", index), index+7, nil)
+	}
+	mid := make([]CompiledFunction, 6)
+	for index := range mid {
+		mid[index] = makeFn(fmt.Sprintf("mid_%02d", index), index+1, leaves[index*3:(index+1)*3])
+	}
+	root := makeFn("main", 0, mid)
+	return &CompiledFileSet{
+		Root:        &root,
+		Entrypoints: map[string]uint16{"Home": 0, "Search": 1},
+		SourceFiles: []string{"app/file_00.go", "app/file_01.go"},
+	}
+}
+
+func BenchmarkBytecodeEncoderBreakdown(b *testing.B) {
+	dto := buildWhiteboxBytecodeFixture()
+	var encoder CompiledFileSetEncoder
+	rootStrRefs := newPlanReferences(encoder.pwkPlan)
+	buffer, err := encoder.Encode(nil, dto)
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	b.Run("ResetAndPlan", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			encoder.Reset()
+			if err := encoder.pwkPlan(dto, rootStrRefs); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+
+	b.Run("PlanAndFinaliseStrings", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			encoder.Reset()
+			if err := encoder.pwkPlan(dto, rootStrRefs); err != nil {
+				b.Fatal(err)
+			}
+			encoder.stringTable.Finalise()
+		}
+	})
+
+	b.Run("WriteFrame_NoCRC", func(b *testing.B) {
+		encoder.Reset()
+		if err := encoder.pwkPlan(dto, rootStrRefs); err != nil {
+			b.Fatal(err)
+		}
+		encoder.stringTable.Finalise()
+		b.SetBytes(int64(len(buffer)))
+		b.ReportAllocs()
+		for b.Loop() {
+			var frameErr error
+			buffer, frameErr = encoder.pwkWriteFrame(buffer[:0], dto, rootStrRefs, nil, wire.EncodeOptions{})
+			if frameErr != nil {
+				b.Fatal(frameErr)
+			}
+			breakdownSink = buffer
+		}
+	})
+
+	b.Run("WriteFrame_WithCRC", func(b *testing.B) {
+		encoder.Reset()
+		if err := encoder.pwkPlan(dto, rootStrRefs); err != nil {
+			b.Fatal(err)
+		}
+		encoder.stringTable.Finalise()
+		b.SetBytes(int64(len(buffer)))
+		b.ReportAllocs()
+		for b.Loop() {
+			var frameErr error
+			buffer, frameErr = encoder.pwkWriteFrame(buffer[:0], dto, rootStrRefs, nil, wire.EncodeOptions{Checksum: true})
+			if frameErr != nil {
+				b.Fatal(frameErr)
+			}
+			breakdownSink = buffer
+		}
+	})
+}
+
+// newPlanReferences creates the string reference array required by the encoder.
+//
+// Returns *Slots which holds the references shared by the plan and frame writer.
+func newPlanReferences[Root, Slots any](_ func(*Root, *Slots) error) *Slots {
+	return new(Slots)
+}

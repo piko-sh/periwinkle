@@ -1,0 +1,8 @@
+*.test
+/cmd/periwinkle/periwinkle
+/cmd/periwinkle-rh/periwinkle-rh
+/hack/rocqhopper/bin/
+/hack/rocqhopper/.tmp/
+/.rocqhopper/
+.lia.cache
+.nia.cache

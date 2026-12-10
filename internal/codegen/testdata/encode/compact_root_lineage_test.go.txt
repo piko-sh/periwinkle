@@ -1,0 +1,29 @@
+package compactnext
+
+import (
+	"errors"
+	"testing"
+
+	"piko.sh/periwinkle/wire"
+	"pwktestconsumer/compactprobe"
+)
+
+func TestCompactRootAcceptsCompatibleShorterEpoch(t *testing.T) {
+	frame, err := compactprobe.EncodeSample(nil, &compactprobe.Sample{ID: 42}, wire.WithCompactRoot(true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	compatible := wire.DefaultVerifyLimits()
+	view, err := OpenSample(frame, &compatible)
+	if err != nil || view.ID() != 42 || view.Scale() != 17 {
+		t.Fatalf("full view of shorter compact root: %v", err)
+	}
+	trusted, err := OpenSampleTrusted(frame)
+	if err != nil || trusted.ID() != 42 || trusted.Scale() != 17 {
+		t.Fatalf("trusted view of shorter compact root: %v", err)
+	}
+	strictCompact := wire.DefaultVerifyLimits(wire.WithStrictCompactRoot())
+	if err := VerifySample(frame, &strictCompact); !errors.Is(err, wire.ErrSchemaMismatch) {
+		t.Fatalf("strict verification of earlier compact revision: %v", err)
+	}
+}

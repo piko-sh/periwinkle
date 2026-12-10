@@ -1,0 +1,25 @@
+package sorted_pwk
+
+import (
+	"errors"
+	"testing"
+
+	"piko.sh/periwinkle/wire"
+)
+
+func TestSortedKeyRejectsInvalidUTF8(t *testing.T) {
+	replace := wire.WithInvalidUTF8(wire.UTF8Replace)
+	for _, items := range [][]Entry{{{Key: "a\xff"}}, {{Key: "a\xff"}, {Key: "a\xfe"}}, {{Key: "b"}, {Key: "\xc0"}}} {
+		if _, err := EncodeCatalogue(nil, &Catalogue{Items: items}, replace); !errors.Is(err, wire.ErrInvalidUTF8) { t.Fatalf("invalid sort key gave %v", err) }
+	}
+	input := &Catalogue{Name: "\xff", Items: []Entry{{Key: "b", Note: "\xfe"}, {Key: "a", Note: "ok"}}}
+	data, err := EncodeCatalogue(nil, input, replace)
+	if err != nil { t.Fatal(err) }
+	strictLimits := wire.DefaultVerifyLimits(wire.WithStrictCanonical())
+	view, err := OpenCatalogue(data, &strictLimits)
+	if err != nil { t.Fatal(err) }
+	decoded := view.Decode()
+	if decoded.Name != "\uFFFD" || len(decoded.Items) != 2 || decoded.Items[0].Key != "a" || decoded.Items[1].Note != "\uFFFD" { t.Fatalf("decoded %#v", decoded) }
+	limits := wire.DefaultVerifyLimits(wire.WithStrictCanonical(), wire.WithMaxSliceLength(1))
+	if _, err := VerifyCatalogueDetailed(data, &limits); !errors.Is(err, wire.ErrLimitExceeded) { t.Fatalf("sorted slice length limit gave %v", err) }
+}

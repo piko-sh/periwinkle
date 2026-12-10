@@ -1,0 +1,392 @@
+// Copyright 2026 PolitePixels Limited
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package roundtrip
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"math"
+	"math/rand/v2"
+	"reflect"
+	"strings"
+	"testing"
+
+	"piko.sh/periwinkle/wire"
+)
+
+type Config struct {
+	Variants []any
+
+	Optional map[string]bool
+
+	Shareable map[string]bool
+
+	Values int
+
+	Seed uint64
+}
+
+type Codec[T any] struct {
+	Encode func(destination []byte, root *T, options ...wire.EncodeOption) ([]byte, error)
+
+	Decode func(frame []byte, limits *wire.VerifyLimits) (T, error)
+
+	Reused func(destination []byte, root *T) ([]byte, error)
+}
+
+type generator struct {
+	random   *rand.Rand
+	config   *Config
+	pool     map[reflect.Type][]reflect.Value
+	maxDepth int
+	budget   int
+}
+
+func (g *generator) value(kind reflect.Type) reflect.Value {
+	value := reflect.New(kind).Elem()
+	g.fill(value, 0, false)
+	return value
+}
+
+func (g *generator) fill(value reflect.Value, depth int, optional bool) {
+	kind := value.Type()
+	if valid := value.Addr().MethodByName("Valid"); valid.IsValid() && kind.Kind() != reflect.Struct {
+		for range 20 {
+			g.fillScalar(value)
+			if valid.Call(nil)[0].Bool() {
+				return
+			}
+		}
+		value.SetZero()
+		return
+	}
+	switch kind.Kind() {
+	case reflect.Struct:
+		g.budget--
+		for index := range kind.NumField() {
+			if kind.Field(index).IsExported() {
+				g.fill(value.Field(index), depth+1, g.config.Optional[kind.Name()+"."+kind.Field(index).Name])
+			}
+		}
+	case reflect.Pointer:
+		if optional && (g.random.Float64() < 0.3+float64(depth)/float64(g.maxDepth*3) || depth > g.maxDepth*3 || g.budget <= 0) {
+			return
+		}
+		pool := g.pool[kind]
+		if len(pool) > 0 && g.config.Shareable[kind.Elem().Name()] && g.random.Float64() < 0.2 {
+			value.Set(pool[g.random.IntN(len(pool))])
+			return
+		}
+		pointer := reflect.New(kind.Elem())
+		g.fill(pointer.Elem(), depth+1, false)
+		value.Set(pointer)
+		g.pool[kind] = append(g.pool[kind], pointer)
+	case reflect.Slice:
+		if kind.Elem().Kind() == reflect.Uint8 {
+			raw := make([]byte, g.random.IntN(6))
+			for index := range raw {
+				raw[index] = byte(g.random.IntN(256))
+			}
+			value.SetBytes(raw)
+			return
+		}
+		if depth > g.maxDepth*3 {
+			return
+		}
+		count := g.count()
+		slice := reflect.MakeSlice(kind, count, count)
+		for index := range count {
+			g.fill(slice.Index(index), depth+1, false)
+		}
+		value.Set(slice)
+	case reflect.Map:
+		if depth > g.maxDepth*3 {
+			return
+		}
+		count := g.count()
+		entries := reflect.MakeMapWithSize(kind, count)
+		for range count {
+			key := reflect.New(kind.Key()).Elem()
+			g.fill(key, depth+1, false)
+			element := reflect.New(kind.Elem()).Elem()
+			g.fill(element, depth+1, false)
+			entries.SetMapIndex(key, element)
+		}
+		value.Set(entries)
+	case reflect.Interface:
+		variants := g.variants(kind)
+		if len(variants) == 0 || (optional && (g.budget <= 0 || g.random.IntN(5) == 0)) {
+			return
+		}
+		variant := reflect.New(variants[g.random.IntN(len(variants))]).Elem()
+		g.fill(variant, depth+1, false)
+		value.Set(variant)
+	default:
+		g.fillScalar(value)
+	}
+}
+
+func (g *generator) count() int {
+	if g.budget <= 0 || g.random.IntN(4) == 0 {
+		return 0
+	}
+	return g.random.IntN(4)
+}
+
+func (g *generator) variants(kind reflect.Type) []reflect.Type {
+	var variants []reflect.Type
+	for _, variant := range g.config.Variants {
+		variantType := reflect.TypeOf(variant)
+		if variantType.Implements(kind) {
+			variants = append(variants, variantType)
+		}
+	}
+	return variants
+}
+
+func (g *generator) fillScalar(value reflect.Value) {
+	switch value.Kind() {
+	case reflect.Bool:
+		value.SetBool(g.random.IntN(2) == 0)
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		value.SetInt(int64(g.random.IntN(200)) - 100)
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		value.SetUint(uint64(g.random.IntN(200)))
+	case reflect.Float32, reflect.Float64:
+		value.SetFloat(g.random.NormFloat64())
+	case reflect.String:
+		value.SetString(strings.Repeat(string(rune('a'+g.random.IntN(4))), g.random.IntN(4)))
+	default:
+		panic("unhandled kind " + value.Kind().String())
+	}
+}
+
+func Run[T any](t *testing.T, config Config, codec Codec[T]) {
+	t.Helper()
+	cycles := 0
+	for index := range config.Values {
+		seed := config.Seed + uint64(index)
+		value := newGenerator(seed, &config).value(reflect.TypeFor[T]()).Interface().(T)
+		warm := newGenerator(seed+1_000_003, &config).value(reflect.TypeFor[T]()).Interface().(T)
+		_, _ = codec.Reused(nil, &warm)
+		if err := check(&value, seed, codec); err != nil {
+			if errors.Is(err, wire.ErrCycleOrDAGBomb) && len(config.Shareable) > 0 {
+				cycles++
+				continue
+			}
+			t.Fatalf("value %d: %v", seed, err)
+		}
+	}
+	if cycles == config.Values && config.Values > 4 {
+		t.Fatalf("every value was a cycle")
+	}
+}
+
+func Cross[A, B any](t *testing.T, config Config, writer Codec[A], reader Codec[B], ignore map[string]bool) {
+	t.Helper()
+	compatible := wire.DefaultVerifyLimits()
+	for index := range config.Values {
+		seed := config.Seed + uint64(index)
+		value := newGenerator(seed, &config).value(reflect.TypeFor[A]()).Interface().(A)
+		frame, err := writer.Encode(nil, &value)
+		if err != nil {
+			if errors.Is(err, wire.ErrCycleOrDAGBomb) && len(config.Shareable) > 0 {
+				continue
+			}
+			t.Fatalf("value %d: encode: %v", seed, err)
+		}
+		read, err := reader.Decode(frame, &compatible)
+		if err != nil {
+			t.Fatalf("value %d: the other revision rejects the frame: %v", seed, err)
+		}
+		again, err := reader.Encode(nil, &read)
+		if err != nil {
+			t.Fatalf("value %d: the other revision cannot encode what it read: %v", seed, err)
+		}
+		back, err := writer.Decode(again, &compatible)
+		if err != nil {
+			t.Fatalf("value %d: the frame the other revision wrote is rejected: %v", seed, err)
+		}
+		if err := equal(reflect.ValueOf(&value).Elem(), reflect.ValueOf(&back).Elem(), "root", ignore); err != nil {
+			t.Fatalf("value %d: the value changed through the other revision: %v", seed, err)
+		}
+	}
+}
+
+func check[T any](value *T, seed uint64, codec Codec[T]) error {
+	frame, err := codec.Encode(nil, value)
+	if err != nil {
+		return fmt.Errorf("encode: %w", err)
+	}
+	strictLimits := wire.DefaultVerifyLimits(wire.WithStrictCanonical())
+	strict, err := codec.Decode(frame, &strictLimits)
+	if err != nil {
+		return fmt.Errorf("strict verification of a fresh frame failed: %w", err)
+	}
+	if err := equal(reflect.ValueOf(value).Elem(), reflect.ValueOf(&strict).Elem(), "root", nil); err != nil {
+		return fmt.Errorf("strict decode differs: %w", err)
+	}
+	compatibleLimits := wire.DefaultVerifyLimits()
+	compatible, err := codec.Decode(frame, &compatibleLimits)
+	if err != nil {
+		return fmt.Errorf("compatible verification of a fresh frame failed: %w", err)
+	}
+	if err := equal(reflect.ValueOf(value).Elem(), reflect.ValueOf(&compatible).Elem(), "root", nil); err != nil {
+		return fmt.Errorf("compatible decode differs: %w", err)
+	}
+	again, err := codec.Encode(nil, &strict)
+	if err != nil || !bytes.Equal(frame, again) {
+		return fmt.Errorf("re-encoding the decoded value differs: %w", err)
+	}
+	random := rand.New(rand.NewPCG(seed, 7))
+	clone := cloneValue(reflect.ValueOf(value).Elem(), random, map[uintptr]reflect.Value{}).Interface().(T)
+	cloned, err := codec.Encode(nil, &clone)
+	if err != nil || !bytes.Equal(frame, cloned) {
+		return fmt.Errorf("a copy with maps filled in another order encodes differently: %w", err)
+	}
+	reused, err := codec.Reused(nil, value)
+	if err != nil || !bytes.Equal(frame, reused) {
+		return fmt.Errorf("a reused encoder encodes differently: %w", err)
+	}
+	return nil
+}
+
+func newGenerator(seed uint64, config *Config) *generator {
+	return &generator{
+		random:   rand.New(rand.NewPCG(seed, seed^0x9e3779b97f4a7c15)),
+		config:   config,
+		pool:     map[reflect.Type][]reflect.Value{},
+		maxDepth: 5,
+		budget:   300,
+	}
+}
+
+func equal(original, decoded reflect.Value, path string, ignore map[string]bool) error {
+	if original.Kind() != decoded.Kind() {
+		return fmt.Errorf("%s: kind %v and %v", path, original.Kind(), decoded.Kind())
+	}
+	switch original.Kind() {
+	case reflect.Struct:
+		for index := range original.NumField() {
+			field := original.Type().Field(index)
+			if !field.IsExported() || ignore[original.Type().Name()+"."+field.Name] {
+				continue
+			}
+			if err := equal(original.Field(index), decoded.Field(index), path+"."+field.Name, ignore); err != nil {
+				return err
+			}
+		}
+	case reflect.Pointer, reflect.Interface:
+		if original.IsNil() || decoded.IsNil() {
+			if original.IsNil() != decoded.IsNil() {
+				return fmt.Errorf("%s: nil %v and %v", path, original.IsNil(), decoded.IsNil())
+			}
+			return nil
+		}
+		if original.Kind() == reflect.Interface && original.Elem().Type() != decoded.Elem().Type() {
+			return fmt.Errorf("%s: variant %v and %v", path, original.Elem().Type(), decoded.Elem().Type())
+		}
+		return equal(original.Elem(), decoded.Elem(), path+"*", ignore)
+	case reflect.Slice, reflect.Array:
+		if original.Kind() == reflect.Slice && original.Type().Elem().Kind() == reflect.Uint8 {
+			if !bytes.Equal(original.Bytes(), decoded.Bytes()) {
+				return fmt.Errorf("%s: bytes %x and %x", path, original.Bytes(), decoded.Bytes())
+			}
+			return nil
+		}
+		if original.Len() != decoded.Len() {
+			return fmt.Errorf("%s: length %d and %d", path, original.Len(), decoded.Len())
+		}
+		for index := range original.Len() {
+			if err := equal(original.Index(index), decoded.Index(index), fmt.Sprintf("%s[%d]", path, index), ignore); err != nil {
+				return err
+			}
+		}
+	case reflect.Map:
+		if original.Len() != decoded.Len() {
+			return fmt.Errorf("%s: map length %d and %d", path, original.Len(), decoded.Len())
+		}
+		entries := original.MapRange()
+		for entries.Next() {
+			element := decoded.MapIndex(entries.Key())
+			if !element.IsValid() {
+				return fmt.Errorf("%s: missing key %q", path, entries.Key())
+			}
+			if err := equal(entries.Value(), element, fmt.Sprintf("%s[%q]", path, entries.Key()), ignore); err != nil {
+				return err
+			}
+		}
+	case reflect.Float32, reflect.Float64:
+		if original.Float() != decoded.Float() && !(math.IsNaN(original.Float()) && math.IsNaN(decoded.Float())) {
+			return fmt.Errorf("%s: %v and %v", path, original.Float(), decoded.Float())
+		}
+	default:
+		if !original.Equal(decoded) {
+			return fmt.Errorf("%s: %v and %v", path, original, decoded)
+		}
+	}
+	return nil
+}
+
+func cloneValue(value reflect.Value, random *rand.Rand, seen map[uintptr]reflect.Value) reflect.Value {
+	output := reflect.New(value.Type()).Elem()
+	switch value.Kind() {
+	case reflect.Struct:
+		for index := range value.NumField() {
+			if value.Type().Field(index).IsExported() {
+				output.Field(index).Set(cloneValue(value.Field(index), random, seen))
+			}
+		}
+	case reflect.Pointer:
+		if value.IsNil() {
+			return output
+		}
+		if copied, ok := seen[value.Pointer()]; ok {
+			return copied
+		}
+		pointer := reflect.New(value.Type().Elem())
+		seen[value.Pointer()] = pointer
+		pointer.Elem().Set(cloneValue(value.Elem(), random, seen))
+		output.Set(pointer)
+	case reflect.Interface:
+		if !value.IsNil() {
+			output.Set(cloneValue(value.Elem(), random, seen))
+		}
+	case reflect.Slice:
+		if value.IsNil() {
+			return output
+		}
+		slice := reflect.MakeSlice(value.Type(), value.Len(), value.Len()+random.IntN(3))
+		for index := range value.Len() {
+			slice.Index(index).Set(cloneValue(value.Index(index), random, seen))
+		}
+		output.Set(slice)
+	case reflect.Map:
+		if value.IsNil() {
+			return output
+		}
+		keys := value.MapKeys()
+		random.Shuffle(len(keys), func(left, right int) { keys[left], keys[right] = keys[right], keys[left] })
+		entries := reflect.MakeMapWithSize(value.Type(), random.IntN(len(keys)+1))
+		for _, key := range keys {
+			entries.SetMapIndex(key, cloneValue(value.MapIndex(key), random, seen))
+		}
+		output.Set(entries)
+	default:
+		output.Set(value)
+	}
+	return output
+}

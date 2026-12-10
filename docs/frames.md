@@ -1,0 +1,25 @@
+# Working with frames
+
+Find the current pages for this topic below. See the [documentation index](index.md) for the full collection.
+
+- [Frame APIs](reference/frame-apis.md)
+- <a name="compact-roots"></a>[Compact roots](reference/pwk1.md#compact-roots)
+- <a name="short-headers"></a>[Short headers](reference/pwk1.md#short-headers)
+- <a name="batching-small-messages"></a>[Batching small messages](how-to/batch-readings.md)
+- <a name="choosing-a-batch-layout"></a>[Choosing a batch layout](explanation/wire-layout.md#batch-layout)
+- <a name="ownership"></a>[Ownership](reference/frame-apis.md#ownership)
+- <a name="sharing-views-between-goroutines"></a>[Sharing views between goroutines](reference/frame-apis.md#sharing-views-between-goroutines)
+- <a name="lookups-without-allocating"></a>[Lookups without allocating](reference/frame-apis.md#lookups-without-allocating)
+- <a name="memory-mapped-frames"></a>[Memory-mapped frames](how-to/retain-frame-data.md#memory-mapped-frames)
+- <a name="partial-views"></a>[Partial views](reference/frame-apis.md#partial-views)
+- <a name="reading-a-verified-root"></a>[Reading a verified root](reference/frame-apis.md#reading-a-verified-root)
+- <a name="decoding"></a>[Decoding](reference/frame-apis.md#decoding)
+- <a name="building-values-without-allocating"></a>[Building values without allocating](how-to/reuse-buffers.md#build-into-reusable-storage)
+- <a name="verification"></a>[Verification](reference/frame-apis.md#verification)
+- <a name="several-roots"></a>[Several roots](how-to/dispatch-roots.md)
+- <a name="content-digests"></a>[Content digests](explanation/logical-digests.md)
+- <a name="zstandard-compression"></a>[Zstandard compression](how-to/compress-frames.md)
+- <a name="shuffled-batches"></a>[Shuffled batches](how-to/compress-frames.md#shuffled-batches)
+- <a name="buffer-reuse"></a>[Buffer reuse](how-to/reuse-buffers.md)
+- <a name="json-inspection"></a>[JSON inspection](how-to/inspect-a-frame.md#json-inspection)
+- <a name="choosing-what-to-generate"></a>[Choosing what to generate](how-to/choose-generated-apis.md)

@@ -1,0 +1,33 @@
+package cmp
+
+schema cmp
+
+type Kid record {
+	X uint32
+	B []byte
+}
+
+@tree
+type Node record {
+	Value    uint32
+	Children []Node
+}
+
+@dag
+type Step record {
+	Value uint32
+	Next  ?Step
+}
+
+@root
+type Root record {
+	A     uint32
+	Kid   ?Kid
+	Kids  []Kid
+	Must  Kid
+	Blob  []byte
+	Old   []byte
+	Vec   []uint32
+	Head  ?Node
+	First ?Step
+}

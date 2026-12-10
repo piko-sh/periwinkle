@@ -1,0 +1,85 @@
+package nodes
+
+import (
+	"errors"
+	"runtime/debug"
+	"testing"
+
+	"piko.sh/periwinkle/wire"
+)
+
+const (
+	deepChainLength = 20_000
+	verifyStackLimit = 256 << 10
+)
+
+func verifyOnFreshStack(data []byte, limits *wire.VerifyLimits) error {
+	result := make(chan error, 1)
+	go func() { result <- VerifyNode(data, limits) }()
+	return <-result
+}
+
+func TestNodeDepthConstantStack(t *testing.T) {
+	chain := make([]Node, deepChainLength)
+	for index := range deepChainLength - 1 { chain[index].Next = &chain[index+1] }
+	data, err := EncodeNode(nil, &chain[0])
+	if err != nil { t.Fatal(err) }
+	deep := wire.DefaultVerifyLimits(wire.WithStrictCanonical(), wire.WithMaxDepth(deepChainLength))
+	shallow := wire.DefaultVerifyLimits(wire.WithStrictCanonical(), wire.WithMaxDepth(deepChainLength-1))
+	previous := debug.SetMaxStack(verifyStackLimit)
+	defer debug.SetMaxStack(previous)
+	if err := verifyOnFreshStack(data, &deep); err != nil { t.Fatalf("depth %d gave %v", deepChainLength, err) }
+	if err := verifyOnFreshStack(data, &shallow); !errors.Is(err, wire.ErrLimitExceeded) { t.Fatalf("depth limit %d gave %v", deepChainLength-1, err) }
+}
+
+func decodeOnFreshStack(view NodeView, decoder *NodeDecoder) Node {
+	result := make(chan Node, 1)
+	go func() {
+		var output Node
+		if decoder == nil {
+			output = view.Decode()
+		} else {
+			view.DecodeInto(&output, decoder)
+		}
+		result <- output
+	}()
+	return <-result
+}
+
+func TestNodeDecodeConstantStack(t *testing.T) {
+	chain := make([]Node, deepChainLength)
+	for index := range deepChainLength - 1 {
+		chain[index].Number = uint32(index)
+		chain[index].Next = &chain[index+1]
+	}
+	chain[deepChainLength-1].Number = deepChainLength - 1
+	data, err := EncodeNode(nil, &chain[0])
+	if err != nil { t.Fatal(err) }
+	deepLimits := wire.DefaultVerifyLimits(wire.WithStrictCanonical(), wire.WithMaxDepth(deepChainLength))
+	view, err := OpenNode(data, &deepLimits)
+	if err != nil { t.Fatal(err) }
+	previous := debug.SetMaxStack(verifyStackLimit)
+	defer debug.SetMaxStack(previous)
+	var decoder NodeDecoder
+	for _, candidate := range []*NodeDecoder{nil, &decoder, &decoder} {
+		decoded := decodeOnFreshStack(view, candidate)
+		length := 0
+		for node := &decoded; node != nil; node = node.Next {
+			if node.Number != uint32(length) { t.Fatalf("node %d decoded as %d", length, node.Number) }
+			length++
+		}
+		if length != deepChainLength { t.Fatalf("decoded chain length %d, want %d", length, deepChainLength) }
+	}
+}
+
+func TestNode(t *testing.T) {
+	encoded, err := EncodeNode(nil, &Node{Number: 1, Next: &Node{Number: 2}})
+	if err != nil { t.Fatal(err) }
+	strictLimits := wire.DefaultVerifyLimits(wire.WithStrictCanonical())
+	view, err := OpenNode(encoded, &strictLimits)
+	if err != nil { t.Fatal(err) }
+	child, ok := view.Next()
+	if !ok || child.RecordIndex() != 1 || child.Number() != 2 { t.Fatal("missing child") }
+	if decoded := view.Decode(); decoded.Next == nil || decoded.Next.Number != 2 { t.Fatal("decode failed") }
+	if _, err := view.MarshalJSON(); err != nil { t.Fatal(err) }
+}

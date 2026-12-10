@@ -1,0 +1,28 @@
+package labels
+
+schema labels
+
+type Pair record {
+	Key   string
+	Value string
+}
+
+type Label record {
+	Text string
+}
+
+@root
+type Catalogue record {
+	Name   string
+	Pairs  []Pair
+	Labels []Label
+}
+
+type Word record {
+	Text string
+}
+
+@root
+type List record {
+	Words []Word
+}

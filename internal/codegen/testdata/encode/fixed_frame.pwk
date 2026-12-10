@@ -1,0 +1,27 @@
+package fixedframe
+
+schema fixedframe
+
+type Mode enum uint8 {
+	OFF = 0
+	ON  = 1
+}
+
+type Point struct {
+	X int32
+	Y int32
+}
+
+@root
+type Sample record {
+	ID     uint64
+	Mode   Mode
+	Score  ?uint32
+	Points [2]Point
+}
+
+@root
+type Other record {
+	Label string
+	Body  []byte
+}

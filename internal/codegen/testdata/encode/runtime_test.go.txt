@@ -1,0 +1,300 @@
+package runtime_pwk
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"math"
+	"reflect"
+	"strings"
+	"testing"
+
+	"piko.sh/periwinkle/wire"
+)
+
+func TestLengthLimits(t *testing.T) {
+	input := &Frame{
+		Label: "abcd",
+		Data: []byte{1, 2, 3},
+		Rows: [][3]uint16{{1}, {2}},
+		Tags: map[string][]string{"x": {"a", "b"}, "y": nil, "z": {"c"}},
+		Starts: []Link{LinkText{Value: "d"}},
+	}
+	data, err := EncodeFrame(nil, input)
+	if err != nil { t.Fatal(err) }
+	for _, base := range [][]wire.VerifyOption{nil, {wire.WithStrictCanonical()}} {
+		check := func(option wire.VerifyOption, fails bool) {
+			t.Helper()
+			limits := wire.DefaultVerifyLimits(append([]wire.VerifyOption{option}, base...)...)
+			diagnostic, err := VerifyFrameDetailed(data, &limits)
+			if fails && !errors.Is(err, wire.ErrLimitExceeded) { t.Fatalf("expected ErrLimitExceeded, got %v (%+v)", err, diagnostic) }
+			if !fails && err != nil { t.Fatalf("expected success, got %v (%+v)", err, diagnostic) }
+			if _, err := OpenFrame(data, &limits); fails != (err != nil) { t.Fatalf("OpenFrame disagreed with VerifyFrame: %v", err) }
+		}
+		check(wire.WithMaxStringBytes(4), false)
+		check(wire.WithMaxStringBytes(3), true)
+		check(wire.WithMaxBlobBytes(3), false)
+		check(wire.WithMaxBlobBytes(2), true)
+		check(wire.WithMaxSliceLength(3), false)
+		check(wire.WithMaxSliceLength(2), true)
+		check(wire.WithMaxSliceLength(0), false)
+	}
+}
+
+func TestInvalidUTF8Replace(t *testing.T) {
+	replace := wire.EncodeOptions{InvalidUTF8: wire.UTF8Replace}
+	input := &Frame{
+		Label: "a\xffb",
+		Tags: map[string][]string{"k": {"\xfe", "ok\xc3"}},
+		Aliases: map[string]string{"a": "\xff", "b": "fine"},
+		Starts: []Link{LinkText{Value: "\xc0\x80"}},
+	}
+	var encoder FrameEncoder
+	if _, err := encoder.Encode(nil, input); !errors.Is(err, wire.ErrInvalidUTF8) { t.Fatalf("UTF8Reject gave %v", err) }
+	data, err := encoder.EncodeWithOptions(nil, input, replace)
+	if err != nil { t.Fatal(err) }
+	viaOption, err := EncodeFrame(nil, input, wire.WithChecksum(false), wire.WithInvalidUTF8(wire.UTF8Replace))
+	if err != nil || !bytes.Equal(viaOption, data) { t.Fatalf("WithInvalidUTF8 differs: %v", err) }
+	strictLimits := wire.DefaultVerifyLimits(wire.WithStrictCanonical())
+	view, err := OpenFrame(data, &strictLimits)
+	if err != nil { t.Fatal(err) }
+	clean := func(value string) string { return strings.ToValidUTF8(value, "\uFFFD") }
+	expected := Frame{
+		Label: clean(input.Label),
+		Tags: map[string][]string{"k": {clean("\xfe"), clean("ok\xc3")}},
+		Aliases: map[string]string{"a": clean("\xff"), "b": "fine"},
+		Starts: []Link{LinkText{Value: clean("\xc0\x80")}},
+	}
+	if decoded := view.Decode(); !reflect.DeepEqual(decoded, expected) { t.Fatalf("decoded %#v", decoded) }
+	for _, keyed := range []*Frame{
+		{Pairs: map[string][2]uint16{"a\xc3": {}}},
+		{Tags: map[string][]string{"\xff": {"x"}}},
+		{Aliases: map[string]string{"\xfe": "x"}},
+	} {
+		if _, err := encoder.EncodeWithOptions(nil, keyed, replace); !errors.Is(err, wire.ErrInvalidUTF8) { t.Fatalf("invalid map key gave %v", err) }
+	}
+	valid := &Frame{Label: "valid", Tags: map[string][]string{"x": {"y", "z"}}, Aliases: map[string]string{"a": "b"}}
+	destination := make([]byte, 0, 1<<12)
+	if allocs := testing.AllocsPerRun(10, func() {
+		if _, err := encoder.EncodeWithOptions(destination[:0], valid, replace); err != nil { t.Fatal(err) }
+	}); allocs != 0 { t.Fatalf("UTF8Replace allocated %v times for valid strings", allocs) }
+}
+
+func TestFrameGrowth(t *testing.T) {
+	input := &Frame{
+		Label: "abc",
+		Data: []byte{0xf1},
+		Tile: Tile{Colours: [2][3]uint16{{1, 2, 3}, {4, 5, 6}}},
+		Cells: [2][2]uint32{{7, 8}, {9, 10}},
+		Rows: [][3]uint16{{11, 12, 13}, {14, 15, 16}},
+		Pairs: map[string][2]uint16{"x": {17, 18}},
+		Tags: map[string][]string{"x":{"a", "é"},"y":nil},
+		Codes: map[string]*uint32{"a":new(uint32(1)), "b":nil},
+		Aliases: map[string]string{"a":"", "b":"b"},
+	}
+	expected, err := EncodeFrame(nil, input)
+	if err != nil { t.Fatal(err) }
+	for _, capacity := range []int{len(expected)-1, len(expected), len(expected)+1} {
+		prefix := bytes.Repeat([]byte{0xab}, capacity+1)[:1]
+		actual, err := EncodeFrame(prefix, input)
+		if err != nil || actual[0] != 0xab || !bytes.Equal(actual[1:], expected) {
+			t.Fatalf("capacity %d gave different frame bytes or an error %v", capacity, err)
+		}
+	}
+	strict := wire.DefaultVerifyLimits(wire.WithStrictCanonical())
+	view, err := OpenFrame(expected, &strict)
+	if err != nil { t.Fatal(err) }
+	if decoded := view.Decode(); !reflect.DeepEqual(decoded, *input) { t.Fatalf("decoded %#v", decoded) }
+	if view.StringBytes(^uint32(0)) != nil || view.BlobBytes(^uint32(0)) != nil { t.Fatal("invalid slab reference") }
+	if raw := view.LabelBytes(); cap(raw) != len(raw) { t.Fatal("uncapped string") }
+	if raw := view.Data(); cap(raw) != len(raw) { t.Fatal("uncapped blob") }
+	encoded, err := view.MarshalJSON()
+	if err != nil || !json.Valid(encoded) { t.Fatalf("JSON %s, error %v", encoded, err) }
+	if _, err := view.AppendJSON([]byte("a"), len(encoded)); !errors.Is(err, wire.ErrLimitExceeded) { t.Fatal(err) }
+	if _, err := view.AppendJSON([]byte("a"), len(encoded)+1); err != nil { t.Fatal(err) }
+	expected[16] ^= 1
+	if _, err := OpenFrameSection(expected, RootFrameSectionID, &strict); !errors.Is(err,wire.ErrSchemaMismatch) { t.Fatal(err) }
+}
+
+func TestBlobSlabReuse(t *testing.T) {
+	var encoder FrameEncoder
+	data := bytes.Repeat([]byte{0x6b}, 65537)
+	storage := bytes.Repeat([]byte{0xab}, len(data)+4096)
+	prefix := bytes.Clone(storage[:5])
+	options := wire.WithChecksum(true)
+	for _, size := range []int{65537, 0, 1, 7, 8, 9, 65536, 3, 0} {
+		input := &Frame{Label: "payload", Data: data[:size]}
+		if size%2 != 0 {
+			input.Parts = [][]byte{{1, 2}, nil, {3, 4, 5}}
+		}
+		expected, err := EncodeFrame(nil, input, options)
+		if err != nil { t.Fatal(err) }
+		result, err := encoder.Encode(storage[:len(prefix)], input, options)
+		if err != nil { t.Fatal(err) }
+		if &result[0] != &storage[0] || !bytes.Equal(prefix, result[:len(prefix)]) {
+			t.Fatalf("encoder replaced the buffer or changed the prefix for %d bytes", size)
+		}
+		if !bytes.Equal(result[len(prefix):], expected) {
+			t.Fatalf("reused frame or checksum changed for %d bytes", size)
+		}
+	}
+}
+
+func TestFrameGrowthAppendsFramesWithAmortisedCopies(t *testing.T) {
+	input := &Frame{Label: "abc", Data: []byte{1, 2, 3}, Rows: [][3]uint16{{1, 2, 3}}}
+	single, err := EncodeFrame(nil, input)
+	if err != nil { t.Fatal(err) }
+	const frames = 256
+	var destination []byte
+	grows := 0
+	for range frames {
+		previous := cap(destination)
+		destination, err = EncodeFrame(destination, input)
+		if err != nil { t.Fatal(err) }
+		if cap(destination) != previous { grows++ }
+	}
+	if len(destination) != frames*len(single) { t.Fatalf("appended %d bytes, want %d", len(destination), frames*len(single)) }
+	for index := range frames {
+		if !bytes.Equal(destination[index*len(single):(index+1)*len(single)], single) { t.Fatalf("frame %d differs", index) }
+	}
+	if grows > 32 { t.Fatalf("appending %d frames grew the destination %d times", frames, grows) }
+	var encoder FrameEncoder
+	buffer := make([]byte, 0, 4*len(single))
+	if allocs := testing.AllocsPerRun(10, func() {
+		out := buffer[:0]
+		for range 4 {
+			if out, err = encoder.Encode(out, input); err != nil { t.Fatal(err) }
+		}
+	}); allocs != 0 { t.Fatalf("appending frames within capacity allocated %v times", allocs) }
+}
+
+func TestGrowFrameOutZeroesTheFrame(t *testing.T) {
+	stale := []byte{1, 2, 0xff, 0xff}
+	grown, err := wire.GrowFrameOutput(stale[:2], 2, 6)
+	if err != nil { t.Fatal(err) }
+	output := grown[2:]
+	if len(grown) != 8 || len(output) != 6 || !bytes.Equal(grown[:2], []byte{1, 2}) { t.Fatalf("grown %v output %v", grown, output) }
+	if !bytes.Equal(output, make([]byte, 6)) { t.Fatalf("new frame bytes are not zero: %v", output) }
+}
+
+func TestGrowFrameOutRejectsLengthOverflow(t *testing.T) {
+	destination := []byte{7}
+	for _, startLength := range []int{math.MaxInt - 7, math.MaxInt - 1, math.MaxInt} {
+		grown, err := wire.GrowFrameOutput(destination, startLength, 8)
+		if !errors.Is(err, wire.ErrLimitExceeded) || grown != nil { t.Fatalf("growth from %d gave %v", startLength, err) }
+	}
+}
+
+func TestStringOrder(t *testing.T) {
+	labels := []string{
+		"abcde", "abcdb", "abc", "abc\x00", "abcd", "abc\x00\x00", "a", "a\x00",
+		"da", "ba", "ca", "aa", "z", "é", "ß", "🍎", "🍊", "🫐", "四", "\x00",
+	}
+	input := &Frame{Tags: map[string][]string{"labels": labels}}
+	var encoder FrameEncoder
+	limits := wire.DefaultVerifyLimits(wire.WithStrictCanonical())
+	for range 2 {
+		data, err := encoder.Encode(nil, input)
+		if err != nil { t.Fatal(err) }
+		view, err := OpenFrame(data, &limits)
+		if err != nil { t.Fatal(err) }
+		if got := view.Decode().Tags["labels"]; !reflect.DeepEqual(labels, got) {
+			t.Fatalf("decoded labels %q", got)
+		}
+	}
+}
+
+func TestInvalidUTF8(t *testing.T) {
+	var encoder FrameEncoder
+	for _, input := range []*Frame{{Label: "\xff"}, {Pairs: map[string][2]uint16{"a\xc3": {}, "\xa9": {}}}} {
+		if _, err := encoder.Encode(nil, input); !errors.Is(err, wire.ErrInvalidUTF8) { t.Fatalf("invalid UTF-8 gave %v", err) }
+	}
+	if _, err := encoder.Encode(nil, &Frame{Label:"é"}); err != nil { t.Fatal(err) }
+}
+
+func TestEncoderKeepsCapacityAfterError(t *testing.T) {
+	tags := make(map[string][]string, 24)
+	for index := range 24 {
+		tags[string(rune('a'+index))] = []string{string(rune('A'+index))}
+	}
+	valid := &Frame{Label: "valid", Tags: tags}
+	invalid := &Frame{Label: "\xff", Tags: tags}
+	var encoder FrameEncoder
+	destination := make([]byte, 0, 1<<14)
+	cycle := func() {
+		if _, err := encoder.Encode(destination[:0], invalid); !errors.Is(err, wire.ErrInvalidUTF8) { t.Fatalf("invalid frame gave %v", err) }
+		if _, err := encoder.Encode(destination[:0], valid); err != nil { t.Fatal(err) }
+	}
+	cycle()
+	if allocs := testing.AllocsPerRun(10, cycle); allocs > 1 { t.Fatalf("encoding after an error allocated %v times, want only the *wire.InvalidUTF8Error", allocs) }
+}
+
+func TestAppendJSONHonoursOpenDepth(t *testing.T) {
+	const count = 300
+	chain := make([]Vertex, count)
+	for index := range count-1 { chain[index].Next = &chain[index+1] }
+	data, err := EncodeFrame(nil, &Frame{Head: &chain[0]})
+	if err != nil { t.Fatal(err) }
+	depthLimits := wire.DefaultVerifyLimits(wire.WithMaxDepth(count))
+	view, err := OpenFrame(data, &depthLimits)
+	if err != nil { t.Fatal(err) }
+	encoded, err := view.AppendJSON(nil, 0)
+	if err != nil || !json.Valid(encoded) { t.Fatalf("depth %d gave %v", count, err) }
+	if _, err := view.MarshalJSON(); err != nil { t.Fatal(err) }
+	if _, err := view.AppendJSONLimits(nil, 0, count); err != nil { t.Fatal(err) }
+	if _, err := view.AppendJSONLimits(nil, 0, count-1); !errors.Is(err, wire.ErrLimitExceeded) { t.Fatalf("depth %d gave %v", count-1, err) }
+	var unopened FrameView
+	if _, err := unopened.AppendJSON(nil, 0); !errors.Is(err, wire.ErrInvalidValue) { t.Fatal(err) }
+}
+
+func TestRequireFingerprint(t *testing.T) {
+	input := &Frame{Label: "identity", Tags: map[string][]string{"x": {"y"}}}
+	data, err := EncodeFrame(nil, input)
+	if err != nil { t.Fatal(err) }
+	mismatched := append([]byte(nil), data...)
+	mismatched[32] ^= 1
+	if err := VerifyFrame(mismatched, nil); err != nil { t.Fatalf("compatible mode gave %v", err) }
+	exact := wire.DefaultVerifyLimits(wire.WithRequireFingerprint())
+	if err := VerifyFrame(mismatched, &exact); !errors.Is(err, wire.ErrSchemaMismatch) { t.Fatalf("RequireFingerprint gave %v", err) }
+	if _, err := OpenFrame(mismatched, &exact); !errors.Is(err, wire.ErrSchemaMismatch) { t.Fatalf("OpenFrame gave %v", err) }
+	if _, err := OpenFrameWithIdentity(data, &exact, NewFrameIdentity(nil)); err != nil { t.Fatal(err) }
+	salt := []byte("pepper")
+	salted, err := EncodeFrame(nil, input, wire.WithFingerprintSalt(salt))
+	if err != nil { t.Fatal(err) }
+	identity := NewFrameIdentity(salt)
+	if err := VerifyFrameWithIdentity(salted, &exact, identity); err != nil { t.Fatal(err) }
+	if err := VerifyFrameWithIdentity(data, &exact, identity); !errors.Is(err, wire.ErrSchemaMismatch) { t.Fatalf("salted identity accepted an unsalted frame: %v", err) }
+	var encoder FrameEncoder
+	viaIdentity, err := encoder.EncodeWithIdentity(nil, input, identity, wire.EncodeOptions{})
+	if err != nil || !bytes.Equal(viaIdentity, salted) { t.Fatalf("EncodeWithIdentity differs: %v", err) }
+	if allocs := testing.AllocsPerRun(10, func() { _ = VerifyFrameWithIdentity(salted, &exact, identity) }); allocs != 0 { t.Fatalf("identity verify allocated %v times", allocs) }
+}
+
+func TestDAGContainers(t *testing.T) {
+	leaf := &Vertex{}
+	branch := &Vertex{Labels:map[string][]*Vertex{"first":{leaf}}, Links:[]Link{LinkChild{Value: leaf}}}
+	root := &Frame{Starts:[]Link{LinkChild{Value: branch}}}
+	encoded, err := EncodeFrame(nil,root)
+	if err != nil { t.Fatal(err) }
+	strictLimits := wire.DefaultVerifyLimits(wire.WithStrictCanonical())
+	view, err := OpenFrame(encoded, &strictLimits)
+	if err != nil { t.Fatal(err) }
+	decoded := view.Decode().Starts[0].(LinkChild).Value
+	if decoded.Labels["first"][0] != decoded.Links[0].(LinkChild).Value { t.Fatal("shared identity lost") }
+	leaf.Links = []Link{LinkChild{Value: branch}}
+	if _, err := EncodeFrame(nil,root); !errors.Is(err,wire.ErrCycleOrDAGBomb) { t.Fatal(err) }
+}
+
+func TestDAGDepth(t *testing.T) {
+	const count = 65537
+	chain := make([]Vertex, count)
+	for index := range count-1 { chain[index].Next = &chain[index+1] }
+	data, err := EncodeFrame(nil, &Frame{Head: &chain[0]})
+	if err != nil { t.Fatal(err) }
+	limits := wire.DefaultVerifyLimits()
+	limits.MaxDAGNodes = count
+	limits.MaxDepth = count-1
+	if err := VerifyFrame(data, &limits); !errors.Is(err, wire.ErrLimitExceeded) { t.Fatalf("depth limit gave %v", err) }
+	limits.MaxDepth++
+	if err := VerifyFrame(data, &limits); err != nil { t.Fatal(err) }
+}
