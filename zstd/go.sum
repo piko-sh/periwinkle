@@ -6,3 +6,5 @@ go.uber.org/goleak v1.3.0 h1:2K3zAYmnTNqV73imy9J1T3WC+gmCePx2hEGkimedGto=
 go.uber.org/goleak v1.3.0/go.mod h1:CoHD4mav9JJNrW/WLlf7HGZPjdw8EucARQHekz1X6bE=
 go.yaml.in/yaml/v3 v3.0.6 h1:zcDfvjXEqTQmpjniUBLc91xYJMB2c4QOFxEF/LCEckM=
 go.yaml.in/yaml/v3 v3.0.6/go.mod h1:HVTZu1O7/Vkt2N+BFy8Zza+lnLsABggaTM2ZpNIGuKg=
+piko.sh/periwinkle v0.1.0 h1:5LuSs7feP9r2LSX/wxX4sK/TiB8vB1nFZjR5QIgEskk=
+piko.sh/periwinkle v0.1.0/go.mod h1:EdWwU86CYEoJyENdwJJ8VCezFr2a8jw9PUDT6zBU6kY=
