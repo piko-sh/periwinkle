@@ -363,7 +363,6 @@ func TestMaxCompressedSizeFollowsTheFrameByteLimit(t *testing.T) {
 
 func TestDecompressRejectsOversizedWindowsAsLimitErrors(t *testing.T) {
 	t.Parallel()
-	codec := testCodec(t, nil)
 	testCases := []struct {
 		want   error
 		name   string
@@ -383,6 +382,7 @@ func TestDecompressRejectsOversizedWindowsAsLimitErrors(t *testing.T) {
 	for _, testCase := range testCases {
 		t.Run(testCase.name, func(t *testing.T) {
 			t.Parallel()
+			codec := testCodec(t, nil)
 			stream, err := testCase.header.AppendTo(nil)
 			require.NoError(t, err)
 			got, err := codec.Decompress(nil, stream)
