@@ -4,8 +4,8 @@ From the Periwinkle checkout, run the correctness tests and a quick comparison
 with Go 1.27 or later. The generated Go bindings are included.
 
 ```sh
-GOWORK=off go -C tests/bench test ./...
-GOWORK=off go -C tests/bench test -run '^$' -bench . -benchmem -benchtime=350ms -cpu=1
+go -C tests/bench test ./...
+go -C tests/bench test -run '^$' -bench . -benchmem -benchtime=350ms -cpu=1
 ```
 
 To reproduce the [published results](../reference/benchmarks.md#exact-results), run eight rounds
@@ -17,12 +17,12 @@ to run without pinning.
 
 ```sh
 BENCH_TIME=250ms taskset -c 12 bash tests/bench/run.sh > results.txt
-GOWORK=off go -C tests/bench run ./cmd/report < results.txt
+go -C tests/bench run ./cmd/report < results.txt
 ```
 
 The report prints the comparison, verification and ID tables, plus the results
 for unshared FlatBuffers strings, reusable buffers and growing attachments. Run
-`GOWORK=off go -C tests/bench run ./cmd/plot` to draw the SVG charts from the
+`go -C tests/bench run ./cmd/plot` to draw the SVG charts from the
 comparison and ID tables in the results reference and the
 [attachment tables](../../tests/bench/README.md#reusing-attachment-buffers) in the workload page. The fresh attachment
 results must agree across the results and workload pages.
@@ -42,55 +42,55 @@ Run these commands from the checkout root. Use the [workload descriptions](../..
 
 ```sh
 bench='^Benchmark(ScalarVector|VerifyBlobSlab)$'
-GOWORK=off go test ./wire -run '^$' -bench "$bench" -benchmem -cpu=1
-GOWORK=off go test ./wire -tags safe -run '^$' -bench "$bench" -benchmem -cpu=1
+go test ./wire -run '^$' -bench "$bench" -benchmem -cpu=1
+go test ./wire -tags safe -run '^$' -bench "$bench" -benchmem -cpu=1
 ```
 
 ### Compact sensor readings
 
 ```sh
-GOWORK=off go -C tests/bench test -v -run '^TestCompactReading$' \
+go -C tests/bench test -v -run '^TestCompactReading$' \
     -bench '^BenchmarkCompactRoot$' -benchmem -cpu=1
 ```
 
 ### Name reuse
 
 ```sh
-GOWORK=off go -C tests/bench test -run '^TestBatchWireSizes$' -v
+go -C tests/bench test -run '^TestBatchWireSizes$' -v
 ```
 
 ### Buffer reuse
 
 ```sh
-GOWORK=off go -C tests/bench test -run '^$' \
+go -C tests/bench test -run '^$' \
     -bench '^BenchmarkPeriwinkleReuse$' -benchmem -cpu=1
 ```
 
 ### Growing attachments
 
 ```sh
-GOWORK=off go -C tests/bench test -run '^$' \
+go -C tests/bench test -run '^$' \
     -bench '^BenchmarkAttachmentGrowth$' -benchmem -cpu=1
 ```
 
 ### Compressed sizes
 
 ```sh
-GOWORK=off go -C tests/bench test -run '^$' -bench '^BenchmarkWireSize$' \
+go -C tests/bench test -run '^$' -bench '^BenchmarkWireSize$' \
     -benchtime=1x -cpu=1
 ```
 
 ### Periwinkle byte shuffling
 
 ```sh
-GOWORK=off go -C tests/bench test -run '^$' -bench '^BenchmarkPeriwinkleZstd$' \
+go -C tests/bench test -run '^$' -bench '^BenchmarkPeriwinkleZstd$' \
     -benchmem -cpu=1
 ```
 
 ### Gzip and Cap'n Proto packing
 
 ```sh
-GOWORK=off go -C tests/bench test -run '^TestCompressedSizes$' -v
+go -C tests/bench test -run '^TestCompressedSizes$' -v
 ```
 
 ## Regenerate the bindings
@@ -103,5 +103,5 @@ the Go plugins from the versions pinned in [go.mod](../../tests/bench/go.mod) an
 Periwinkle generator from the same checkout.
 
 ```sh
-GOWORK=off go -C tests/bench generate
+go -C tests/bench generate
 ```

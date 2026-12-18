@@ -69,25 +69,6 @@ const (
 	flagAccessors = "accessors"
 )
 
-var (
-	// errEmptyAccessorItem reports an empty item in the --accessors list.
-	errEmptyAccessorItem = errors.New("empty item in --accessors")
-
-	// errUnknownAccessorFamily reports an unrecognised name in --accessors.
-	errUnknownAccessorFamily = errors.New("unknown accessor family")
-
-	// errUnknownDecodeMode reports an unrecognised value in --emit-decode-mode.
-	errUnknownDecodeMode = errors.New("unknown decode mode")
-
-	// existingStateLabels names each stale state in --check output.
-	existingStateLabels = [existingStateCount]string{
-		existingCurrent:   "current",
-		existingMissing:   "missing",
-		existingStale:     "stale",
-		existingOversized: "stale (existing file exceeds the read limit)",
-	}
-)
-
 // generateSurfaceMask tracks which surface flags were explicitly passed on the CLI.
 type generateSurfaceMask uint16
 
@@ -141,6 +122,25 @@ const (
 
 	// existingStateCount sizes tables indexed by existingState.
 	existingStateCount
+)
+
+var (
+	// errEmptyAccessorItem reports an empty item in the --accessors list.
+	errEmptyAccessorItem = errors.New("empty item in --accessors")
+
+	// errUnknownAccessorFamily reports an unrecognised name in --accessors.
+	errUnknownAccessorFamily = errors.New("unknown accessor family")
+
+	// errUnknownDecodeMode reports an unrecognised value in --emit-decode-mode.
+	errUnknownDecodeMode = errors.New("unknown decode mode")
+
+	// existingStateLabels names each stale state in --check output.
+	existingStateLabels = [existingStateCount]string{
+		existingCurrent:   "current",
+		existingMissing:   "missing",
+		existingStale:     "stale",
+		existingOversized: "stale (existing file exceeds the read limit)",
+	}
 )
 
 // generateFlags holds parsed flags for the generate subcommand.

@@ -19,11 +19,6 @@ require (
 	golang.org/x/sync v0.7.0 // indirect
 )
 
-replace (
-	piko.sh/periwinkle => ../..
-	piko.sh/periwinkle/zstd => ../../zstd
-)
-
 tool (
 	capnproto.org/go/capnp/v3/capnpc-go
 	google.golang.org/protobuf/cmd/protoc-gen-go

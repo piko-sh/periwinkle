@@ -60,11 +60,6 @@ const (
 	chartWidth = left + plotWidth + 10
 )
 
-var (
-	// colours assigns one colour to each format in the comparison table.
-	colours = [...]string{"#6546be", "#147487", "#a65512", "#526789"}
-)
-
 // style selects the scale and marks for the chart.
 type style int
 
@@ -77,6 +72,11 @@ const (
 
 	// barTime compares timings as linear per-panel bars, with log dots for flagged rows.
 	barTime
+)
+
+var (
+	// colours assigns one colour to each format in the comparison table.
+	colours = [...]string{"#6546be", "#147487", "#a65512", "#526789"}
 )
 
 // chart describes one figure in the README.

@@ -59,18 +59,6 @@ const (
 	maxDecoderOptions = 6
 )
 
-var (
-	// ErrClosed reports use of a closed or uninitialised codec.
-	ErrClosed = errors.New("zstd: codec is closed")
-
-	// ErrInvalidLevel reports an unrecognised Zstandard encoder level option.
-	ErrInvalidLevel = errors.New("zstd: invalid encoder level")
-
-	// ErrCorrupt identifies a rejected Zstandard stream and accompanies the underlying
-	// decoder error.
-	ErrCorrupt = errors.New("zstd: corrupt Zstandard stream")
-)
-
 // EncoderLevel selects a Zstandard compression speed and ratio trade-off.
 type EncoderLevel uint8
 
@@ -86,6 +74,18 @@ const (
 
 	// LevelBest selects the strongest Zstandard compression setting.
 	LevelBest
+)
+
+var (
+	// ErrClosed reports use of a closed or uninitialised codec.
+	ErrClosed = errors.New("zstd: codec is closed")
+
+	// ErrInvalidLevel reports an unrecognised Zstandard encoder level option.
+	ErrInvalidLevel = errors.New("zstd: invalid encoder level")
+
+	// ErrCorrupt identifies a rejected Zstandard stream and accompanies the underlying
+	// decoder error.
+	ErrCorrupt = errors.New("zstd: corrupt Zstandard stream")
 )
 
 // Option configures a new codec.

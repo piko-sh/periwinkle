@@ -32,3 +32,5 @@ export PERIWINKLE_ROOT
 # shellcheck source-path=SCRIPTDIR
 # shellcheck source=./logging.sh
 source "$(dirname -- "${BASH_SOURCE[0]}")/logging.sh"
+# shellcheck source=./go.sh
+source "$(dirname -- "${BASH_SOURCE[0]}")/go.sh"

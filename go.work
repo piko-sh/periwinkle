@@ -1,0 +1,17 @@
+go 1.27.0
+
+use (
+	.
+	./cmd/asmgen
+	./cmd/periwinkle
+	./tests/bench
+	./zstd
+)
+
+replace (
+	piko.sh/periwinkle v0.0.0 => .
+	piko.sh/periwinkle/cmd/asmgen v0.0.0 => ./cmd/asmgen
+	piko.sh/periwinkle/cmd/periwinkle v0.0.0 => ./cmd/periwinkle
+	piko.sh/periwinkle/tests/bench v0.0.0 => ./tests/bench
+	piko.sh/periwinkle/zstd v0.0.0 => ./zstd
+)

@@ -1,11 +1,18 @@
 # Install Periwinkle
 
-Use Go 1.27 or later and a [Periwinkle checkout](https://github.com/piko-sh/periwinkle).
-Run these commands from the checkout root.
+Use Go 1.27 or later. Install a released compiler with:
 
 ```sh
-GOWORK=off go -C cmd/periwinkle install .
+go install piko.sh/periwinkle/cmd/periwinkle@latest
 periwinkle version
+```
+
+To build the compiler from a [Periwinkle checkout](https://github.com/piko-sh/periwinkle)
+instead, run this from the checkout root. The checkout's `go.work` builds it
+against the library in the same checkout.
+
+```sh
+go -C cmd/periwinkle install .
 ```
 
 Add your Go binary directory to `PATH` if the shell cannot find `periwinkle`.
