@@ -28,6 +28,9 @@ import (
 const (
 	// sortedReferencesPrefix names queues of references in ascending key order.
 	sortedReferencesPrefix = "sortedReferences_"
+
+	// sortedStructsPrefix names scratch slices sorting inline @sorted_by structs.
+	sortedStructsPrefix = "sortedStructs_"
 )
 
 var (
@@ -84,6 +87,71 @@ func (e *emitter) emitOrderedRecords(target *schema.RecordDeclaration, queue, so
 	e.add(returnIf(
 		binaryExpression(selector(indexed(orderedID, binaryExpression(indexID, token.SUB, integer(1))), keyName), token.EQL, selector(indexed(orderedID, indexID), keyName)),
 		wireErrUnsorted,
+	))
+	e.end()
+}
+
+// emitOrderedStructs copies source into a reusable encoder scratch slice, sorts it by the
+// struct's @sorted_by key, and rejects duplicate keys with wire.ErrUnsorted.
+//
+// Takes section (*schema.ResolvedSection) which names the scratch slice field.
+// Takes structDeclaration (*schema.StructDeclaration) which identifies the sort key.
+// Takes source (ast.Expr) which reads the caller's struct slice without mutating it.
+//
+// Returns ast.Expr which selects the sorted scratch slice.
+func (e *emitter) emitOrderedStructs(section *schema.ResolvedSection, structDeclaration *schema.StructDeclaration, source ast.Expr) ast.Expr {
+	scratch := selector(encoderReceiverID, sortedStructsPrefix+section.Name)
+	keyName := goName(structDeclaration.Fields[structDeclaration.SortedByFieldIndex].Name)
+	e.add(set(orderedID, token.DEFINE, spreadCall(appendID, sliceOf(scratch, nil, integer(0)), source)))
+	e.add(set(scratch, token.ASSIGN, orderedID))
+	e.add(evaluate(invoke(
+		selector(slicesID, "SortFunc"), orderedID,
+		closure(
+			signature(parameters(parameter(identifier(e.typeReference(structDeclaration.Name)), leftID.Name, rightID.Name)), parameters(parameter(intID))),
+			blockOf(giveBack(invoke(selector(identifier("cmp"), "Compare"), selector(leftID, keyName), selector(rightID, keyName)))),
+		),
+	)))
+	e.begin(loop(set(indexID, token.DEFINE, integer(1)), binaryExpression(indexID, token.LSS, lengthOf(orderedID)), increment(indexID, token.INC), blockOf()))
+	e.add(returnIf(
+		binaryExpression(selector(indexed(orderedID, binaryExpression(indexID, token.SUB, integer(1))), keyName), token.EQL, selector(indexed(orderedID, indexID), keyName)),
+		wireErrUnsorted,
+	))
+	e.end()
+	return orderedID
+}
+
+// emitWriteStructFixedVector writes an inline struct slice into its FixedVector section,
+// sorting elements first when the struct declares @sorted_by.
+//
+// Takes section (*schema.ResolvedSection) which describes the fixed vector.
+// Takes slot (string) which names the section slot constant.
+// Takes structDeclaration (*schema.StructDeclaration) which describes the element struct.
+// Takes valueExpression (string) which reads the caller's struct slice.
+func (e *emitter) emitWriteStructFixedVector(
+	section *schema.ResolvedSection,
+	slot string,
+	structDeclaration *schema.StructDeclaration,
+	valueExpression string,
+) {
+	e.emitVectorDestination(slot, structDeclaration.Size)
+	values := e.expression(valueExpression)
+	if structDeclaration.SortedBy != "" && structDeclaration.SortedByFieldIndex >= 0 {
+		values = e.emitOrderedStructs(section, structDeclaration, values)
+	}
+	e.begin(rangeLoop(elementIndexID, elementID, values, blockOf()))
+	e.add(ifStatement(
+		set(
+			errID, token.DEFINE,
+			invoke(
+				identifier(e.internalSymbol("EncodeStruct_"+structDeclaration.Name)),
+				sliceOf(
+					destinationVectorID, binaryExpression(elementIndexID, token.MUL, integer(structDeclaration.Size)),
+					binaryExpression(parenthesised(binaryExpression(elementIndexID, token.ADD, integer(1))), token.MUL, integer(structDeclaration.Size)),
+				),
+				elementID,
+			),
+		),
+		errNotNil(), blockOf(giveBack(errID)), nil,
 	))
 	e.end()
 }

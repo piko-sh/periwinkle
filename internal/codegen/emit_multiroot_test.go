@@ -347,13 +347,6 @@ type Batch record {
 	runGoCommand(t, moduleDirectory, "vet", "./...")
 }
 
-func TestMultiRootLineageRejected(t *testing.T) {
-	t.Parallel()
-	definition := loadMultiRootFixture(t, multiRootTelemetryFixture)
-	_, err := generateLineage([]schema.LineageRevision{{Version: 1, Schema: definition}}, Options{})
-	require.ErrorIs(t, err, errInvalidRevision)
-}
-
 func TestGeneratedMultiRootPackages(t *testing.T) {
 	moduleDirectory := createTempConsumerModule(t)
 	writeMultiRootPackages(t, moduleDirectory, Options{EmitTests: true, EmitJSONInspect: true})

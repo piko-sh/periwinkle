@@ -21,6 +21,7 @@
 package main
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -116,4 +117,36 @@ func TestRegeneratePreservesExistingFileMode(t *testing.T) {
 	assert.Equal(t, os.FileMode(0o644), info.Mode().Perm(), "a replaced file keeps its mode")
 	code, _, stderr = runCLI([]string{"generate", "--check", "--out", outputDirectory, schemaPath}, "")
 	assert.Equal(t, exitSuccess, code, stderr)
+}
+
+func TestCLIImportSymlinkOutsideRootRejected(t *testing.T) {
+	t.Parallel()
+
+	base := t.TempDir()
+	rootDirectory := filepath.Join(base, "schemas")
+	require.NoError(t, os.MkdirAll(rootDirectory, 0o750))
+	outside := filepath.Join(base, "outside.pwk")
+	require.NoError(t, os.WriteFile(outside, []byte("package out\nschema out\ntype Leak struct { X uint32 }\n"), 0o600))
+	require.NoError(t, os.Symlink(outside, filepath.Join(rootDirectory, "leak.pwk")))
+	mainFile := filepath.Join(rootDirectory, "bad.pwk")
+	require.NoError(t, os.WriteFile(mainFile, []byte("package app\nschema bad\nimport \"leak.pwk\"\n@root\ntype Root record { L Leak }\n"), 0o600))
+
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"vet", "--root", rootDirectory, mainFile}, bytes.NewReader(nil), &stdout, &stderr)
+	assert.Equal(t, exitFailure, code)
+	assert.Contains(t, stderr.String(), "P072")
+}
+
+func TestCLIImportNamedPipeRejected(t *testing.T) {
+	t.Parallel()
+
+	directory := t.TempDir()
+	require.NoError(t, syscall.Mkfifo(filepath.Join(directory, "pipe.pwk"), 0o600))
+	mainFile := filepath.Join(directory, "main.pwk")
+	require.NoError(t, os.WriteFile(mainFile, []byte("package app\nschema main\nimport \"pipe.pwk\"\n@root\ntype Root record { X uint32 }\n"), 0o600))
+
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"vet", "--root", directory, mainFile}, bytes.NewReader(nil), &stdout, &stderr)
+	assert.Equal(t, exitFailure, code)
+	assert.Contains(t, stderr.String(), "not a regular file")
 }

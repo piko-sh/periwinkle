@@ -38,6 +38,25 @@ import (
 	"piko.sh/periwinkle/internal/archtest"
 )
 
+const (
+	paddedWarningFixture = `package warn_pwk
+
+schema warn
+
+type Padded struct {
+	First  bool
+	Middle int64
+	Last   bool
+}
+
+@root
+type Metric record {
+	ID   uint64
+	Item Padded
+}
+`
+)
+
 func TestParseVetFormatCompatibilityGenerateLifecycle(t *testing.T) {
 	t.Parallel()
 
@@ -588,4 +607,53 @@ func TestGeneratedDependencies(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestGenerateWithDiagnostics(t *testing.T) {
+	t.Parallel()
+
+	parsed, err := periwinkle.Parse([]byte(paddedWarningFixture))
+	require.NoError(t, err)
+
+	result, err := periwinkle.GenerateWithDiagnostics(parsed)
+	require.NoError(t, err)
+	require.NotEmpty(t, result.Files)
+	require.NotEmpty(t, result.Diagnostics)
+	assert.Equal(t, "P050", result.Diagnostics[0].Code)
+
+	_, err = periwinkle.GenerateWithDiagnostics(nil)
+	require.ErrorIs(t, err, periwinkle.ErrNilSchema)
+}
+
+func TestGenerateWithDiagnosticsContext(t *testing.T) {
+	t.Parallel()
+
+	t.Run("returns warnings with the generated files", func(t *testing.T) {
+		t.Parallel()
+		parsed, err := periwinkle.Parse([]byte(paddedWarningFixture))
+		require.NoError(t, err)
+
+		result, err := periwinkle.GenerateWithDiagnosticsContext(t.Context(), parsed)
+		require.NoError(t, err)
+		require.NotEmpty(t, result.Files)
+		require.NotEmpty(t, result.Diagnostics)
+		assert.Equal(t, periwinkle.SeverityWarning, result.Diagnostics[0].Severity)
+		assert.Equal(t, "P050", result.Diagnostics[0].Code)
+	})
+
+	t.Run("reports semantic errors as a VetError", func(t *testing.T) {
+		t.Parallel()
+		parsed, err := periwinkle.Parse([]byte("package bad_pwk\n\nschema bad\n\ntype NoRoot record {\n\tID uint64\n}\n"))
+		require.NoError(t, err)
+
+		_, err = periwinkle.GenerateWithDiagnosticsContext(t.Context(), parsed)
+		_, isVetError := errors.AsType[*periwinkle.VetError](err)
+		assert.True(t, isVetError, "error: %v", err)
+	})
+
+	t.Run("reports a nil schema", func(t *testing.T) {
+		t.Parallel()
+		_, err := periwinkle.GenerateWithDiagnosticsContext(t.Context(), nil)
+		require.ErrorIs(t, err, periwinkle.ErrNilSchema)
+	})
 }

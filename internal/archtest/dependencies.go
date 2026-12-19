@@ -111,8 +111,8 @@ var (
 	// wireStandard lists the standard packages the wire runtime may import.
 	wireStandard = []string{
 		"bytes", "crypto/sha256", "encoding/base64", "encoding/binary", "encoding/hex", "errors", "fmt",
-		"hash/crc32", "hash/maphash", "math", "math/bits", "os", "reflect", "runtime", "slices", "strconv",
-		"strings", "unicode/utf8",
+		"hash/crc32", "hash/maphash", "iter", "math", "math/bits", "os", "reflect", "runtime", "slices",
+		"strconv", "strings", "unicode/utf8",
 	}
 
 	// digestStandard lists the standard packages the digest runtime may import.
@@ -151,6 +151,7 @@ var (
 				ModulePath + "/internal/compatibility",
 				ModulePath + "/internal/parser",
 				schemaPath,
+				WirePath,
 			},
 			external: nil, standard: nil, layer: 2, tooling: false,
 		},

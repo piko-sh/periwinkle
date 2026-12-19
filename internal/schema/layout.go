@@ -196,6 +196,9 @@ func resetResolvedState(definition *Schema) {
 	}
 	clear(definition.Records[len(kept):])
 	definition.Records = kept
+	for index := range definition.Structs {
+		definition.Structs[index].SortedByFieldIndex = -1
+	}
 	definition.Sections = nil
 	definition.SCCs = nil
 	definition.TopologicalVerifyOrder = nil
@@ -207,8 +210,14 @@ func resetResolvedState(definition *Schema) {
 	definition.RootRecordIndex = -1
 	definition.RootRecordIndices = nil
 	definition.RootSectionID = 0
+	definition.ValueIntroducedEpoch = 0
+	definition.ValueNodeSectionID = 0
+	definition.ValueNodeSlot = 0
+	definition.ValueMapSectionID = 0
+	definition.ValueMapSlot = 0
 	definition.UsesStrings = false
 	definition.UsesBlobs = false
+	definition.UsesValue = false
 	definition.Epoch0UsesStrings = false
 	definition.Epoch0UsesBlobs = false
 }
@@ -345,6 +354,7 @@ func layoutStructDFS(definition *Schema, index int, state []uint8, diagnostics [
 	structDeclaration.Size = totalSize
 	structDeclaration.Alignment = maximumAlignment
 	structDeclaration.Pads = pads
+	structDeclaration.SortedByFieldIndex = structDeclaration.fieldIndex(structDeclaration.SortedBy)
 	state[index] = visitDone
 
 	return diagnostics
@@ -408,7 +418,7 @@ func resolveInlineTypeMetrics(
 		return resolveInlineNamedMetrics(definition, expression, state)
 	case TypeArray:
 		return resolveInlineArrayMetrics(definition, expression, state, depth)
-	case TypeString, TypeBytes, TypeSlice, TypeMap:
+	case TypeString, TypeBytes, TypeSlice, TypeMap, TypeValue:
 		return 0, 0, []Diagnostic{newErrorDiagnostic(
 			CodeInvalidStructField,
 			expression.Position,
@@ -576,6 +586,10 @@ func resolveOneUnionVariant(definition *Schema, unionName string, variant *Union
 		return Diagnostic{}, true
 	case TypeBytes:
 		variant.PayloadKind = UnionPayloadBytes
+		variant.PayloadSize = ReferenceSize
+		return Diagnostic{}, true
+	case TypeValue:
+		variant.PayloadKind = UnionPayloadValue
 		variant.PayloadSize = ReferenceSize
 		return Diagnostic{}, true
 	case TypeNamed:
@@ -752,6 +766,13 @@ func resolveRecordFieldMetric(definition *Schema, field *FieldDeclaration) (fiel
 		}, nil
 	case TypeBytes:
 		return fieldMetric{size: ReferenceSize, alignment: ReferenceAlignment, bitmaskBit: 0, needsBitmask: false}, nil
+	case TypeValue:
+		return fieldMetric{
+			size:         ReferenceSize,
+			alignment:    ReferenceAlignment,
+			bitmaskBit:   0,
+			needsBitmask: field.Type.Optional,
+		}, nil
 	case TypeSlice, TypeMap:
 		return fieldMetric{size: SliceReferenceSize, alignment: SliceReferenceAlignment, bitmaskBit: 0, needsBitmask: false}, nil
 	case TypeArray:
@@ -1123,88 +1144,6 @@ func appendEpochBucket(buckets [][]int, epoch uint32, recordIndex int) [][]int {
 	}
 	buckets[epoch] = append(buckets[epoch], recordIndex)
 	return buckets
-}
-
-// computeSlabUsage tracks string and blob references across epochs.
-//
-// Takes definition (*Schema) which supplies the schema.
-func computeSlabUsage(definition *Schema) {
-	for recordIndex := range definition.Records {
-		record := &definition.Records[recordIndex]
-		for fieldIndex := range record.Fields {
-			recordFieldSlabUsage(definition, record, &record.Fields[fieldIndex])
-		}
-	}
-}
-
-// recordFieldSlabUsage updates schema string and blob slab flags for one record field.
-//
-// Takes definition (*Schema) which supplies the schema.
-// Takes record (*RecordDeclaration) which supplies the record declaration.
-// Takes field (*FieldDeclaration) which supplies the field declaration.
-func recordFieldSlabUsage(definition *Schema, record *RecordDeclaration, field *FieldDeclaration) {
-	effectiveEpoch := max(record.IntroducedEpoch, field.Since)
-	usesString, usesBlob := fieldSlabUsage(definition, &field.Type)
-	if usesString {
-		definition.UsesStrings = true
-		if effectiveEpoch == 0 {
-			definition.Epoch0UsesStrings = true
-		}
-	}
-	if usesBlob {
-		definition.UsesBlobs = true
-		if effectiveEpoch == 0 {
-			definition.Epoch0UsesBlobs = true
-		}
-	}
-}
-
-// fieldSlabUsage checks whether a field or its union cases reference a slab.
-//
-// Takes definition (*Schema) which supplies the schema.
-// Takes expression (*TypeExpression) which describes the type expression.
-//
-// Returns bool which reports whether a string slab is needed.
-// Returns bool which reports whether a blob slab is needed.
-func fieldSlabUsage(definition *Schema, expression *TypeExpression) (usesStrings, usesBlobs bool) {
-	switch expression.Kind {
-	case TypeString:
-		return true, false
-	case TypeBytes:
-		return false, true
-	case TypeSlice:
-		if expression.Element == nil {
-			return false, false
-		}
-		return fieldSlabUsage(definition, expression.Element)
-	case TypeNamed:
-		unionDeclaration, ok := definition.UnionByName(expression.Name)
-		if !ok {
-			return false, false
-		}
-		return unionSlabUsage(unionDeclaration)
-	default:
-		return false, false
-	}
-}
-
-// unionSlabUsage reports whether any variant of unionDeclaration uses strings or blobs.
-//
-// Takes unionDeclaration (*UnionDeclaration) which supplies the union declaration.
-//
-// Returns bool which reports whether a string slab is needed.
-// Returns bool which reports whether a blob slab is needed.
-func unionSlabUsage(unionDeclaration *UnionDeclaration) (usesStrings, usesBlobs bool) {
-	for index := range unionDeclaration.Variants {
-		switch unionDeclaration.Variants[index].PayloadKind {
-		case UnionPayloadString:
-			usesStrings = true
-		case UnionPayloadBytes:
-			usesBlobs = true
-		case UnionPayloadUnit, UnionPayloadScalar, UnionPayloadEnum, UnionPayloadRecord:
-		}
-	}
-	return usesStrings, usesBlobs
 }
 
 // yieldFieldTargetRecords passes each record index that field references to yield.

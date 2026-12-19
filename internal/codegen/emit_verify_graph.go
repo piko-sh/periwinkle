@@ -19,11 +19,19 @@
 package codegen
 
 import (
+	"errors"
+	"fmt"
 	"go/ast"
 	"go/token"
+	"math"
 
 	"piko.sh/periwinkle/internal/schema"
 	"piko.sh/periwinkle/wire"
+)
+
+var (
+	// errVerifierSpecOverflow reports a verifier spec table that outgrows uint16 indices.
+	errVerifierSpecOverflow = errors.New("periwinkle: verifier spec table exceeds uint16 indices")
 )
 
 // dagEdgeInput carries the fields needed to construct one wire.DAGEdgeSpec literal.
@@ -114,7 +122,7 @@ func (b *dagSpecBuilder) collectExternalSpecs() []ast.Expr {
 // Returns start (uint16) which is the first edge index in b.edges.
 // Returns count (uint16) which counts the edges appended for record.
 func (b *dagSpecBuilder) collectRecordEdges(record *schema.RecordDeclaration, externalOnly bool) (start, count uint16) {
-	start = safeUint16(len(b.edges))
+	first := len(b.edges)
 	for fieldIndex := range record.Fields {
 		field := &record.Fields[fieldIndex]
 		if !b.fieldRelevant(field, externalOnly) {
@@ -124,7 +132,7 @@ func (b *dagSpecBuilder) collectRecordEdges(record *schema.RecordDeclaration, ex
 			b.edges = append(b.edges, edgeExpr)
 		}
 	}
-	return start, safeUint16(len(b.edges)) - start
+	return b.emitter.specTableRange(first, len(b.edges), "DAG edge")
 }
 
 // fieldRelevant reports whether field contributes an edge to the DAG verifier spec.
@@ -156,7 +164,7 @@ func (b *dagSpecBuilder) buildEdgeSpec(record *schema.RecordDeclaration, field *
 		return b.buildNamedEdgeSpec(field, minStride, externalOnly)
 	case schema.TypeSlice, schema.TypeMap:
 		return b.buildCollectionEdgeSpec(field, minStride, externalOnly)
-	case schema.TypeScalar, schema.TypeString, schema.TypeBytes, schema.TypeArray:
+	case schema.TypeScalar, schema.TypeString, schema.TypeBytes, schema.TypeArray, schema.TypeValue:
 	}
 	return nil, false
 }
@@ -164,7 +172,7 @@ func (b *dagSpecBuilder) buildEdgeSpec(record *schema.RecordDeclaration, field *
 // buildNamedEdgeSpec constructs a wire.DAGEdgeSpec for a named record or union field.
 //
 // Takes field (*schema.FieldDeclaration) which declares the named field.
-// Takes minStride (uint32) which gives the minimum record stride for this field.
+// Takes minStride (uint32) which gives the minimum record stride of the field.
 // Takes externalOnly (bool) which restricts targets to DAG vertices.
 //
 // Returns ast.Expr which is the wire.DAGEdgeSpec composite literal.
@@ -181,7 +189,7 @@ func (b *dagSpecBuilder) buildNamedEdgeSpec(field *schema.FieldDeclaration, minS
 		}), true
 	}
 	if unionDeclaration, ok := b.emitter.isUnion(field.Type.Name); ok {
-		armStart, armCount := appendDAGUnionArms(unionDeclaration, b.vertexIndex, b.nodeIndex, externalOnly, &b.arms)
+		armStart, armCount := b.emitter.appendDAGUnionArms(unionDeclaration, b.vertexIndex, b.nodeIndex, externalOnly, &b.arms)
 		if armCount == 0 {
 			return nil, false
 		}
@@ -196,7 +204,7 @@ func (b *dagSpecBuilder) buildNamedEdgeSpec(field *schema.FieldDeclaration, minS
 // buildCollectionEdgeSpec constructs a wire.DAGEdgeSpec for a slice or map field.
 //
 // Takes field (*schema.FieldDeclaration) which declares the collection field.
-// Takes minStride (uint32) which gives the minimum record stride for this field.
+// Takes minStride (uint32) which gives the minimum record stride of the field.
 // Takes externalOnly (bool) which restricts targets to DAG vertices.
 //
 // Returns ast.Expr which is the wire.DAGEdgeSpec composite literal.
@@ -228,7 +236,7 @@ func (b *dagSpecBuilder) buildCollectionEdgeSpec(field *schema.FieldDeclaration,
 // buildUnionSliceEdgeSpec constructs a wire.DAGEdgeSpec when targetSection holds unions.
 //
 // Takes fieldOffset (uint32) which locates the slice field in its record.
-// Takes minStride (uint32) which gives the minimum record stride for this field.
+// Takes minStride (uint32) which gives the minimum record stride of the field.
 // Takes targetSlot (string) which names the union vector slot constant.
 // Takes targetSection (*schema.ResolvedSection) which describes the slice section.
 // Takes externalOnly (bool) which restricts targets to DAG vertices.
@@ -241,28 +249,18 @@ func (b *dagSpecBuilder) buildUnionSliceEdgeSpec(
 	targetSection *schema.ResolvedSection,
 	externalOnly bool,
 ) (ast.Expr, bool) {
-	if targetSection.ElementType == nil || targetSection.ElementType.Kind != schema.TypeNamed {
-		return nil, false
-	}
-	unionDeclaration, found := b.emitter.isUnion(targetSection.ElementType.Name)
-	if !found {
-		return nil, false
-	}
-	armStart, armCount := appendDAGUnionArms(unionDeclaration, b.vertexIndex, b.nodeIndex, externalOnly, &b.arms)
+	armStart, armCount := b.emitter.unionSliceArms(targetSection, b.vertexIndex, b.nodeIndex, externalOnly, &b.arms)
 	if armCount == 0 {
 		return nil, false
 	}
-	return dagEdgeSpecExpr(dagEdgeInput{
-		fieldOffset: fieldOffset, minStride: minStride, targetSlot: targetSlot,
-		armStart: armStart, armCount: armCount, targetVertex: -1, targetNode: -1, kindName: "DAGEdgeUnionSlice",
-	}), true
+	return unionSliceEdgeSpecExpr(fieldOffset, minStride, targetSlot, armStart, armCount), true
 }
 
 // buildRefVectorEdgeSpec constructs a wire.DAGEdgeSpec for a reference vector targeting a
 // DAG vertex.
 //
 // Takes fieldOffset (uint32) which locates the slice field in its record.
-// Takes minStride (uint32) which gives the minimum record stride for this field.
+// Takes minStride (uint32) which gives the minimum record stride of the field.
 // Takes targetSlot (string) which names the reference vector slot constant.
 // Takes targetSection (*schema.ResolvedSection) which describes the reference vector.
 //
@@ -358,7 +356,7 @@ func (e *emitter) emitDAGComponentVerifier(component *schema.StronglyConnectedCo
 // Takes component (*schema.StronglyConnectedComponent) which identifies the DAG.
 // Takes vertices ([]*schema.RecordDeclaration) which lists DAG vertices in order.
 //
-// Returns *dagSpecBuilder ready to collect edges.
+// Returns *dagSpecBuilder which is ready to collect edges.
 // Returns []*schema.RecordDeclaration which lists intermediate records in walk order.
 func (e *emitter) newDAGSpecBuilder(
 	component *schema.StronglyConnectedComponent,
@@ -450,6 +448,88 @@ func (e *emitter) emitDAGVerifyWrapper(anchorName, specName string) {
 	e.end()
 }
 
+// appendDAGUnionArms appends wire.DAGUnionArm literals for record variants that target a
+// DAG vertex or intermediate.
+//
+// Takes unionDeclaration (*schema.UnionDeclaration) which declares the variants.
+// Takes vertexIndexByRecord (map[string]int) which maps vertex names to indices.
+// Takes nodeIndexByRecord (map[string]int) which maps intermediate names to indices.
+// Takes externalOnly (bool) which restricts targets to graph vertices.
+// Takes arms (*[]ast.Expr) which receives emitted wire.DAGUnionArm literals.
+//
+// Returns start (uint16) which is the starting index in arms.
+// Returns count (uint16) which is the number of arms appended, or zero after recording an
+// error when the table outgrows uint16 indices.
+func (e *emitter) appendDAGUnionArms(
+	unionDeclaration *schema.UnionDeclaration,
+	vertexIndexByRecord map[string]int,
+	nodeIndexByRecord map[string]int,
+	externalOnly bool,
+	arms *[]ast.Expr,
+) (start, count uint16) {
+	first := len(*arms)
+	for index := range unionDeclaration.Variants {
+		variant := &unionDeclaration.Variants[index]
+		if variant.PayloadKind != schema.UnionPayloadRecord || variant.Payload == nil {
+			continue
+		}
+		vertex, node, matched := resolveDAGTargets(variant.Payload.Name, vertexIndexByRecord, nodeIndexByRecord, externalOnly)
+		if !matched {
+			continue
+		}
+		*arms = append(*arms, dagUnionArmExpr(vertex, node, variant.Tag))
+	}
+	return e.specTableRange(first, len(*arms), "DAG union arm")
+}
+
+// unionSliceArms appends the DAG arms of the union element type of a union slice section.
+//
+// Takes targetSection (*schema.ResolvedSection) which describes the slice section.
+// Takes vertexIndexByRecord (map[string]int) which maps vertex names to indices.
+// Takes nodeIndexByRecord (map[string]int) which maps intermediate names to indices.
+// Takes externalOnly (bool) which restricts targets to graph vertices.
+// Takes arms (*[]ast.Expr) which receives emitted wire.DAGUnionArm literals.
+//
+// Returns start (uint16) which is the starting index in arms.
+// Returns count (uint16) which is zero when the section holds no matching union.
+func (e *emitter) unionSliceArms(
+	targetSection *schema.ResolvedSection,
+	vertexIndexByRecord, nodeIndexByRecord map[string]int,
+	externalOnly bool,
+	arms *[]ast.Expr,
+) (start, count uint16) {
+	if targetSection.ElementType == nil || targetSection.ElementType.Kind != schema.TypeNamed {
+		return 0, 0
+	}
+	unionDeclaration, found := e.isUnion(targetSection.ElementType.Name)
+	if !found {
+		return 0, 0
+	}
+	return e.appendDAGUnionArms(unionDeclaration, vertexIndexByRecord, nodeIndexByRecord, externalOnly, arms)
+}
+
+// specTableRange converts a [first, end) range of a verifier spec table to uint16 start
+// and count values.
+//
+// The wire spec tables index entries with uint16. A range that does not fit records a
+// wrapped errVerifierSpecOverflow so that generation fails instead of emitting wrong
+// indices.
+//
+// Takes first (int) which is the index of the first entry in the range.
+// Takes end (int) which is one past the last entry in the range.
+// Takes table (string) which names the table for the error message.
+//
+// Returns start (uint16) which is first, or zero after an error.
+// Returns count (uint16) which is end minus first, or zero after an error.
+func (e *emitter) specTableRange(first, end int, table string) (start, count uint16) {
+	if first < 0 || first > math.MaxUint16 || end < 0 || end > math.MaxUint16 || end < first {
+		e.failWith(fmt.Errorf("%w: %s table range [%d, %d)", errVerifierSpecOverflow, table, first, end))
+		return 0, 0
+	}
+	start, last := uint16(first), uint16(end)
+	return start, last - start
+}
+
 // fieldEpochMinStride returns the minimum record stride required for field, or 0 for
 // epoch 0.
 //
@@ -462,39 +542,6 @@ func fieldEpochMinStride(record *schema.RecordDeclaration, field *schema.FieldDe
 		return record.Epochs[field.Since].EndOffset
 	}
 	return 0
-}
-
-// appendDAGUnionArms appends wire.DAGUnionArm literals for record variants that target a
-// DAG vertex or intermediate.
-//
-// Takes unionDeclaration (*schema.UnionDeclaration) which declares the variants.
-// Takes vertexIndexByRecord (map[string]int) which maps vertex names to indices.
-// Takes nodeIndexByRecord (map[string]int) which maps intermediate names to indices.
-// Takes externalOnly (bool) which restricts targets to graph vertices.
-// Takes arms (*[]ast.Expr) which receives emitted wire.DAGUnionArm literals.
-//
-// Returns start (uint16) which is the starting index in arms.
-// Returns count (uint16) which is the number of arms appended.
-func appendDAGUnionArms(
-	unionDeclaration *schema.UnionDeclaration,
-	vertexIndexByRecord map[string]int,
-	nodeIndexByRecord map[string]int,
-	externalOnly bool,
-	arms *[]ast.Expr,
-) (start, count uint16) {
-	start = safeUint16(len(*arms))
-	for index := range unionDeclaration.Variants {
-		variant := &unionDeclaration.Variants[index]
-		if variant.PayloadKind != schema.UnionPayloadRecord || variant.Payload == nil {
-			continue
-		}
-		vertex, node, matched := resolveDAGTargets(variant.Payload.Name, vertexIndexByRecord, nodeIndexByRecord, externalOnly)
-		if !matched {
-			continue
-		}
-		*arms = append(*arms, dagUnionArmExpr(vertex, node, variant.Tag))
-	}
-	return start, safeUint16(len(*arms)) - start
 }
 
 // resolveDAGTargets looks up a record name in the vertex and intermediate tables.
@@ -589,4 +636,20 @@ func signedIntExpr(value int) ast.Expr {
 		return unary(token.SUB, integer(-value))
 	}
 	return integer(value)
+}
+
+// unionSliceEdgeSpecExpr builds a wire.DAGEdgeSpec literal for a union slice edge.
+//
+// Takes fieldOffset (uint32) which locates the slice field in its record.
+// Takes minStride (uint32) which gives the minimum record stride of the field.
+// Takes targetSlot (string) which names the union vector slot constant.
+// Takes armStart (uint16) which is the first arm index.
+// Takes armCount (uint16) which counts the arms.
+//
+// Returns ast.Expr which is the wire.DAGEdgeSpec composite literal.
+func unionSliceEdgeSpecExpr(fieldOffset, minStride uint32, targetSlot string, armStart, armCount uint16) ast.Expr {
+	return dagEdgeSpecExpr(dagEdgeInput{
+		fieldOffset: fieldOffset, minStride: minStride, targetSlot: targetSlot,
+		armStart: armStart, armCount: armCount, targetVertex: -1, targetNode: -1, kindName: "DAGEdgeUnionSlice",
+	})
 }

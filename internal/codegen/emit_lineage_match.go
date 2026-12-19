@@ -65,7 +65,6 @@ func (l *lineageEmitter) emitRevisionMatcher() {
 // unsalted dispatch.
 func (l *lineageEmitter) emitRevisionMatcherTables() {
 	count := len(l.revisions)
-	root := l.rootName
 	revisions := make([]ast.Expr, count)
 	fpLo := make([]ast.Expr, count)
 	fpHi := make([]ast.Expr, count)
@@ -74,11 +73,12 @@ func (l *lineageEmitter) emitRevisionMatcherTables() {
 	for slot := range count {
 		revisionIndex := count - 1 - slot
 		suffix := l.revisionSuffix(revisionIndex)
-		fingerprint := identifier(expectedFingerprintVariable(root + suffix))
+		identityRoot := l.revisionIdentityRoot(revisionIndex)
+		fingerprint := identifier(expectedFingerprintVariable(identityRoot + suffix))
 		revisions[slot] = identifier(l.revisionConstant(suffix))
 		fpLo[slot] = fingerprintLowWord(fingerprint)
 		fpHi[slot] = fingerprintHighWord(fingerprint)
-		compatIDs[slot] = identifier(expectedCompatibilityConstant(root + suffix))
+		compatIDs[slot] = identifier(expectedCompatibilityConstant(identityRoot + suffix))
 	}
 
 	l.group(token.VAR)

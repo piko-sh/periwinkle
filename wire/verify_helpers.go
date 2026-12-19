@@ -150,11 +150,11 @@ type StringRecordSpec struct {
 //
 // Returns error which is err.
 //
+//go:noinline
 //rocq:allocates 0 claim=P-PERF-ZEROALLOC
 //rocq:no-narrowing claim=P-CODEGEN-DET
 //rocq:nopanic claim=P-CODEGEN-DET
 //rocq:ensures result == err claim=P-CODEGEN-DET
-//go:noinline
 func FailVerify(
 	diagnostic *VerifyDiagnostic,
 	phase VerifyPhase,

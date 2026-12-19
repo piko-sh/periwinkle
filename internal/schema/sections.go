@@ -203,6 +203,7 @@ func buildSyntheticMapFields(field *FieldDeclaration) []FieldDeclaration {
 		Element:     nil,
 		Key:         nil,
 		Value:       nil,
+		Qualifier:   "",
 		Name:        "",
 		Position:    field.Position,
 		ArrayLength: 0,
@@ -347,6 +348,12 @@ func assignEpochOrderedIDs(definition *Schema, vectors []pendingFixedVector, use
 		vector := &vectors[index]
 		requests = append(requests, sectionRequest{name: vector.name, target: &vector.sectionID, epoch: vector.introducedEpoch})
 	}
+	if definition.UsesValue {
+		requests = append(requests,
+			sectionRequest{name: syntheticValueNodeSectionName, target: &definition.ValueNodeSectionID, epoch: definition.ValueIntroducedEpoch},
+			sectionRequest{name: syntheticValueMapSectionName, target: &definition.ValueMapSectionID, epoch: definition.ValueIntroducedEpoch},
+		)
+	}
 	slices.SortStableFunc(requests, func(left, right sectionRequest) int { return cmp.Compare(left.epoch, right.epoch) })
 	nextID := SectionIDFirstSchema
 	for _, request := range requests {
@@ -486,7 +493,7 @@ func wireOneFieldTarget(definition *Schema, field *FieldDeclaration) {
 				field.HasTargetSection = true
 			}
 		}
-	case TypeScalar, TypeString, TypeBytes, TypeArray:
+	case TypeScalar, TypeString, TypeBytes, TypeArray, TypeValue:
 	}
 }
 
@@ -502,6 +509,9 @@ func buildSortedSectionTable(definition *Schema, vectors []pendingFixedVector) {
 	if definition.UsesBlobs {
 		total++
 	}
+	if definition.UsesValue {
+		total += 2
+	}
 
 	sections := make([]ResolvedSection, 0, total)
 	if definition.UsesStrings {
@@ -513,20 +523,82 @@ func buildSortedSectionTable(definition *Schema, vectors []pendingFixedVector) {
 
 	sections = appendRecordSections(definition, sections)
 	sections = appendVectorSections(definition, vectors, sections)
+	if definition.UsesValue {
+		sections = appendValueSections(definition, sections)
+	}
 
 	slices.SortFunc(sections, func(left, right ResolvedSection) int {
 		return cmp.Compare(left.SectionID, right.SectionID)
 	})
 
 	definition.sectionByID = make(map[uint16]int, len(sections))
+	assignSectionSlots(definition, sections)
+	definition.Sections = sections
+}
+
+// assignSectionSlots records each section's directory slot and cross-references records
+// and synthetic dynamic value sections.
+//
+// Takes definition (*Schema) which receives the slot assignments.
+// Takes sections ([]ResolvedSection) which holds the sorted section table.
+func assignSectionSlots(definition *Schema, sections []ResolvedSection) {
 	for slot := range sections {
 		sections[slot].Slot = uint16(slot)
-		definition.sectionByID[sections[slot].SectionID] = slot
+		sectionID := sections[slot].SectionID
+		definition.sectionByID[sectionID] = slot
 		if sections[slot].Kind == SectionKindRecordTable && sections[slot].RecordIndex >= 0 {
 			definition.Records[sections[slot].RecordIndex].Slot = uint16(slot)
 		}
+		if !definition.UsesValue {
+			continue
+		}
+		switch sectionID {
+		case definition.ValueNodeSectionID:
+			definition.ValueNodeSlot = uint16(slot)
+		case definition.ValueMapSectionID:
+			definition.ValueMapSlot = uint16(slot)
+		}
 	}
-	definition.Sections = sections
+}
+
+// appendValueSections appends the synthetic _Value and _ValueMapEntry record tables.
+//
+// Takes definition (*Schema) which supplies the assigned dynamic value section IDs.
+// Takes sections ([]ResolvedSection) which receives the appended sections.
+//
+// Returns []ResolvedSection which includes the two synthetic dynamic value tables.
+func appendValueSections(definition *Schema, sections []ResolvedSection) []ResolvedSection {
+	nodeSection := ResolvedSection{
+		ElementType:              nil,
+		Name:                     syntheticValueNodeSectionName,
+		OwnerRecord:              "",
+		OwnerField:               "",
+		RecordIndex:              -1,
+		Stride:                   ValueNodeStride,
+		IntroducedEpoch:          definition.ValueIntroducedEpoch,
+		SectionID:                definition.ValueNodeSectionID,
+		Slot:                     0,
+		ReferenceTargetSectionID: 0,
+		Kind:                     SectionKindRecordTable,
+		IsReferenceVector:        false,
+		ElementRawIEEE754:        false,
+	}
+	mapSection := ResolvedSection{
+		ElementType:              nil,
+		Name:                     syntheticValueMapSectionName,
+		OwnerRecord:              "",
+		OwnerField:               "",
+		RecordIndex:              -1,
+		Stride:                   ValueMapEntryStride,
+		IntroducedEpoch:          definition.ValueIntroducedEpoch,
+		SectionID:                definition.ValueMapSectionID,
+		Slot:                     0,
+		ReferenceTargetSectionID: 0,
+		Kind:                     SectionKindRecordTable,
+		IsReferenceVector:        false,
+		ElementRawIEEE754:        false,
+	}
+	return append(sections, nodeSection, mapSection)
 }
 
 // makeSlabSection constructs a ResolvedSection for StringSlab or BlobSlab.
@@ -687,7 +759,7 @@ func classifySliceField(definition *Schema, recordIndex, fieldIndex int) (pendin
 	case TypeScalar:
 		base.stride = element.Scalar.Size()
 		return base, true, Diagnostic{}
-	case TypeString, TypeBytes:
+	case TypeString, TypeBytes, TypeValue:
 		base.stride = ReferenceSize
 		return base, true, Diagnostic{}
 	case TypeArray:
@@ -753,4 +825,104 @@ func classifyNamedSliceElement(
 		position,
 		fmt.Sprintf("unknown slice element type %q", element.Name),
 	)
+}
+
+// computeSlabUsage tracks string and blob references across epochs.
+//
+// Takes definition (*Schema) which supplies the schema.
+func computeSlabUsage(definition *Schema) {
+	for recordIndex := range definition.Records {
+		record := &definition.Records[recordIndex]
+		for fieldIndex := range record.Fields {
+			recordFieldSlabUsage(definition, record, &record.Fields[fieldIndex])
+		}
+	}
+}
+
+// recordFieldSlabUsage updates schema string and blob slab flags for one record field.
+//
+// Takes definition (*Schema) which supplies the schema.
+// Takes record (*RecordDeclaration) which supplies the record declaration.
+// Takes field (*FieldDeclaration) which supplies the field declaration.
+func recordFieldSlabUsage(definition *Schema, record *RecordDeclaration, field *FieldDeclaration) {
+	effectiveEpoch := max(record.IntroducedEpoch, field.Since)
+	usesString, usesBlob, usesValue := fieldSlabUsage(definition, &field.Type)
+	if usesValue {
+		if !definition.UsesValue || effectiveEpoch < definition.ValueIntroducedEpoch {
+			definition.ValueIntroducedEpoch = effectiveEpoch
+		}
+		definition.UsesValue = true
+		usesString = true
+		usesBlob = true
+	}
+	if usesString {
+		definition.UsesStrings = true
+		if effectiveEpoch == 0 {
+			definition.Epoch0UsesStrings = true
+		}
+	}
+	if usesBlob {
+		definition.UsesBlobs = true
+		if effectiveEpoch == 0 {
+			definition.Epoch0UsesBlobs = true
+		}
+	}
+}
+
+// fieldSlabUsage checks whether a field or its union cases reference a slab or value
+// type.
+//
+// Takes definition (*Schema) which supplies the schema.
+// Takes expression (*TypeExpression) which describes the type expression.
+//
+// Returns bool which reports whether a string slab is needed.
+// Returns bool which reports whether a blob slab is needed.
+// Returns bool which reports whether dynamic value sections are needed.
+func fieldSlabUsage(definition *Schema, expression *TypeExpression) (usesStrings, usesBlobs, usesValue bool) {
+	switch expression.Kind {
+	case TypeString:
+		return true, false, false
+	case TypeBytes:
+		return false, true, false
+	case TypeValue:
+		return true, true, true
+	case TypeSlice:
+		if expression.Element == nil {
+			return false, false, false
+		}
+		return fieldSlabUsage(definition, expression.Element)
+	case TypeNamed:
+		unionDeclaration, ok := definition.UnionByName(expression.Name)
+		if !ok {
+			return false, false, false
+		}
+		return unionSlabUsage(unionDeclaration)
+	default:
+		return false, false, false
+	}
+}
+
+// unionSlabUsage reports whether any variant of unionDeclaration uses strings, blobs or
+// dynamic values.
+//
+// Takes unionDeclaration (*UnionDeclaration) which supplies the union declaration.
+//
+// Returns bool which reports whether a string slab is needed.
+// Returns bool which reports whether a blob slab is needed.
+// Returns bool which reports whether dynamic value sections are needed.
+func unionSlabUsage(unionDeclaration *UnionDeclaration) (usesStrings, usesBlobs, usesValue bool) {
+	for index := range unionDeclaration.Variants {
+		switch unionDeclaration.Variants[index].PayloadKind {
+		case UnionPayloadString:
+			usesStrings = true
+		case UnionPayloadBytes:
+			usesBlobs = true
+		case UnionPayloadValue:
+			usesStrings = true
+			usesBlobs = true
+			usesValue = true
+		case UnionPayloadUnit, UnionPayloadScalar, UnionPayloadEnum, UnionPayloadRecord:
+		}
+	}
+	return usesStrings, usesBlobs, usesValue
 }

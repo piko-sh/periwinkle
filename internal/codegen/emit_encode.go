@@ -34,6 +34,9 @@ const (
 
 	// symbolResetSlice names wire.ResetSlice in generated Reset methods.
 	symbolResetSlice = "ResetSlice"
+
+	// symbolLimitsField names EncodeOptions.Limits in generated encoders.
+	symbolLimitsField = "Limits"
 )
 
 // schemaHasFixedVectors reports whether the schema declares any fixed-width vector
@@ -110,6 +113,9 @@ func (e *emitter) emitRootEncoder() {
 	encoderType := e.rootName + encoderSuffix
 	if e.fixedRoot() {
 		e.beginType(encoderType, structOf(nil), false)
+		if e.scope.surface.verifyOnEncode() {
+			e.member(parameter(pointerTo(wireVerifyLimits), limitsID.Name))
+		}
 		e.end()
 		e.function(symbolReset, encoderReceiver(encoderType), signature(nil, nil), blockOf())
 		e.emitWriteRecord(encoderType, e.root)
@@ -351,13 +357,22 @@ func (e *emitter) emitDAGRootEntryTypes() {
 
 // emitEncoderStruct groups pointer fields to shorten the region scanned by the GC.
 //
+// The value writer ends in only a few bytes without pointers, so it comes before the
+// string table, whose pointer-free tail is large.
+//
 // Returns *ast.StructType which holds the declared encoder fields.
 func (e *emitter) emitEncoderStruct() *ast.StructType {
 	encoderStruct := structOf(nil)
 	e.beginType(e.encoderCoreType(), encoderStruct, false)
 	if !e.multiRoot() && e.fixedRoot() {
+		if e.scope.surface.verifyOnEncode() {
+			e.member(parameter(pointerTo(wireVerifyLimits), limitsID.Name))
+		}
 		e.end()
 		return encoderStruct
+	}
+	if e.scope.surface.verifyOnEncode() {
+		e.member(parameter(pointerTo(wireVerifyLimits), limitsID.Name))
 	}
 	e.emitEncoderMapFields()
 	e.emitEncoderQueueFields()
@@ -367,12 +382,18 @@ func (e *emitter) emitEncoderStruct() *ast.StructType {
 	if e.schemaUsesDAGMapKeys() {
 		e.member(parameter(stringSliceType(), "mapKeys"))
 	}
+	if e.schema.UsesValue {
+		e.member(parameter(wireValueWriterType, symbolValueWriter))
+	}
 	if e.hasString {
 		e.member(parameter(selector(wireID, "StringTable"), encoderStringTable.Sel.Name))
 	}
 	if e.hasBlob {
 		e.member(parameter(uint64ID, "blobBytes"))
 		e.member(parameter(uint64ID, "blobCount"))
+	}
+	if e.schema.UsesValue {
+		e.member(parameter(wireValueCountsType, symbolValueCounts))
 	}
 	e.emitEncoderFixedVectorCountFields()
 	if slots := e.maxRootStringSlots(); slots > 0 {
@@ -447,8 +468,8 @@ func (e *emitter) emitEncoderCyclicComponentSliceFields() {
 	}
 }
 
-// emitEncoderFixedVectorSliceFields declares queues for sorted references, blobs and
-// unions.
+// emitEncoderFixedVectorSliceFields declares queues for sorted references, blobs, sorted
+// structs and unions.
 func (e *emitter) emitEncoderFixedVectorSliceFields() {
 	for index := range e.schema.Sections {
 		section := &e.schema.Sections[index]
@@ -463,14 +484,32 @@ func (e *emitter) emitEncoderFixedVectorSliceFields() {
 			e.member(parameter(arrayOf(nil, byteSliceType()), vectorBlobsPrefix+section.Name))
 			continue
 		}
-		unionDeclaration, found := e.isUnion(section.ElementType.Name)
-		if !found || section.ElementType.Kind != schema.TypeNamed {
+		if section.ElementType.Kind == schema.TypeValue {
+			e.member(parameter(arrayOf(nil, selector(wireID, "Value")), vectorValuesPrefix+section.Name))
 			continue
 		}
-		e.member(parameter(arrayOf(nil, identifier(e.scopedType(unionDeclaration.Name))), vectorUnionsPrefix+section.Name))
-		if e.hasString && unionHasStringVariant(unionDeclaration) {
-			e.member(parameter(uint32SliceType(), "vecStrRefs_"+section.Name))
+		if section.ElementType.Kind == schema.TypeNamed {
+			e.emitNamedFixedVectorSliceField(section)
 		}
+	}
+}
+
+// emitNamedFixedVectorSliceField declares encoder scratch slices for sorted structs and
+// unions stored in a fixed vector.
+//
+// Takes section (*schema.ResolvedSection) which describes the fixed vector.
+func (e *emitter) emitNamedFixedVectorSliceField(section *schema.ResolvedSection) {
+	if structDeclaration, found := e.isStruct(section.ElementType.Name); found && structDeclaration.SortedBy != "" && structDeclaration.SortedByFieldIndex >= 0 {
+		e.member(parameter(arrayOf(nil, identifier(e.scopedType(structDeclaration.Name))), sortedStructsPrefix+section.Name))
+		return
+	}
+	unionDeclaration, found := e.isUnion(section.ElementType.Name)
+	if !found {
+		return
+	}
+	e.member(parameter(arrayOf(nil, identifier(e.scopedType(unionDeclaration.Name))), vectorUnionsPrefix+section.Name))
+	if e.hasString && unionHasStringVariant(unionDeclaration) {
+		e.member(parameter(uint32SliceType(), "vecStrRefs_"+section.Name))
 	}
 }
 
@@ -513,6 +552,10 @@ func (e *emitter) emitEncoderReset() {
 	if e.hasBlob {
 		e.add(set(encoderBlobCount, token.ASSIGN, integer(0)))
 		e.add(set(encoderBlobBytes, token.ASSIGN, integer(0)))
+	}
+	if e.schema.UsesValue {
+		e.add(set(selector(encoderReceiverID, symbolValueCounts), token.ASSIGN, composite(wireValueCountsType)))
+		e.add(evaluate(invoke(selector(selector(encoderReceiverID, symbolValueWriter), symbolReset))))
 	}
 	e.emitResetRecordQueues()
 	e.emitResetDAGState()
@@ -614,8 +657,14 @@ func (e *emitter) emitResetFixedVectors() {
 			e.emitClearVectorQueue(sortedReferencesPrefix + section.Name)
 		case section.ElementType.Kind == schema.TypeBytes:
 			e.emitClearVectorQueue(vectorBlobsPrefix + section.Name)
+		case section.ElementType.Kind == schema.TypeValue:
+			e.emitClearVectorQueue(vectorValuesPrefix + section.Name)
 		case section.ElementType.Kind == schema.TypeNamed:
-			e.emitResetUnionVector(section)
+			if structDeclaration, found := e.isStruct(section.ElementType.Name); found && structDeclaration.SortedBy != "" && structDeclaration.SortedByFieldIndex >= 0 {
+				e.emitClearVectorQueue(sortedStructsPrefix + section.Name)
+			} else {
+				e.emitResetUnionVector(section)
+			}
 		}
 	}
 }
@@ -731,7 +780,7 @@ func (e *emitter) emitWriteInlineExpression(destinationExpression string, expres
 		for range level {
 			e.end()
 		}
-	case schema.TypeString, schema.TypeBytes, schema.TypeSlice, schema.TypeMap:
+	case schema.TypeString, schema.TypeBytes, schema.TypeSlice, schema.TypeMap, schema.TypeValue:
 	}
 }
 
@@ -741,6 +790,7 @@ func (e *emitter) emitEncoderMainMethod() {
 	root := e.rootName
 	if e.scope.surface.verifyOnEncode() {
 		e.emitCheckEncoded()
+		e.emitEncoderLimitsMethods(root)
 	}
 	fixed := e.fixedRoot()
 	salted := e.scope.surface.saltedIdentity()
@@ -760,6 +810,31 @@ func (e *emitter) emitEncoderMainMethod() {
 	e.emitEncoderWithOptions(root)
 }
 
+// emitEncoderLimitsMethods emits SetLimits and New<Root>EncoderWithLimits on
+// <Root>Encoder.
+//
+// Takes root (string) which names the root Go type.
+func (e *emitter) emitEncoderLimitsMethods(root string) {
+	encoderType := root + encoderSuffix
+	receiver := encoderReceiver(encoderType)
+	e.beginFunction("SetLimits", receiver, signature(parameters(parameterLimits()), nil))
+	e.begin(when(binaryExpression(limitsID, token.EQL, nilID)))
+	e.add(set(selector(encoderReceiverID, limitsID.Name), token.ASSIGN, nilID))
+	e.add(giveBack())
+	e.end()
+	e.add(set(selector(encoderReceiverID, limitsID.Name), token.ASSIGN, invoke(newID, unary(token.MUL, limitsID))))
+	e.end()
+
+	e.beginFunction(
+		"New"+encoderType+"WithLimits", nil,
+		signature(parameters(parameterLimits()), parameters(parameter(pointerTo(identifier(encoderType))))),
+	)
+	e.add(set(encoderID, token.DEFINE, unary(token.AND, composite(identifier(encoderType)))))
+	e.add(evaluate(invoke(selector(encoderID, "SetLimits"), limitsID)))
+	e.add(giveBack(encoderID))
+	e.end()
+}
+
 // emitCheckEncoded checks a newly encoded frame against the requested reader limits.
 func (e *emitter) emitCheckEncoded() {
 	e.directive(noInlineDirective)
@@ -772,12 +847,19 @@ func (e *emitter) emitCheckEncoded() {
 		e.checkEncodedFunctionName(), nil,
 		signature(inputs, parameters(parameter(errorID))),
 	)
-	e.add(set(limitsID, token.DEFINE, unary(token.MUL, selector(optionsID, "Limits"))))
+	if e.scope.surface.verifyOnEncodeDefault {
+		e.add(local(token.VAR, limitsID.Name, wireVerifyLimits))
+		e.begin(when(binaryExpression(selector(optionsID, symbolLimitsField), token.NEQ, nilID)))
+		e.add(set(limitsID, token.ASSIGN, unary(token.MUL, selector(optionsID, symbolLimitsField))))
+		e.otherwise(nil)
+		e.add(set(limitsID, token.ASSIGN, invoke(selector(wireID, "DefaultVerifyLimits"))))
+		e.end()
+	} else {
+		e.add(set(limitsID, token.DEFINE, unary(token.MUL, selector(optionsID, symbolLimitsField))))
+	}
 	if e.scope.surface.saltedIdentity() {
 		e.begin(when(binaryExpression(binaryExpression(identityID, token.EQL, nilID), token.LAND, binaryExpression(lengthOf(selector(optionsID, "FingerprintSalt")), token.GTR, integer(0)))))
-		computedID := identifier("computedIdentity")
-		e.add(set(computedID, token.DEFINE, invoke(identifier("New"+e.identityTypeName()), selector(optionsID, "FingerprintSalt"))))
-		e.add(set(identityID, token.ASSIGN, unary(token.AND, computedID)))
+		e.add(set(identityID, token.ASSIGN, invoke(newID, invoke(identifier("New"+e.identityTypeName()), selector(optionsID, "FingerprintSalt")))))
 		e.end()
 		e.add(giveBack(invoke(identifier(e.verifyFunctionName()), identifier("frame"), unary(token.AND, limitsID), identityID, nilID)))
 	} else {
@@ -787,7 +869,11 @@ func (e *emitter) emitCheckEncoded() {
 }
 
 // emitEncodeLimitsCheck verifies the written frame when the caller passed
-// wire.WithEncodeLimits, and drops the frame when verification fails.
+// wire.WithEncodeLimits, the encoder holds limits, or verify_on_encode_default is set,
+// and drops the frame when verification fails.
+//
+// The encoder core method copies the encoder limits into options before writing, so
+// options.Limits already holds the limits that apply.
 //
 // Takes identityArgument (ast.Expr) which passes the identity pointer or nil.
 func (e *emitter) emitEncodeLimitsCheck(identityArgument ast.Expr) {
@@ -799,14 +885,15 @@ func (e *emitter) emitEncodeLimitsCheck(identityArgument ast.Expr) {
 		arguments = append(arguments, identityArgument)
 	}
 	arguments = append(arguments, unary(token.AND, optionsID))
-	e.add(ifStatement(
-		nil, binaryExpression(binaryExpression(errID, token.EQL, nilID), token.LAND, binaryExpression(selector(optionsID, "Limits"), token.NEQ, nilID)),
-		blockOf(ifStatement(
-			set(errID, token.ASSIGN, invoke(identifier(e.checkEncodedFunctionName()), arguments...)),
-			errNotNil(), blockOf(set(outputID, token.ASSIGN, nilID)), nil,
-		)),
-		nil,
-	))
+	checkStatement := ifStatement(
+		set(errID, token.ASSIGN, invoke(identifier(e.checkEncodedFunctionName()), arguments...)),
+		errNotNil(), blockOf(set(outputID, token.ASSIGN, nilID)), nil,
+	)
+	var condition ast.Expr = binaryExpression(errID, token.EQL, nilID)
+	if !e.scope.surface.verifyOnEncodeDefault {
+		condition = binaryExpression(condition, token.LAND, binaryExpression(selector(optionsID, symbolLimitsField), token.NEQ, nilID))
+	}
+	e.add(ifStatement(nil, condition, blockOf(checkStatement), nil))
 }
 
 // checkEncodedFunctionName returns the name of the root's pwkCheckEncoded helper.
@@ -816,7 +903,7 @@ func (e *emitter) checkEncodedFunctionName() string {
 	if e.scope.typeSuffix == "" {
 		return "pwk" + checkEncodedSymbol + e.rootName
 	}
-	return e.internalSymbol(checkEncodedSymbol)
+	return e.rootHelperName(e.internalSymbol(checkEncodedSymbol))
 }
 
 // emitEncoderForwardingMethod emits a thin public or internal entry point that forwards
@@ -892,8 +979,14 @@ func (e *emitter) emitEncoderCoreMethod(name string, hasIdentity, hasReusable bo
 		signature(methodParameters, parameters(parameter(byteSliceType()), parameter(errorID))),
 	)
 	e.add(returnIf(binaryExpression(rootID, token.EQL, nilID), nilID, wireErrInvalidValue))
-	if !e.scope.surface.verifyOnEncode() {
-		e.add(returnIf(binaryExpression(selector(optionsID, "Limits"), token.NEQ, nilID), nilID, wireErrUnsupportedFlags))
+	if e.scope.surface.verifyOnEncode() {
+		e.add(ifStatement(
+			nil, binaryExpression(selector(optionsID, symbolLimitsField), token.EQL, nilID),
+			blockOf(set(selector(optionsID, symbolLimitsField), token.ASSIGN, selector(encoderReceiverID, limitsID.Name))),
+			nil,
+		))
+	} else {
+		e.add(returnIf(binaryExpression(selector(optionsID, symbolLimitsField), token.NEQ, nilID), nilID, wireErrUnsupportedFlags))
 	}
 	fixed := e.fixedRoot()
 	if !fixed && hasReusable {

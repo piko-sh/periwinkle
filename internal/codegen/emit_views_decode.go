@@ -161,7 +161,7 @@ func (e *emitter) optionalArenaElementType(field *schema.FieldDeclaration) (stri
 		return "", false
 	}
 	switch field.Type.Kind {
-	case schema.TypeScalar, schema.TypeArray, schema.TypeString:
+	case schema.TypeScalar, schema.TypeArray, schema.TypeString, schema.TypeValue:
 	case schema.TypeNamed:
 		_, isEnum := e.isEnum(field.Type.Name)
 		_, isStruct := e.isStruct(field.Type.Name)
@@ -518,6 +518,9 @@ func (e *emitter) emitUnionVariantDecodeCase(variant *schema.UnionVariant, wrapN
 	case schema.UnionPayloadRecord:
 		e.add(giveBack(composite(identifier(wrapName),
 			keyed(valueFieldName, invoke(selector(decodeContextID, symbolRecordLookup+variant.Payload.Name), viewDocument, binaryExpression(viewPayload, token.SUB, integer(1)))))))
+	case schema.UnionPayloadValue:
+		e.add(multiSet(expressions(valueID, blankID), token.DEFINE, invoke(selector(viewReceiverID, symbolUnionAccessor+variant.Name))))
+		e.add(giveBack(composite(identifier(wrapName), keyed(valueFieldName, invoke(selector(valueID, symbolDecode))))))
 	}
 }
 
@@ -877,6 +880,14 @@ func (e *emitter) emitDecodeRecordFieldStatement(field *schema.FieldDeclaration,
 	case schema.TypeBytes:
 		e.add(set(selector(outputID, name), token.ASSIGN,
 			decodeBlobCall(document, contextBlobArena, invoke(selector(viewReceiverID, name+field.ReferenceMethodSuffix())))))
+	case schema.TypeValue:
+		if field.Layout.HasBitmask {
+			e.begin(ifStatement(multiSet(expressions(valueID, okID), token.DEFINE, invoke(selector(viewReceiverID, name))), okID, blockOf(), nil))
+			e.emitDecodeOptionalAssignment(owner, field, invoke(selector(valueID, symbolDecode)))
+			e.end()
+		} else {
+			e.add(set(selector(outputID, name), token.ASSIGN, invoke(selector(invoke(selector(viewReceiverID, name)), symbolDecode))))
+		}
 	case schema.TypeNamed:
 		e.emitDecodeNamedFieldStatement(field, name, document, owner)
 	case schema.TypeSlice:
@@ -1034,6 +1045,8 @@ func (e *emitter) emitDecodeSliceFieldStatement(field *schema.FieldDeclaration, 
 			indexed(sliceID, indexID), token.ASSIGN,
 			decodeBlobCall(document, contextBlobArena, invoke(selector(viewReceiverID, name+"ReferenceAt"), indexID)),
 		))
+	case schema.TypeValue:
+		e.add(set(indexed(sliceID, indexID), token.ASSIGN, invoke(selector(elementCall(name, indexID), symbolDecode))))
 	case schema.TypeNamed:
 		e.emitDecodeNamedItem(element, indexed(sliceID, indexID), elementCall(name, indexID), document)
 	case schema.TypeSlice, schema.TypeMap:
@@ -1159,6 +1172,8 @@ func (e *emitter) emitDecodeMapFieldStatement(field *schema.FieldDeclaration, na
 				indexed(targetMapID, decodedKeyID), token.ASSIGN,
 				decodeBlobCall(document, contextBlobArena, invoke(selector(viewReceiverID, "pwk"+name+"ValueReferenceAt"), indexID)),
 			))
+		case schema.TypeValue:
+			e.add(set(indexed(targetMapID, decodedKeyID), token.ASSIGN, invoke(selector(invoke(selector(viewReceiverID, name+symbolValueAt), indexID), symbolDecode))))
 		case schema.TypeNamed:
 			e.emitDecodeNamedItem(valueExpression, indexed(targetMapID, decodedKeyID), invoke(selector(viewReceiverID, name+symbolValueAt), indexID), document)
 		case schema.TypeSlice, schema.TypeMap:

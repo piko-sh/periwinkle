@@ -381,7 +381,7 @@ func (e *emitter) emitHoistedLeafFieldAssignment(field *schema.FieldDeclaration,
 			helper = e.internalSymbol("DecodeString16")
 		}
 		e.add(set(target, token.ASSIGN, invoke(identifier(helper), identifier(symbolStringOffsets), identifier(symbolStringArena), readRef)))
-	case schema.TypeBytes, schema.TypeArray, schema.TypeSlice, schema.TypeMap:
+	case schema.TypeBytes, schema.TypeArray, schema.TypeSlice, schema.TypeMap, schema.TypeValue:
 	}
 }
 

@@ -49,7 +49,7 @@ func TestAllowsImport(t *testing.T) {
 		allowed    bool
 	}{
 		{"facade imports the parser", archtest.ModulePath, parser, true},
-		{"facade does not import wire", archtest.ModulePath, archtest.WirePath, false},
+		{"facade imports wire", archtest.ModulePath, archtest.WirePath, true},
 		{"schema imports allowed standard packages", schema, "encoding/binary", true},
 		{"schema does not import the facade", schema, archtest.ModulePath, false},
 		{"parser imports schema", parser, schema, true},

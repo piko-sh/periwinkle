@@ -52,6 +52,53 @@ func TestInspectRejectsExtraSalts(t *testing.T) {
 	}
 }
 `
+	dynamicValueJSONTest = `package dynval_pwk
+
+import (
+	"bytes"
+	"strings"
+	"testing"
+
+	"piko.sh/periwinkle"
+)
+
+func TestDynamicValueJSON(t *testing.T) {
+	input := sampleEnvelope()
+	frame, err := EncodeEnvelope(nil, &input)
+	if err != nil {
+		t.Fatalf("EncodeEnvelope: %v", err)
+	}
+	generated, err := InspectEnvelopeJSON(frame, nil)
+	if err != nil {
+		t.Fatalf("InspectEnvelopeJSON: %v", err)
+	}
+	text := string(generated)
+	for _, want := range []string{
+		"\"flag\":true",
+		"\"neg\":-7",
+		"\"pos\":99",
+		"\"msg\":\"hello\"",
+		"\"empty\":null",
+		"\"Optional\":null",
+		"\"inner\":\"ok\"",
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("JSON %s is missing %s", text, want)
+		}
+	}
+	parsed, err := periwinkle.Parse([]byte(dynamicValueSchemaSource))
+	if err != nil {
+		t.Fatalf("periwinkle.Parse: %v", err)
+	}
+	runtime, err := periwinkle.InspectJSON(parsed, frame, nil, 0)
+	if err != nil {
+		t.Fatalf("periwinkle.InspectJSON: %v", err)
+	}
+	if !bytes.Equal(runtime, generated) {
+		t.Fatalf("runtime JSON differs:\nruntime:   %s\ngenerated: %s", runtime, generated)
+	}
+}
+`
 )
 
 func TestGeneratedJSONInspectorsRejectExtraSalts(t *testing.T) {
@@ -63,4 +110,11 @@ func TestGeneratedJSONInspectorsRejectExtraSalts(t *testing.T) {
 	generated := writeGeneratedPackage(t, directory, definition.Package, files)
 	require.NoError(t, os.WriteFile(filepath.Join(generated, "json_salt_test.go"), []byte(jsonSaltTests), 0o600))
 	runGoTest(t, directory, "-count=1", "./...")
+}
+
+func TestGeneratedJSONRendersDynamicValues(t *testing.T) {
+	t.Parallel()
+	runtimeTest := dynamicValueJSONTest + "\nconst dynamicValueSchemaSource = `" + dynamicValueSchema + "`\n"
+	directory := writeDynamicValuePackage(t, Options{EmitJSONInspect: true}, "json_runtime_test.go", runtimeTest)
+	runGoTest(t, directory, "./...")
 }

@@ -188,4 +188,12 @@ type EmitConfig struct {
 
 	// HasVerifyOnEncode reports whether verify_on_encode was declared in the emit block.
 	HasVerifyOnEncode bool
+
+	// VerifyOnEncodeDefault verifies every encoded frame with DefaultVerifyLimits when no
+	// explicit Limits are provided and HasVerifyOnEncodeDefault is true.
+	VerifyOnEncodeDefault bool
+
+	// HasVerifyOnEncodeDefault reports whether verify_on_encode_default was declared in the
+	// emit block.
+	HasVerifyOnEncodeDefault bool
 }

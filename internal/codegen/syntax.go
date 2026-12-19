@@ -653,7 +653,14 @@ func (s *syntax) render(packageName string, directives, narrowing bool) ([]byte,
 	}
 	source := sourceBuffer{tree: s, content: bytes.Buffer{}, writes: 0}
 	source.content.Grow(min(verbatimBytes*renderedGrowthFactor, s.limit()))
-	source.text(generatedNote)
+	headerVersion := ""
+	if s.output != nil {
+		headerVersion = s.output.generatorVersion
+	}
+	if headerVersion == "" {
+		headerVersion = resolveGeneratorVersion("")
+	}
+	source.text(generatedNotePrefix + headerVersion + generatedNoteSuffix)
 	if directives {
 		source.text("//rocq:noimport encoding/json,reflect,unsafe scope=direct claim=P-CODEGEN-PERF\n")
 		if narrowing {

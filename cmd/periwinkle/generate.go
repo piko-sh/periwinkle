@@ -554,7 +554,7 @@ func buildGeneratedFiles(ctx context.Context,
 	seenNames := make(map[string]struct{}, len(paths))
 
 	for _, schemaPath := range paths {
-		parsed, code := loadAndVetSchema(ctx, "generate", configuration.inputs.rootDirectory, schemaPath, configuration.inputs.maxBytes, &configuration.inputs.maxTotalBytes, stderr)
+		parsed, code := loadSchema(ctx, "generate", configuration.inputs.rootDirectory, schemaPath, configuration.inputs.maxBytes, &configuration.inputs.maxTotalBytes, stderr)
 		if code != exitSuccess {
 			return nil, code
 		}
@@ -562,11 +562,17 @@ func buildGeneratedFiles(ctx context.Context,
 			fmt.Fprintf(stderr, generateErrorFormat, periwinkle.ErrGeneratedOutputLimit)
 			return nil, exitFailure
 		}
-		files, err := periwinkle.GenerateContext(ctx, parsed, configuration.generateOptions(remainingOutput)...)
+		result, err := periwinkle.GenerateWithDiagnosticsContext(ctx, parsed, configuration.generateOptions(remainingOutput)...)
 		if err != nil {
+			if vetErr, ok := errors.AsType[*periwinkle.VetError](err); ok {
+				printDiagnostics(ctx, vetErr.Diagnostics, stderr)
+				return nil, exitFailure
+			}
 			fmt.Fprintf(stderr, "periwinkle generate: %s: %v\n", schemaPath, err)
 			return nil, configuration.classifyGenerationError(err)
 		}
+		printDiagnostics(ctx, result.Diagnostics, stderr)
+		files := result.Files
 		for index := range files {
 			name := files[index].Name
 			if _, exists := seenNames[name]; exists {

@@ -593,3 +593,100 @@ type Root record {
 	}
 	require.Equal(t, []string{"A", "B", "New", "Pinned"}, names)
 }
+
+const (
+	sortedPostingDigestTest = `package posting_pwk
+
+import (
+	"errors"
+	"testing"
+
+	"piko.sh/periwinkle/wire/digest"
+)
+
+func TestSortedStructDigests(t *testing.T) {
+	input := samplePostingIndex()
+	frame, err := EncodeIndex(nil, &input)
+	if err != nil {
+		t.Fatalf("EncodeIndex: %v", err)
+	}
+	view, err := OpenIndex(frame, nil)
+	if err != nil {
+		t.Fatalf("OpenIndex: %v", err)
+	}
+	valueDigest, err := input.Digest()
+	if err != nil {
+		t.Fatalf("value Digest: %v", err)
+	}
+	digester := digest.AcquireDigester()
+	view.DigestTo(digester)
+	viewDigest, err := digester.Sum()
+	digest.ReleaseDigester(digester)
+	if err != nil {
+		t.Fatalf("view Digest: %v", err)
+	}
+	frameDigest, err := DigestIndexFrame(frame, nil, nil)
+	if err != nil {
+		t.Fatalf("frame Digest: %v", err)
+	}
+	if valueDigest != viewDigest || valueDigest != frameDigest {
+		t.Fatalf("digest mismatch: value=%x view=%x frame=%x", valueDigest, viewDigest, frameDigest)
+	}
+	duplicate := Index{Term: "duplicate", Postings: []Posting{{DocID: 5}, {DocID: 5, Freq: 2}}}
+	if _, err := duplicate.Digest(); !errors.Is(err, digest.ErrDuplicateKey) {
+		t.Fatalf("duplicate key digest = %v, want ErrDuplicateKey", err)
+	}
+}
+`
+	dynamicValueDigestTest = `package dynval_pwk
+
+import (
+	"testing"
+
+	"piko.sh/periwinkle/wire/digest"
+)
+
+func TestDynamicValueDigests(t *testing.T) {
+	input := sampleEnvelope()
+	frame, err := EncodeEnvelope(nil, &input)
+	if err != nil {
+		t.Fatalf("EncodeEnvelope: %v", err)
+	}
+	view, err := OpenEnvelope(frame, nil)
+	if err != nil {
+		t.Fatalf("OpenEnvelope: %v", err)
+	}
+	valueDigest, err := input.Digest()
+	if err != nil {
+		t.Fatalf("value Digest: %v", err)
+	}
+	digester := digest.AcquireDigester()
+	view.DigestTo(digester)
+	viewDigest, err := digester.Sum()
+	digest.ReleaseDigester(digester)
+	if err != nil {
+		t.Fatalf("view Digest: %v", err)
+	}
+	frameDigest, err := DigestEnvelopeFrame(frame, nil, nil)
+	if err != nil {
+		t.Fatalf("frame Digest: %v", err)
+	}
+	if valueDigest != viewDigest || valueDigest != frameDigest {
+		t.Fatalf("digest mismatch: value=%x view=%x frame=%x", valueDigest, viewDigest, frameDigest)
+	}
+}
+`
+)
+
+func TestGeneratedDigestsOfSortedStructsAndDynamicValues(t *testing.T) {
+	t.Parallel()
+	directory := writeDynamicValuePackage(t, Options{EmitDigest: true}, "digest_runtime_test.go", dynamicValueDigestTest)
+
+	postingFiles, err := generate(parseAndVetInline(t, sortedPostingSchema), Options{EmitDigest: true})
+	require.NoError(t, err)
+	postingDirectory := writeGeneratedPackage(t, directory, "posting", postingFiles)
+	require.NoError(t, os.WriteFile(filepath.Join(postingDirectory, "posting_runtime_test.go"), []byte(sortedPostingRuntimeTest), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(postingDirectory, "digest_runtime_test.go"), []byte(sortedPostingDigestTest), 0o600))
+
+	runGoTest(t, directory, "./...")
+}

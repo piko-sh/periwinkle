@@ -15,7 +15,8 @@ files and budgets through the [CLI](cli.md#generate) or the
 | `--emit-partial-views` | `WithEmitPartialViews` | `partial` | On with views. Supplies partial record, section and directory views. |
 | `--emit-trusted-view` | `WithEmitTrustedView` | `trusted` | Follows partial views when unset. An explicit setting selects trusted root views independently. |
 | `--emit-salted-identity` | `WithEmitSaltedIdentity` | `identity` | On. Supplies identity types, `WithIdentity` entry points and canonical schema literals for salts. |
-| `--emit-verify-on-encode` | `WithEmitVerifyOnEncode` | `verify_on_encode` | On. Lets the encoder verify the result when given `EncodeOptions.Limits`. |
+| `--emit-verify-on-encode` | `WithEmitVerifyOnEncode` | `verify_on_encode` | On. Lets the encoder verify the result when given `EncodeOptions.Limits` or `encoder.SetLimits`. |
+| | | `verify_on_encode_default` | Off. When on, and `verify_on_encode` is also on, encoders verify with `wire.DefaultVerifyLimits()` when the caller passes no limits. Only the `emit` block sets it. |
 | `--accessors` | `WithAccessors` | `accessors` | `all`. Selects optional getter families. |
 | `--emit-tests` | `WithEmitTests` | | Off. Supplies generated Go tests. |
 | `--emit-json-inspect` | `WithEmitJSONInspect` | | Off. Supplies JSON inspection helpers. |
@@ -23,6 +24,18 @@ files and budgets through the [CLI](cli.md#generate) or the
 
 `WithEmitRocqDirectives` is a Go option for proof instrumentation. It is
 off by default.
+
+## Generated file headers
+
+Each generated file starts with a header that names the Periwinkle version
+that wrote it. By default this is `periwinkle.ModuleVersion()`. Use
+`WithGeneratorVersion` to set another version, for example so the output
+does not change between builds. The version may start with `v`, then must
+start with a digit. It can only use the characters `0-9`, `A-Z`, `a-z`, `.`,
+`+` and `-`, and must be at most 128 bytes long. Other values make
+generation fail with `periwinkle.ErrInvalidGeneratorVersion`. The header
+drops a leading `v` and any build metadata after `+`, such as `+dirty`, so
+the header does not depend on the state of the working tree.
 
 ## Schema emit block
 

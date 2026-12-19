@@ -561,13 +561,13 @@ func (j *digestEmitter) emitDigestFile(generators []*emitter, packageName string
 	return j.render(packageName, j.rocqDirectives, true)
 }
 
-// emitLineageFrameFunction generates Digest<Root>Frame for a lineage.
-//
-// The function uses the same revision match as Match<Root> and hashes the matched view.
+// emitLineageRootFrameFunction generates Digest<Root>Frame for one root in a lineage.
 //
 // Takes l (*lineageEmitter) which supplies the ordered schema revisions.
-func (j *digestEmitter) emitLineageFrameFunction(l *lineageEmitter) {
-	root := l.rootName
+// Takes root (string) which names the target root record.
+// Takes revisionIndices ([]int) which selects revisions declaring root.
+// Takes checkRootID (bool) which verifies header.RootSectionID in multi-root lineages.
+func (j *digestEmitter) emitLineageRootFrameFunction(l *lineageEmitter, root string, revisionIndices []int, checkRootID bool) {
 	j.rocqLine(digestBorrowsBuffer)
 	j.beginFunction(digestFrameFunction(root), nil, signature(
 		parameters(parameterBuffer(), parameterLimits(), parameter(pointerTo(selector(digestPackageID, "FrameOptions")), digestOptionsID.Name), parameterSalt()),
@@ -583,8 +583,8 @@ func (j *digestEmitter) emitLineageFrameFunction(l *lineageEmitter) {
 	j.emitFrameOptionsExtraction(digestOptionsID)
 	j.add(set(activeSaltID, token.DEFINE, invoke(identifier(l.sharedSymbol("ActiveSalt")), saltID)))
 	j.begin(switchOn(nil, invoke(identifier(l.sharedSymbol("MatchRevision")), unary(token.AND, headerID), activeLimits, activeSaltID)))
-	for index, generator := range l.emitters {
-		j.emitLineageFrameCase(l, generator, index, activeLimits)
+	for _, index := range revisionIndices {
+		j.emitLineageRootFrameCase(l, root, index, activeLimits, checkRootID)
 	}
 	j.cases()
 	j.add(giveBack(composite(digestType), wireErrSchemaMismatch))
@@ -592,37 +592,43 @@ func (j *digestEmitter) emitLineageFrameFunction(l *lineageEmitter) {
 	j.end()
 }
 
-// emitLineageFrameCase writes one revision branch of the lineage frame digest function.
+// emitLineageRootFrameCase writes one revision branch of Digest<Root>Frame.
 //
 // Takes l (*lineageEmitter) which supplies lineage names.
-// Takes generator (*emitter) which describes the matched revision.
-// Takes index (int) which selects the revision suffix.
+// Takes root (string) which names the target root record.
+// Takes index (int) which selects the revision.
 // Takes activeLimits (*ast.Ident) which supplies normalised limits.
-func (j *digestEmitter) emitLineageFrameCase(l *lineageEmitter, generator *emitter, index int, activeLimits *ast.Ident) {
+// Takes checkRootID (bool) which verifies header.RootSectionID when true.
+func (j *digestEmitter) emitLineageRootFrameCase(l *lineageEmitter, root string, index int, activeLimits *ast.Ident, checkRootID bool) {
 	suffix := l.revisionSuffix(index)
 	j.cases(identifier(l.revisionConstant(suffix)))
-	var sectionsArgument ast.Expr
-	if generator.fixedLeafView() {
-		j.add(local(token.VAR, sectionsID.Name, arrayOf(identifier(generator.symbolSlotCount()), identifier(generator.symbolSectionMetadata()))))
-		j.add(set(openErrID, token.DEFINE, invoke(identifier(generator.verifyBodyFunctionName()), bufferID, unary(token.AND, headerID), activeLimits, unary(token.AND, sectionsID), nilID)))
-		j.add(returnIf(binaryExpression(openErrID, token.NEQ, nilID), composite(digestType), openErrID))
-		j.add(local(token.VAR, viewID.Name, identifier(generator.rootName+viewSuffix)))
-		j.emitFixedLeafViewFromSections(generator)
-		sectionsArgument = sliceOf(sectionsID, nil, nil)
-	} else {
-		j.add(multiSet(expressions(viewID, openErrID), token.DEFINE,
-			invoke(identifier(generator.openBodyFunctionName()), bufferID, unary(token.AND, headerID), activeLimits)))
-		j.add(returnIf(binaryExpression(openErrID, token.NEQ, nilID), composite(digestType), openErrID))
-		sectionsArgument = sliceOf(generator.rootDocSelect(viewID, sectionsID.Name), nil, nil)
+	if checkRootID {
+		j.add(returnIf(binaryExpression(selector(headerID, symbolRootSectionID), token.NEQ, identifier("Root"+root+suffix+"SectionID")), composite(digestType), wireErrInvalidDirectory))
 	}
-	j.begin(when(binaryExpression(
-		binaryExpression(unary(token.NOT, digestProjectionID), token.LAND,
-			binaryExpression(selector(headerID, symbolSchemaFingerprint), token.NEQ, identifier(expectedFingerprintVariable(l.rootName+suffix)))),
-		token.LAND, invoke(selector(wireID, "HasNewerRecordStride"), sliceOf(identifier(generator.internalSymbol("SectionSpecs")), nil, nil), sectionsArgument),
-	)))
-	j.add(giveBack(composite(digestType), selector(digestPackageID, "ErrNewerRevision")))
-	j.end()
-	j.emitDigestViewAndRelease(activeLimits)
+	l.withRevisionRoot(index, root, func(generator *emitter) {
+		var sectionsArgument ast.Expr
+		if generator.fixedLeafView() {
+			j.add(local(token.VAR, sectionsID.Name, arrayOf(identifier(generator.symbolSlotCount()), identifier(generator.symbolSectionMetadata()))))
+			j.add(set(openErrID, token.DEFINE, invoke(identifier(generator.verifyBodyFunctionName()), bufferID, unary(token.AND, headerID), activeLimits, unary(token.AND, sectionsID), nilID)))
+			j.add(returnIf(binaryExpression(openErrID, token.NEQ, nilID), composite(digestType), openErrID))
+			j.add(local(token.VAR, viewID.Name, identifier(generator.rootName+viewSuffix)))
+			j.emitFixedLeafViewFromSections(generator)
+			sectionsArgument = sliceOf(sectionsID, nil, nil)
+		} else {
+			j.add(multiSet(expressions(viewID, openErrID), token.DEFINE,
+				invoke(identifier(generator.openBodyFunctionName()), bufferID, unary(token.AND, headerID), activeLimits)))
+			j.add(returnIf(binaryExpression(openErrID, token.NEQ, nilID), composite(digestType), openErrID))
+			sectionsArgument = sliceOf(generator.rootDocSelect(viewID, sectionsID.Name), nil, nil)
+		}
+		j.begin(when(binaryExpression(
+			binaryExpression(unary(token.NOT, digestProjectionID), token.LAND,
+				binaryExpression(selector(headerID, symbolSchemaFingerprint), token.NEQ, identifier(expectedFingerprintVariable(root+suffix)))),
+			token.LAND, invoke(selector(wireID, "HasNewerRecordStride"), sliceOf(identifier(generator.internalSymbol("SectionSpecs")), nil, nil), sectionsArgument),
+		)))
+		j.add(giveBack(composite(digestType), selector(digestPackageID, "ErrNewerRevision")))
+		j.end()
+		j.emitDigestViewAndRelease(activeLimits)
+	})
 }
 
 // digestField pairs a live record field with its digest ID.
@@ -811,14 +817,32 @@ func emitSingleSchemaDigestFile(generator *emitter) ([]byte, error) {
 func emitLineageDigestFile(l *lineageEmitter) ([]byte, error) {
 	writer := newDigestEmitter(l.output, l.emitRocqDirectives)
 	writer.group(token.CONST)
-	writer.valueSpecification(l.rootName+digestAlgorithmSuffix, nil, selector(digestPackageID, "AlgorithmV1"))
+	if l.multiRoot {
+		for _, root := range l.latestRevision().Schema.RootRecords() {
+			writer.valueSpecification(root.Name+digestAlgorithmSuffix, nil, selector(digestPackageID, "AlgorithmV1"))
+		}
+	} else {
+		writer.valueSpecification(l.rootName+digestAlgorithmSuffix, nil, selector(digestPackageID, "AlgorithmV1"))
+	}
 	writer.end()
 	for _, generator := range l.emitters {
 		writer.generator = generator
-		writer.emitRootMethods()
+		generator.forEachRoot(func() {
+			writer.emitRootMethods()
+		})
 		writer.emitRevision(generator)
 	}
-	writer.emitLineageFrameFunction(l)
+	if l.multiRoot {
+		for _, root := range l.latestRevision().Schema.RootRecords() {
+			writer.emitLineageRootFrameFunction(l, root.Name, l.rootRevisionIndices(root.Name), true)
+		}
+	} else {
+		allIndices := make([]int, len(l.emitters))
+		for index := range l.emitters {
+			allIndices[index] = index
+		}
+		writer.emitLineageRootFrameFunction(l, l.rootName, allIndices, false)
+	}
 	return writer.render(l.packageName, l.emitRocqDirectives, true)
 }
 

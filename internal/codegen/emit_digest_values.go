@@ -29,6 +29,14 @@ import (
 	"piko.sh/periwinkle/wire"
 )
 
+const (
+	// digestWriteValue names the wire/digest helper encoding a wire.Value.
+	digestWriteValue = "WriteValue"
+
+	// digestWriteValueView names the wire/digest helper encoding a wire.ValueView.
+	digestWriteValueView = "WriteValueView"
+)
+
 // emitRecordValueHelper writes the digest helper of a record's Go value.
 //
 // Takes record (*schema.RecordDeclaration) which describes the record.
@@ -72,6 +80,21 @@ func (j *digestEmitter) valueFieldPlan(field digestField) fieldPlan {
 		return j.valueInlineFieldPlan(declaration, access)
 	case schema.TypeBytes:
 		return fieldPlan{present: notEmptyExpr(access), emit: func() { j.write(nodeBytes, access) }}
+	case schema.TypeValue:
+		if expression.Optional {
+			return fieldPlan{
+				present: notNilExpr(access),
+				emit: func() {
+					j.call(selector(digestPackageID, digestWriteValue), digesterID, unary(token.MUL, access), binaryExpression(digestDepthID, token.ADD, integer(1)))
+				},
+			}
+		}
+		return fieldPlan{
+			present: binaryExpression(invoke(selector(access, "Kind")), token.NEQ, selector(wireID, "ValueNull")),
+			emit: func() {
+				j.call(selector(digestPackageID, digestWriteValue), digesterID, access, binaryExpression(digestDepthID, token.ADD, integer(1)))
+			},
+		}
 	case schema.TypeNamed:
 		return j.valueNamedFieldPlan(field, access)
 	case schema.TypeSlice:
@@ -395,7 +418,7 @@ func (j *digestEmitter) elementPresent(element *schema.TypeExpression, raw bool,
 		if structDeclaration, ok := j.generator.isStruct(element.Name); ok {
 			return j.structNonZeroExpr(structDeclaration, unary(token.AND, access))
 		}
-	case schema.TypeString, schema.TypeBytes, schema.TypeSlice, schema.TypeMap:
+	case schema.TypeString, schema.TypeBytes, schema.TypeSlice, schema.TypeMap, schema.TypeValue:
 	}
 	return falseID
 }
@@ -441,7 +464,7 @@ func (j *digestEmitter) inlineNode(element *schema.TypeExpression, raw bool, acc
 		if structDeclaration, ok := j.generator.isStruct(element.Name); ok {
 			j.emitDigestStructCall(structDeclaration, unary(token.AND, access))
 		}
-	case schema.TypeString, schema.TypeBytes, schema.TypeSlice, schema.TypeMap:
+	case schema.TypeString, schema.TypeBytes, schema.TypeSlice, schema.TypeMap, schema.TypeValue:
 	}
 }
 
@@ -654,6 +677,8 @@ func (j *digestEmitter) emitUnionValueVariant(unionName string, variant *schema.
 		j.write(nodeString, payload)
 	case schema.UnionPayloadBytes:
 		j.write(nodeBytes, payload)
+	case schema.UnionPayloadValue:
+		j.call(selector(digestPackageID, digestWriteValue), digesterID, payload, binaryExpression(digestDepthID, token.ADD, integer(1)))
 	case schema.UnionPayloadRecord:
 		target, ok := generator.isRecord(variant.Payload.Name)
 		if !ok {
@@ -676,10 +701,47 @@ func (j *digestEmitter) valueListNode(element *schema.TypeExpression, raw bool, 
 			j.valueRecordListNode(target, access)
 			return
 		}
+		if target, ok := generator.isStruct(element.Name); ok && target.SortedBy != "" && target.SortedByFieldIndex >= 0 {
+			j.valueSortedStructListNode(target, access)
+			return
+		}
 	}
 	j.write(nodeList, lengthOf(access))
 	j.begin(rangeLoop(indexID, nil, access, blockOf()))
 	j.valueElementNode(element, raw, indexed(access, indexID), false)
+	j.end()
+}
+
+// valueSortedStructListNode writes a list of @sorted_by inline structs in key order and
+// rejects duplicate keys with digest.ErrDuplicateKey.
+//
+// Takes target (*schema.StructDeclaration) which describes the elements and sort key.
+// Takes access (ast.Expr) which reads the slice.
+func (j *digestEmitter) valueSortedStructListNode(target *schema.StructDeclaration, access ast.Expr) {
+	keyFieldName := goName(target.Fields[target.SortedByFieldIndex].Name)
+	j.define([]string{digestOrderID.Name}, invoke(selector(digesterID, "ReserveOrder"), lengthOf(access)))
+	compareFunction := closure(
+		signature(parameters(parameter(intID, digestLeftID.Name, digestRightID.Name)), parameters(parameter(intID))),
+		blockOf(giveBack(invoke(
+			selector(identifier("cmp"), "Compare"),
+			selector(indexed(access, digestLeftID), keyFieldName),
+			selector(indexed(access, digestRightID), keyFieldName),
+		))),
+	)
+	j.call(selector(slicesID, "SortFunc"), digestOrderID, compareFunction)
+	j.begin(loop(set(indexID, token.DEFINE, integer(1)), binaryExpression(indexID, token.LSS, lengthOf(digestOrderID)), increment(indexID, token.INC), blockOf()))
+	j.begin(when(binaryExpression(
+		selector(indexed(access, indexed(digestOrderID, binaryExpression(indexID, token.SUB, integer(1)))), keyFieldName),
+		token.EQL,
+		selector(indexed(access, indexed(digestOrderID, indexID)), keyFieldName),
+	)))
+	j.fail("ErrDuplicateKey")
+	j.add(branchTo(token.BREAK))
+	j.end()
+	j.end()
+	j.write(nodeList, lengthOf(digestOrderID))
+	j.begin(rangeLoop(blankID, digestPositionID, digestOrderID, blockOf()))
+	j.emitDigestStructCall(target, unary(token.AND, indexed(access, digestPositionID)))
 	j.end()
 }
 
@@ -764,6 +826,14 @@ func (j *digestEmitter) valueElementNode(element *schema.TypeExpression, raw boo
 		j.write(nodeString, access)
 	case schema.TypeBytes:
 		j.write(nodeBytes, access)
+	case schema.TypeValue:
+		if mapValue && element.Optional {
+			j.optionalUnit(access, func() {
+				j.call(selector(digestPackageID, digestWriteValue), digesterID, unary(token.MUL, access), binaryExpression(digestDepthID, token.ADD, integer(1)))
+			})
+			return
+		}
+		j.call(selector(digestPackageID, digestWriteValue), digesterID, access, binaryExpression(digestDepthID, token.ADD, integer(1)))
 	case schema.TypeSlice:
 		j.valueListNode(element.Element, raw, access)
 	case schema.TypeNamed:

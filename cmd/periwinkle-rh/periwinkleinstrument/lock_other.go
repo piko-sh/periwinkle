@@ -26,7 +26,10 @@ import "piko.sh/safedisk"
 //
 // Callers must serialise runs that share a stable stage.
 //
+// Takes handle (safedisk.FileHandle) which is an open file that is left unlocked.
+//
 // Returns error which is always nil.
-func lockFile(safedisk.FileHandle) error {
+func lockFile(handle safedisk.FileHandle) error {
+	_ = handle
 	return nil
 }

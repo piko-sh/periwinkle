@@ -115,12 +115,16 @@ func (e *emitter) emitWriteOrchestrator(encoderType string) {
 	if hasOwned {
 		e.add(local(token.VAR, ownedCursorID.Name, arrayOf(identifier(slotCount), uint32ID)))
 	}
+	e.emitValueWriterInit()
 	for _, sectionID := range e.scopedVerifyOrder() {
 		section, ok := e.schema.SectionByID(sectionID)
 		if !ok {
 			continue
 		}
 		if section.Kind == wire.SectionKindRecordTable {
+			if section.RecordIndex < 0 {
+				continue
+			}
 			record := &e.schema.Records[section.RecordIndex]
 			e.emitWriteRecordCall(record, hasOwned)
 		} else if section.Kind == wire.SectionKindFixedVector && e.fixedVectorNeedsDeferredWrite(section) {
@@ -184,7 +188,7 @@ func (e *emitter) fixedVectorNeedsDeferredWrite(section *schema.ResolvedSection)
 	if section.ElementType == nil {
 		return false
 	}
-	if section.ElementType.Kind == schema.TypeBytes {
+	if section.ElementType.Kind == schema.TypeBytes || section.ElementType.Kind == schema.TypeValue {
 		return true
 	}
 	if section.ElementType.Kind == schema.TypeNamed {
@@ -202,7 +206,7 @@ func (e *emitter) fixedVectorNeedsDeferredWrite(section *schema.ResolvedSection)
 // union, or is -1 for records outside every tree.
 func (e *emitter) emitEncodeUnionHelper(encoderType string, declaration *schema.UnionDeclaration, treeComponent int) {
 	hasOwned := e.schemaHasEncoderOwnedCursor()
-	hasBlob := e.hasBlob && unionHasBytesVariant(declaration)
+	hasBlob := e.hasBlob && unionNeedsBlobSlab(declaration)
 	hasString := e.hasString && unionHasStringVariant(declaration)
 	hasTreeOwned := e.unionHasTreeOwnedArm(declaration, treeComponent)
 	unionName := e.scopedType(declaration.Name)
@@ -269,7 +273,7 @@ func (e *emitter) unionEncodeUsesUnionValue(declaration *schema.UnionDeclaration
 	for index := range declaration.Variants {
 		variant := &declaration.Variants[index]
 		switch variant.PayloadKind {
-		case schema.UnionPayloadScalar, schema.UnionPayloadEnum, schema.UnionPayloadBytes:
+		case schema.UnionPayloadScalar, schema.UnionPayloadEnum, schema.UnionPayloadBytes, schema.UnionPayloadValue:
 			return true
 		case schema.UnionPayloadRecord:
 			target, ok := e.isRecord(variant.Payload.Name)
@@ -310,6 +314,8 @@ func (e *emitter) emitEncodeUnionVariantPayload(variant *schema.UnionVariant, tr
 		))
 	case schema.UnionPayloadBytes:
 		e.add(evaluate(invoke(littleEndianPutUint32, sliceOf(destinationID, integer(size4), integer(size8)), invoke(selector(blobWriterID, "Append"), selector(unionValueID, valueFieldName.Name)))))
+	case schema.UnionPayloadValue:
+		e.emitWriteValueRef(sliceOf(destinationID, integer(size4), integer(size8)), selector(unionValueID, valueFieldName.Name))
 	case schema.UnionPayloadRecord:
 		target, ok := e.isRecord(variant.Payload.Name)
 		if !ok {
@@ -412,7 +418,7 @@ func (e *emitter) emitWriteRecord(encoderType string, record *schema.RecordDecla
 		return
 	}
 	hasOwned := e.schemaHasEncoderOwnedCursor()
-	if e.scope.emitRocqDirectives && !recordHasSliceOf(record, schema.TypeBytes) {
+	if e.scope.emitRocqDirectives && !e.schema.UsesValue && !recordHasSliceOf(record, schema.TypeBytes) {
 		e.rocqLine("allocates 0 claim=P-CODEGEN-PERF")
 	}
 	inputs := e.writeRecordParameters(record, hasOwned)
@@ -558,9 +564,9 @@ func (e *emitter) typeWriteCanFail(expression *schema.TypeExpression) bool {
 		if _, ok := e.isUnion(expression.Name); ok {
 			return true
 		}
-		if structDecl, ok := e.isStruct(expression.Name); ok {
-			for index := range structDecl.Fields {
-				if e.typeWriteCanFail(&structDecl.Fields[index].Type) {
+		if structDeclaration, ok := e.isStruct(expression.Name); ok {
+			for index := range structDeclaration.Fields {
+				if e.typeWriteCanFail(&structDeclaration.Fields[index].Type) {
 					return true
 				}
 			}
@@ -680,6 +686,8 @@ func (e *emitter) emitWriteRecordField(record *schema.RecordDeclaration, field *
 		e.emitWriteStringWrite(offset, directRoot, fixedStringIndex)
 	case schema.TypeBytes:
 		e.add(evaluate(invoke(littleEndianPutUint32, sliceOf(recordID, integer(offset), integer(offset+size4)), invoke(selector(blobWriterID, "Append"), e.expression(valueExpression)))))
+	case schema.TypeValue:
+		e.emitWriteValueRef(sliceOf(recordID, integer(offset), integer(offset+size4)), e.expression(valueExpression))
 	case schema.TypeArray:
 		e.emitWriteInlineExpression(recordVariable, &field.Type, fmt.Sprintf(decimalFormat, offset), field.Layout.Size, valueExpression, field.RawIEEE754)
 	case schema.TypeNamed:
@@ -742,6 +750,8 @@ func (e *emitter) emitWriteBitmaskPresentField(
 		e.emitWriteStringWrite(offset, directRoot, fixedStringIndex)
 	case schema.TypeArray, schema.TypeNamed:
 		e.emitWriteInlineExpression(recordVariable, &field.Type, fmt.Sprintf(decimalFormat, offset), field.Layout.Size, dereferenceExpression, field.RawIEEE754)
+	case schema.TypeValue:
+		e.emitWriteValueRef(sliceOf(recordID, integer(offset), integer(offset+size4)), e.expression(dereferenceExpression))
 	case schema.TypeBytes, schema.TypeSlice, schema.TypeMap:
 	}
 }
@@ -808,7 +818,7 @@ func (e *emitter) emitWriteUnionFieldCall(
 	if e.schemaHasEncoderOwnedCursor() {
 		arguments = append(arguments, ownedCursorID)
 	}
-	if e.hasBlob && unionHasBytesVariant(unionDeclaration) {
+	if e.hasBlob && unionNeedsBlobSlab(unionDeclaration) {
 		arguments = append(arguments, blobWriterID)
 	}
 	treeComponent := e.unionTreeComponent(record, unionDeclaration)
@@ -1016,6 +1026,9 @@ func (e *emitter) emitWriteFixedVectorElements(section *schema.ResolvedSection, 
 	case schema.TypeBytes:
 		e.add(set(selector(encoderReceiverID, vectorBlobsPrefix+section.Name), token.ASSIGN, spreadCall(appendID, selector(encoderReceiverID, vectorBlobsPrefix+section.Name),
 			e.expression(valueExpression))))
+	case schema.TypeValue:
+		e.add(set(selector(encoderReceiverID, vectorValuesPrefix+section.Name), token.ASSIGN, spreadCall(appendID, selector(encoderReceiverID, vectorValuesPrefix+section.Name),
+			e.expression(valueExpression))))
 	case schema.TypeString:
 		e.add(set(
 			stringPositionID, token.ASSIGN,
@@ -1087,23 +1100,7 @@ func (e *emitter) emitWriteNamedFixedVector(section *schema.ResolvedSection, slo
 		return
 	}
 	if structDeclaration, ok := e.isStruct(element.Name); ok {
-		e.emitVectorDestination(slot, structDeclaration.Size)
-		e.begin(rangeLoop(elementIndexID, elementID, e.expression(valueExpression), blockOf()))
-		e.add(ifStatement(
-			set(
-				errID, token.DEFINE,
-				invoke(
-					identifier(e.internalSymbol("EncodeStruct_"+structDeclaration.Name)),
-					sliceOf(
-						destinationVectorID, binaryExpression(elementIndexID, token.MUL, integer(structDeclaration.Size)),
-						binaryExpression(parenthesised(binaryExpression(elementIndexID, token.ADD, integer(1))), token.MUL, integer(structDeclaration.Size)),
-					),
-					elementID,
-				),
-			),
-			errNotNil(), blockOf(giveBack(errID)), nil,
-		))
-		e.end()
+		e.emitWriteStructFixedVector(section, slot, structDeclaration, valueExpression)
 		return
 	}
 }
@@ -1135,7 +1132,8 @@ func (e *emitter) emitWriteMapField(record *schema.RecordDeclaration, field *sch
 	e.end()
 }
 
-// emitWriteDeferredFixedVector writes queued blob or union elements to the frame.
+// emitWriteDeferredFixedVector writes queued blob, dynamic value or union elements to the
+// frame, and closes the function the element writers fill.
 //
 // Takes encoderType (string) which names the generated encoder.
 // Takes section (*schema.ResolvedSection) which describes the wire section.
@@ -1151,15 +1149,18 @@ func (e *emitter) emitWriteDeferredFixedVector(encoderType string, section *sche
 	if e.hasBlob {
 		e.add(set(blankID, token.ASSIGN, blobWriterID))
 	}
-	if section.ElementType.Kind == schema.TypeBytes {
+	unionDeclaration, isUnion := e.isUnion(section.ElementType.Name)
+	switch {
+	case section.ElementType.Kind == schema.TypeBytes:
 		e.emitWriteDeferredBytesVector(section, slot)
-		return
+	case section.ElementType.Kind == schema.TypeValue:
+		e.emitWriteDeferredValuesVector(section, slot)
+	case section.ElementType.Kind == schema.TypeNamed && isUnion:
+		e.emitWriteDeferredUnionVector(section, slot, unionDeclaration, hasOwned)
+	default:
+		e.fail("unsupported deferred vector element in section " + section.Name)
 	}
-	if section.ElementType.Kind == schema.TypeNamed {
-		if unionDeclaration, ok := e.isUnion(section.ElementType.Name); ok {
-			e.emitWriteDeferredUnionVector(section, slot, unionDeclaration, hasOwned)
-		}
-	}
+	e.end()
 }
 
 // emitWriteDeferredBytesVector writes deferred []bytes BlobRefs directly into output.
@@ -1176,7 +1177,6 @@ func (e *emitter) emitWriteDeferredBytesVector(section *schema.ResolvedSection, 
 	e.add(set(cursorID, token.ASSIGN, sliceOf(cursorID, integer(size4), nil)))
 	e.end()
 	e.add(giveBack(nilID))
-	e.end()
 }
 
 // emitWriteDeferredUnionVector writes deferred []Union slots directly into output.
@@ -1199,7 +1199,7 @@ func (e *emitter) emitWriteDeferredUnionVector(
 	if hasOwned {
 		arguments = append(arguments, ownedCursorID)
 	}
-	if e.hasBlob && unionHasBytesVariant(unionDeclaration) {
+	if e.hasBlob && unionNeedsBlobSlab(unionDeclaration) {
 		arguments = append(arguments, blobWriterID)
 	}
 	if e.sectionHasTreeOwnedClaims(section) {
@@ -1224,7 +1224,6 @@ func (e *emitter) emitWriteDeferredUnionVector(
 	e.add(set(cursorID, token.ASSIGN, sliceOf(cursorID, integer(size8), nil)))
 	e.end()
 	e.add(giveBack(nilID))
-	e.end()
 }
 
 // schemaHasWrittenStringVector reports whether any non-deprecated record field writes a
@@ -1292,20 +1291,22 @@ func (e *emitter) encodeUnionMethod(declaration *schema.UnionDeclaration, treeCo
 	return encodeUnionPrefix + declaration.Name + inTreeInfix + e.schema.Records[e.schema.SCCs[treeComponent].AnchorRecord].Name
 }
 
-// unionHasBytesVariant reports whether declaration has any bytes payload variant.
+// unionNeedsBlobSlab reports whether declaration has a bytes or dynamic value payload,
+// both of which store data in the blob slab.
 //
 // Takes declaration (*schema.UnionDeclaration) which declares the union.
 //
-// Returns bool which reports whether a variant carries a byte slice.
+// Returns bool which reports whether a variant carries a byte slice or dynamic value.
 //
 //rocq:inline claim=P-PERF-INLINE
 //rocq:allocates 0 claim=P-PERF-ZEROALLOC
-func unionHasBytesVariant(declaration *schema.UnionDeclaration) bool {
+func unionNeedsBlobSlab(declaration *schema.UnionDeclaration) bool {
 	if declaration == nil {
 		return false
 	}
 	for index := range declaration.Variants {
-		if declaration.Variants[index].PayloadKind == schema.UnionPayloadBytes {
+		kind := declaration.Variants[index].PayloadKind
+		if kind == schema.UnionPayloadBytes || kind == schema.UnionPayloadValue {
 			return true
 		}
 	}

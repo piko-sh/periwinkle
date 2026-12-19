@@ -14,7 +14,19 @@ options, see [inspect](../reference/cli.md#inspect).
 
 ## JSON inspection
 
-Generate JSON helpers and open an event as a JSON envelope.
+The CLI can print a frame as JSON. It needs the schema, but no generated
+code and no Go toolchain:
+
+```sh
+periwinkle inspect --schema event.pwk --json event.pwkbin
+```
+
+If the structure checks fail, the command prints the finding and exits with
+status 1. The JSON mode checks values against the schema, but not sort
+order, DAG sharing or canonical floats.
+
+In Go, call `periwinkle.InspectJSON(parsedSchema, buffer, nil, 0)` with a
+parsed schema. For frequent use, generate JSON helpers instead:
 
 ```sh
 periwinkle generate --out event --emit-json-inspect event.pwk

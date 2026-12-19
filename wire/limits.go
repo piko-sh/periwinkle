@@ -848,6 +848,23 @@ func WithEncodeLimits(limits VerifyLimits) EncodeOption {
 	}
 }
 
+// EncodeOptionsWithLimits returns EncodeOptions that verifies each encoded frame against
+// a copy of limits.
+//
+// Takes limits (VerifyLimits) which are the limits of the frame's readers.
+//
+// Returns EncodeOptions which sets Limits to a copy of limits.
+func EncodeOptionsWithLimits(limits VerifyLimits) EncodeOptions {
+	return EncodeOptions{
+		Limits:          new(limits),
+		FingerprintSalt: nil,
+		Checksum:        false,
+		InvalidUTF8:     UTF8Reject,
+		CompactRoot:     false,
+		ShortHeader:     false,
+	}
+}
+
 // ApplyEncodeOptions combines encoding settings in argument order.
 //
 // Takes options (...EncodeOption) which supplies settings and may contain nil entries.

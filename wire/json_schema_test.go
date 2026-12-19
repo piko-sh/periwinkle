@@ -439,6 +439,56 @@ func TestAppendJSONFromSchemaUnionPayloads(t *testing.T) {
 	}
 	_, err := encode(7, 2)
 	require.ErrorIs(t, err, ErrBoundsViolation)
+	_, err = encode(10, 0)
+	require.ErrorIs(t, err, ErrInvalidValue, "a tag the schema does not define")
+	_, err = encode(5, 2)
+	require.ErrorIs(t, err, ErrBoundsViolation, "a string reference past the slab")
+	_, err = encode(6, 2)
+	require.ErrorIs(t, err, ErrBoundsViolation, "a blob reference past the slab")
+}
+
+func TestAppendJSONFromSchemaRejectsSlabReferencesOutOfRange(t *testing.T) {
+	t.Parallel()
+
+	stringOffsets, stringData := buildTestStringSlabSplit(t, []string{"text"}, true)
+	blobOffsets := make([]byte, 4)
+	binary.LittleEndian.PutUint16(blobOffsets[2:], 2)
+	schema := JSONSchema{
+		Records: []JSONRecordSpec{{Slot: 0, Cycle: -1, Fields: []JSONFieldSpec{
+			{Name: "text", Offset: 0, Type: JSONTypeSpec{Kind: JSONKindString}},
+			{Name: "blob", Offset: 4, Type: JSONTypeSpec{Kind: JSONKindBytes}},
+		}}},
+	}
+	encode := func(stringRef, blobRef uint32) (string, error) {
+		buffer := binary.LittleEndian.AppendUint32(nil, stringRef)
+		buffer = binary.LittleEndian.AppendUint32(buffer, blobRef)
+		frame := JSONFrame{
+			Buffer:          buffer,
+			Sections:        []SectionMeta{{Offset: 0, ByteLength: 8, Count: 1, Stride: 8, Present: true}},
+			StringOffsets:   stringOffsets,
+			StringData:      stringData,
+			StringCount:     1,
+			StringOffsets16: true,
+			BlobOffsets:     blobOffsets,
+			BlobData:        []byte{0xff, 0xfe},
+			BlobCount:       1,
+			BlobOffsets16:   true,
+		}
+		output, err := AppendJSONFromSchema(&schema, &frame, 0, nil, 0, 0)
+		return string(output), err
+	}
+
+	output, err := encode(1, 1)
+	require.NoError(t, err)
+	assert.Equal(t, `{"text":"text","blob":"//4="}`, output)
+	output, err = encode(0, 0)
+	require.NoError(t, err)
+	assert.Equal(t, `{"text":"","blob":null}`, output)
+
+	_, err = encode(2, 1)
+	require.ErrorIs(t, err, ErrBoundsViolation)
+	_, err = encode(1, 2)
+	require.ErrorIs(t, err, ErrBoundsViolation)
 }
 
 func TestAppendJSONFromSchemaRecordSlices(t *testing.T) {

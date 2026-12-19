@@ -24,6 +24,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -164,4 +165,222 @@ func buildTrustedRootFrame(t testing.TB) ([]byte, SectionDescriptor) {
 		{sectionID: rootID, kind: SectionKindRecordTable, data: []byte("0123456789ABCDEFfedcba9876543210"), recordCount: 2, recordStride: 16},
 	})
 	return frame, descriptors[2]
+}
+
+type trustedDirectoryFixture struct {
+	frame       []byte
+	specs       []SectionSpec
+	descriptors []SectionDescriptor
+}
+
+func newTrustedDirectoryFixture(t testing.TB) trustedDirectoryFixture {
+	t.Helper()
+	specs := []SectionSpec{
+		{ID: SectionIDStringSlab, Kind: SectionKindStringSlab, Stride: 0, Strides: nil},
+		{ID: 2, Kind: SectionKindRecordTable, Stride: 16, Strides: []uint32{16}},
+	}
+	stringData := make([]byte, SlabLength16(1, 5))
+	binary.LittleEndian.PutUint16(stringData[0:2], 0)
+	binary.LittleEndian.PutUint16(stringData[2:4], 5)
+	copy(stringData[4:], "hello")
+
+	descriptors := []SectionDescriptor{
+		{ID: SectionIDStringSlab, Kind: SectionKindStringSlab, Flags: SectionFlagOffsets16, RecordCount: 1, ByteLength: uint32(len(stringData))},
+		{ID: 2, Kind: SectionKindRecordTable, RecordCount: 1, RecordStride: 16, ByteLength: 16},
+	}
+	offsets := make([]uint32, 2)
+	totalLength, err := LayoutFrame(descriptors, []uint16{0, 1}, offsets, 0)
+	require.NoError(t, err)
+
+	frame := make([]byte, totalLength)
+	header := Header{
+		FormatVersion:         FormatVersionV1,
+		TotalByteLength:       uint32(totalLength),
+		SectionCount:          2,
+		RootSectionID:         2,
+		SchemaCompatibilityID: 0x1234,
+	}
+	require.NoError(t, WriteFrameDirectory(frame, header, descriptors))
+	copy(frame[descriptors[0].ByteOffset:], stringData)
+	return trustedDirectoryFixture{frame: frame, specs: specs, descriptors: descriptors}
+}
+
+func TestOpenTrustedDirectoryAndSlabSlices(t *testing.T) {
+	fixture := newTrustedDirectoryFixture(t)
+	var sections [2]SectionMeta
+	header, err := OpenTrustedDirectory(fixture.frame, fixture.specs, 2, sections[:])
+	require.NoError(t, err)
+	assert.Equal(t, uint16(2), header.RootSectionID)
+	assert.Equal(t, uint64(0x1234), header.SchemaCompatibilityID)
+	assert.True(t, sections[0].Present)
+	assert.True(t, sections[1].Present)
+
+	slabOffsets, slabPayload, ok := TrustedSlabSlices(fixture.frame, sections[0], true)
+	require.True(t, ok)
+	assert.Len(t, slabOffsets, 4)
+	assert.Equal(t, []byte("hello"), slabPayload)
+
+	_, _, ok = TrustedSlabSlices(fixture.frame, SectionMeta{}, false)
+	assert.False(t, ok, "an absent section has no slices")
+	tooShort := sections[0]
+	tooShort.Count = 10
+	_, _, ok = TrustedSlabSlices(fixture.frame, tooShort, true)
+	assert.False(t, ok, "the offset table must fit in the section")
+
+	allocs := testing.AllocsPerRun(100, func() {
+		if _, openErr := OpenTrustedDirectory(fixture.frame, fixture.specs, 2, sections[:]); openErr != nil {
+			t.Fatal(openErr)
+		}
+		if _, _, slabOK := TrustedSlabSlices(fixture.frame, sections[0], true); !slabOK {
+			t.Fatal("expected valid slab")
+		}
+	})
+	assert.Zero(t, allocs)
+}
+
+func TestOpenTrustedDirectoryRejectsBrokenFrames(t *testing.T) {
+	t.Parallel()
+
+	fixture := newTrustedDirectoryFixture(t)
+	withByte := func(offset uint64, value byte) []byte {
+		frame := slices.Clone(fixture.frame)
+		frame[offset] = value
+		return frame
+	}
+	rootDescriptor := uint64(HeaderSize + SectionDescriptorSize)
+	testCases := []struct {
+		want   error
+		name   string
+		frame  []byte
+		rootID uint16
+	}{
+		{name: "wrong root ID", frame: fixture.frame, rootID: 99, want: ErrInvalidDirectory},
+		{name: "short header", frame: fixture.frame[:ShortHeaderSize-1], rootID: 2, want: ErrTruncated},
+		{name: "one byte short", frame: fixture.frame[:len(fixture.frame)-1], rootID: 2, want: ErrBoundsViolation},
+		{name: "trailing bytes", frame: append(slices.Clone(fixture.frame), 0), rootID: 2, want: ErrBoundsViolation},
+		{name: "wrong section kind", frame: withByte(rootDescriptor+descriptorKindOffset, SectionKindFixedVector), rootID: 2, want: ErrInvalidDirectory},
+		{name: "stride below minimum", frame: withByte(rootDescriptor+descriptorLengthOrStrideOffset, 8), rootID: 2, want: ErrInvalidDirectory},
+		{name: "unaligned stride", frame: withByte(rootDescriptor+descriptorLengthOrStrideOffset, 17), rootID: 2, want: ErrInvalidDirectory},
+		{name: "empty root", frame: withByte(rootDescriptor+descriptorRecordCountOffset, 0), rootID: 2, want: ErrInvalidDirectory},
+		{name: "section beyond the frame", frame: withByte(rootDescriptor+descriptorRecordCountOffset, 200), rootID: 2, want: ErrBoundsViolation},
+		{name: "slab offsets beyond its length", frame: withByte(HeaderSize+descriptorRecordCountOffset, 200), rootID: 2, want: ErrBoundsViolation},
+	}
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+			var sections [2]SectionMeta
+			_, err := OpenTrustedDirectory(testCase.frame, fixture.specs, testCase.rootID, sections[:])
+			require.ErrorIs(t, err, testCase.want)
+		})
+	}
+
+	var tooFew [1]SectionMeta
+	_, err := OpenTrustedDirectory(fixture.frame, fixture.specs, 2, tooFew[:])
+	require.ErrorIs(t, err, ErrBoundsViolation)
+
+	var sections [2]SectionMeta
+	_, err = OpenTrustedDirectory(fixture.frame, fixture.specs[:1], 2, sections[:])
+	require.ErrorIs(t, err, ErrInvalidDirectory, "the root must be a known record table")
+}
+
+func TestOpenTrustedDirectoryMatchesSectionsInAnyOrder(t *testing.T) {
+	t.Parallel()
+
+	specs := []SectionSpec{
+		{ID: 2, Kind: SectionKindRecordTable, Stride: 16, Strides: []uint32{16}},
+		{ID: 4, Kind: SectionKindFixedVector, Stride: 8},
+		{ID: 6, Kind: SectionKindRecordTable, Stride: 8},
+	}
+	descriptors := []SectionDescriptor{
+		{ID: 3, Kind: SectionKindFixedVector, RecordCount: 1, RecordStride: 8, ByteLength: 8},
+		{ID: 4, Kind: SectionKindFixedVector, RecordCount: 2, RecordStride: 8, ByteLength: 16},
+		{ID: 5, Kind: SectionKindFixedVector, RecordCount: 1, RecordStride: 8, ByteLength: 8},
+		{ID: 2, Kind: SectionKindRecordTable, RecordCount: 1, RecordStride: 16, ByteLength: 16},
+		{ID: 7, Kind: SectionKindFixedVector, RecordCount: 1, RecordStride: 8, ByteLength: 8},
+	}
+	frame := buildTrustedFrame(t, descriptors, 2)
+	var sections [3]SectionMeta
+	_, err := OpenTrustedDirectory(frame, specs, 2, sections[:])
+	require.NoError(t, err)
+	assert.True(t, sections[0].Present)
+	assert.True(t, sections[1].Present)
+	assert.Equal(t, uint32(2), sections[1].Count)
+	assert.False(t, sections[2].Present)
+
+	descriptors[1].RecordStride = 4
+	descriptors[1].ByteLength = 8
+	frame = buildTrustedFrame(t, descriptors, 2)
+	_, err = OpenTrustedDirectory(frame, specs, 2, sections[:])
+	require.ErrorIs(t, err, ErrInvalidDirectory, "a fixed vector must use the schema stride")
+
+	duplicate := []SectionDescriptor{
+		{ID: 2, Kind: SectionKindRecordTable, RecordCount: 1, RecordStride: 16, ByteLength: 16},
+		{ID: 2, Kind: SectionKindRecordTable, RecordCount: 1, RecordStride: 16, ByteLength: 16},
+	}
+	frame = buildTrustedFrame(t, duplicate, 2)
+	_, err = OpenTrustedDirectory(frame, specs, 2, sections[:])
+	require.ErrorIs(t, err, ErrInvalidDirectory)
+}
+
+func TestOpenTrustedDirectoryCompactRoot(t *testing.T) {
+	t.Parallel()
+
+	specs := []SectionSpec{{ID: testCompactRootID, Kind: SectionKindRecordTable, Stride: 16, Strides: []uint32{16}}}
+	frame := makeCompactRootFrame(t, 16, false)
+	var sections [1]SectionMeta
+	_, err := OpenTrustedDirectory(frame, specs, testCompactRootID, sections[:])
+	require.NoError(t, err)
+	assert.Equal(t, SectionMeta{Offset: HeaderSize, ByteLength: 16, Count: 1, Stride: 16, Present: true}, sections[0])
+
+	narrow := []SectionSpec{{ID: testCompactRootID, Kind: SectionKindRecordTable, Stride: 24}}
+	_, err = OpenTrustedDirectory(frame, narrow, testCompactRootID, sections[:])
+	require.ErrorIs(t, err, ErrInvalidDirectory)
+
+	plain := slices.Clone(frame)
+	binary.LittleEndian.PutUint16(plain[headerFlagsOffset:], 0)
+	_, err = OpenTrustedDirectory(plain, specs, testCompactRootID, sections[:])
+	require.ErrorIs(t, err, ErrInvalidDirectory)
+}
+
+func FuzzOpenTrustedDirectoryNoPanic(f *testing.F) {
+	fixture := newTrustedDirectoryFixture(f)
+	f.Add([]byte{})
+	f.Add(make([]byte, ShortHeaderSize))
+	f.Add(make([]byte, HeaderSize+32))
+	f.Add(fixture.frame)
+	f.Fuzz(func(t *testing.T, data []byte) {
+		var sections [2]SectionMeta
+		_, err := OpenTrustedDirectory(data, fixture.specs, 2, sections[:])
+		if err != nil {
+			return
+		}
+		for _, meta := range sections {
+			if meta.Present {
+				require.LessOrEqual(t, uint64(meta.Offset)+uint64(meta.ByteLength), uint64(len(data)))
+			}
+		}
+		if sections[0].Present {
+			_, _, _ = TrustedSlabSlices(data, sections[0], sections[0].Flags&SectionFlagOffsets16 != 0)
+		}
+	})
+}
+
+func buildTrustedFrame(t testing.TB, descriptors []SectionDescriptor, rootID uint16) []byte {
+	t.Helper()
+	slots := make([]uint16, len(descriptors))
+	for index := range slots {
+		slots[index] = uint16(index)
+	}
+	offsets := make([]uint32, len(descriptors))
+	totalLength, err := LayoutFrame(descriptors, slots, offsets, 0)
+	require.NoError(t, err)
+	frame := make([]byte, totalLength)
+	header := Header{
+		FormatVersion:   FormatVersionV1,
+		TotalByteLength: uint32(totalLength),
+		SectionCount:    uint16(len(descriptors)),
+		RootSectionID:   rootID,
+	}
+	require.NoError(t, WriteFrameDirectory(frame, header, descriptors))
+	return frame
 }

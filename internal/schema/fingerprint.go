@@ -35,6 +35,9 @@ const (
 	// lineageDomainTag identifies the epoch-zero compatibility hash input.
 	lineageDomainTag = "PWK1-LINEAGE-v1\x00"
 
+	// structSortKeysTag starts the optional trailing section of struct @sorted_by fields.
+	structSortKeysTag = "PWK1-STRUCT-SORT-v1\x00"
+
 	// rootMarkerWithEpoch marks a root followed by its nonzero epoch.
 	rootMarkerWithEpoch = 2
 
@@ -280,6 +283,35 @@ func (w *astWriter) writeStruct(declaration *StructDeclaration) {
 	w.writePads(declaration.Pads)
 }
 
+// writeStructSortKeys appends the @sorted_by field of every listed struct that has one.
+//
+// The keys form one optional section at the very end of the encoding, after a tag, so
+// every earlier item stays self-delimiting and schemas without sorted structs keep their
+// existing bytes.
+//
+// Takes structs ([]StructDeclaration) which supplies the declarations.
+// Takes order ([]int) which lists the struct indices to include in encoding order.
+func (w *astWriter) writeStructSortKeys(structs []StructDeclaration, order []int) {
+	count := 0
+	for _, index := range order {
+		if structs[index].SortedBy != "" {
+			count++
+		}
+	}
+	if count == 0 {
+		return
+	}
+	w.writeRaw(structSortKeysTag)
+	w.writeLength(count)
+	for _, index := range order {
+		if structs[index].SortedBy == "" {
+			continue
+		}
+		w.writeString(structs[index].Name)
+		w.writeString(structs[index].SortedBy)
+	}
+}
+
 // writeUnion encodes a UnionDeclaration with variants sorted by ascending Tag.
 //
 // Takes declaration (*UnionDeclaration) which supplies the declaration.
@@ -444,6 +476,10 @@ func encodeCanonicalAST(definition *Schema, maximumDepth int) ([]byte, bool) {
 	encodeCanonicalDeclarations(&writer, definition)
 	encodeCanonicalRecords(&writer, definition)
 	encodeFixedVectorSections(&writer, definition, false)
+	writer.writeStructSortKeys(
+		definition.Structs,
+		sortedNamedIndices(definition.Structs, nil, func(item *StructDeclaration) string { return item.Name }),
+	)
 
 	return writer.buffer, !writer.overflow
 }
@@ -521,6 +557,10 @@ func encodeLineageAST(definition *Schema, maximumDepth int) ([]byte, bool) {
 	encodeLineageDeclarations(&writer, definition, included)
 	encodeLineageRecords(&writer, definition)
 	encodeFixedVectorSections(&writer, definition, true)
+	writer.writeStructSortKeys(
+		definition.Structs,
+		sortedNamedIndices(definition.Structs, included.structs, func(item *StructDeclaration) string { return item.Name }),
+	)
 
 	return writer.buffer, !writer.overflow && !included.overflow
 }
@@ -664,7 +704,7 @@ func markTypeExpressionLineage(definition *Schema, expression *TypeExpression, s
 	case TypeMap:
 		markTypeExpressionLineage(definition, expression.Key, set, depth+1)
 		markTypeExpressionLineage(definition, expression.Value, set, depth+1)
-	case TypeScalar, TypeString, TypeBytes:
+	case TypeScalar, TypeString, TypeBytes, TypeValue:
 	}
 }
 

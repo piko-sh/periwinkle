@@ -281,6 +281,45 @@ func (p *parser) rejectDeclarationAttributes(kindLabel string, attributes []pars
 	}
 }
 
+// applyStructAttributes applies supported struct attributes (@sorted_by) and reports
+// unsupported ones.
+//
+// Takes declaration (*schema.StructDeclaration) which receives the parsed attributes.
+// Takes attributes ([]parsedDeclarationAttribute) which lists the leading attributes.
+//
+// Returns []string which preserves raw attribute spellings when duplicates appear.
+func (p *parser) applyStructAttributes(
+	declaration *schema.StructDeclaration,
+	attributes []parsedDeclarationAttribute,
+) []string {
+	var rawAttributes []string
+	seenSortedBy := false
+	for index := range attributes {
+		attribute := attributes[index]
+		if attribute.name != attributeSortedBy {
+			p.addSyntaxError(
+				attribute.position,
+				fmt.Sprintf("unknown or invalid %s attribute %s", keywordStruct, schema.QuotedPreview(attribute.name)),
+			)
+			continue
+		}
+		if !attribute.validArgument {
+			continue
+		}
+		if seenSortedBy {
+			declaration.DuplicateAttributes = append(declaration.DuplicateAttributes, attributeSortedBy)
+		} else {
+			declaration.SortedBy = attribute.argumentIdentifier
+		}
+		seenSortedBy = true
+		rawAttributes = append(rawAttributes, attribute.rawText)
+	}
+	if len(declaration.DuplicateAttributes) > 0 {
+		return rawAttributes
+	}
+	return nil
+}
+
 // recordGraphAttribute records a @tree, @dag, or @shared attribute on declaration.
 //
 // Takes declaration (*schema.RecordDeclaration) which receives the record attributes.

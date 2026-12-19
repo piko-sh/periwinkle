@@ -139,10 +139,10 @@ func (g *DAGEncodeGraph) ReleaseOversized(maxCap int, released *bool) {
 // Returns []byte which holds the prefix and zeroed frame space on success.
 // Returns error which is ErrLimitExceeded when start or need exceeds int bounds.
 //
+//go:noinline
 //rocq:borrows dst claim=P-CODEGEN-DET
 //rocq:ensures start < 0 || start > len(dst) ==> result.1 != nil claim=P-CODEGEN-DET
 //rocq:ensures result.1 == nil ==> uint64(len(result.0)) == uint64(start) + need claim=P-CODEGEN-DET
-//go:noinline
 func GrowFrameOutput(dst []byte, start int, need uint64) ([]byte, error) {
 	if start < 0 || start > len(dst) {
 		return nil, ErrLimitExceeded
@@ -167,14 +167,14 @@ func GrowFrameOutput(dst []byte, start int, need uint64) ([]byte, error) {
 // Takes lineageAST ([]byte) which supplies the lineage schema AST bytes.
 // Takes salt ([]byte) which supplies the domain-separation salt.
 //
-// Returns [16]byte which is the salted schema fingerprint.
+// Returns [fingerprintSize]byte which is the salted schema fingerprint.
 // Returns uint64 which is the salted schema compatibility ID.
 //
+//go:noinline
 //rocq:borrows canonicalAST claim=P-CODEGEN-DET
 //rocq:borrows lineageAST claim=P-CODEGEN-DET
 //rocq:borrows salt claim=P-CODEGEN-DET
 //rocq:nopanic claim=P-CODEGEN-DET
-//go:noinline
 func SaltedHeaderIDs(canonicalAST, lineageAST, salt []byte) ([fingerprintSize]byte, uint64) {
 	return SaltedFingerprint(canonicalAST, salt), SaltedCompatibilityID(lineageAST, salt)
 }
@@ -365,10 +365,10 @@ func InternPtr[T any](seen *map[*T]uint32, queue *[]*T, item *T, limit uint32) (
 // DAGIntern assigns or looks up a zero-based vertex ID for a cyclic DAG pointer.
 //
 // Takes graph (*DAGEncodeGraph) which holds the shared component traversal slices.
-// Takes seen (*map[*T]uint32) which maps record pointers of this type to vertex IDs.
-// Takes pointers (*[]*T) which stores interned pointers of this type by local index.
+// Takes seen (*map[*T]uint32) which maps record pointers of type T to vertex IDs.
+// Takes pointers (*[]*T) which stores interned pointers of type T by local index.
 // Takes item (*T) which is the non-nil record pointer to intern.
-// Takes kind (uint8) which identifies this vertex type within the DAG component.
+// Takes kind (uint8) which identifies the vertex type within the DAG component.
 //
 // Returns uint32 which is the zero-based vertex ID across the component.
 // Returns error which is ErrInvalidValue for nil item or ErrLimitExceeded when the

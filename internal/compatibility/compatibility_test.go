@@ -1595,3 +1595,61 @@ func TestCheckContextStopsAfterResolutionFailure(t *testing.T) {
 	require.Equal(t, evolved.Name, issues[0].Subject)
 	require.Contains(t, issues[0].Message, "unresolved wire layout")
 }
+
+func parseAndVetSource(t *testing.T, source string) *schema.Schema {
+	t.Helper()
+	definition, err := parser.Parse("inline.pwk", []byte(source))
+	require.NoError(t, err)
+	require.Empty(t, compatibility.Vet(definition))
+	return definition
+}
+
+func TestCheckRejectsChangedStructSortedBy(t *testing.T) {
+	t.Parallel()
+	const template = `package posting_pwk
+
+schema posting
+
+@sorted_by(%s)
+type Posting struct {
+	DocID uint32
+	Freq  uint16
+	Flags uint16
+}
+
+@root
+type Index record {
+	Term     string
+	Postings []Posting
+}
+`
+	published := parseAndVetSource(t, fmt.Sprintf(template, "DocID"))
+	proposed := parseAndVetSource(t, fmt.Sprintf(template, "Freq"))
+	issues := compatibility.Check(published, proposed)
+	require.True(t, hasCompatibilityCode(issues, schema.CodeStructChanged), "issues: %v", issues)
+}
+
+func TestCheckAllowsValueFieldInLaterEpoch(t *testing.T) {
+	t.Parallel()
+	published := parseAndVetSource(t, `package evolve_pwk
+
+schema evolve
+
+@root
+type Event record {
+	ID uint64
+}
+`)
+	proposed := parseAndVetSource(t, `package evolve_pwk
+
+schema evolve
+
+@root
+type Event record {
+	ID   uint64
+	Meta value @since(1)
+}
+`)
+	assert.Equal(t, published.CompatibilityID, proposed.CompatibilityID)
+	assert.Empty(t, compatibility.Check(published, proposed))
+}

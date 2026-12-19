@@ -839,3 +839,54 @@ func FuzzVerifyWireForInspectMatchesWire(f *testing.F) {
 		require.Equal(t, want == nil, got == nil, "inspect: %v, wire: %v", got, want)
 	})
 }
+
+func TestInspectJSONFlag(t *testing.T) {
+	t.Parallel()
+
+	directory := t.TempDir()
+	schemaPath := filepath.Join(directory, "sample.pwk")
+	require.NoError(t, os.WriteFile(schemaPath, []byte(testSchemaV0), 0o600))
+
+	definition, err := periwinkle.Parse([]byte(testSchemaV0))
+	require.NoError(t, err)
+	frame := buildValidWireForSchema(t, definition, true)
+	framePath := filepath.Join(directory, "sample.pwkbin")
+	require.NoError(t, os.WriteFile(framePath, frame, 0o600))
+
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"inspect", "--root", directory, "--schema", "sample.pwk", "--json", "sample.pwkbin"}, strings.NewReader(""), &stdout, &stderr)
+	require.Equal(t, 0, code, "stderr: %s", stderr.String())
+	assert.Contains(t, stdout.String(), `"revision":"V1"`)
+	assert.Contains(t, stdout.String(), `"payload":{`)
+
+	stdout.Reset()
+	stderr.Reset()
+	code = run([]string{"inspect", "--root", directory, "--json", "sample.pwkbin"}, strings.NewReader(""), &stdout, &stderr)
+	assert.NotEqual(t, 0, code)
+	assert.Contains(t, stderr.String(), "--json requires --schema")
+
+	stdout.Reset()
+	stderr.Reset()
+	code = run([]string{"inspect", "--root", directory, "--schema", "sample.pwk", "--json", "--max-json-bytes", "8", "sample.pwkbin"}, strings.NewReader(""), &stdout, &stderr)
+	assert.NotEqual(t, 0, code)
+}
+
+func TestInspectJSONFlagReportsStructureDiagnostic(t *testing.T) {
+	t.Parallel()
+
+	directory := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(directory, "sample.pwk"), []byte(testSchemaV0), 0o600))
+	definition, err := periwinkle.Parse([]byte(testSchemaV0))
+	require.NoError(t, err)
+	frame := buildValidWireForSchema(t, definition, false)
+	alpha := bytes.Index(frame, []byte("alpha"))
+	require.Positive(t, alpha)
+	binary.LittleEndian.PutUint16(frame[alpha-2:], 500)
+	require.NoError(t, os.WriteFile(filepath.Join(directory, "broken.pwkbin"), frame, 0o600))
+
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"inspect", "--root", directory, "--schema", "sample.pwk", "--json", "broken.pwkbin"}, strings.NewReader(""), &stdout, &stderr)
+	assert.Equal(t, exitFailure, code)
+	assert.Contains(t, stderr.String(), "verify failed: phase=")
+	assert.Empty(t, stdout.String())
+}

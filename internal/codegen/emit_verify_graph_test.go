@@ -19,10 +19,12 @@
 package codegen
 
 import (
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -124,4 +126,36 @@ type Graph record {
 	))
 
 	runGoTest(t, moduleDirectory, "-v", "-count=1", "./bigdag_pwk")
+}
+
+func TestSpecTableRangeConvertsFittingRange(t *testing.T) {
+	t.Parallel()
+	generator := &emitter{syntax: newSyntax(nil, false)}
+	start, count := generator.specTableRange(3, 7, "DAG edge")
+	assert.Equal(t, uint16(3), start)
+	assert.Equal(t, uint16(4), count)
+	require.NoError(t, generator.err)
+}
+
+func TestSpecTableRangeFailsGenerationOnOverflow(t *testing.T) {
+	t.Parallel()
+	testCases := []struct {
+		name  string
+		first int
+		end   int
+	}{
+		{name: "end beyond uint16", first: math.MaxUint16 - 1, end: math.MaxUint16 + 1},
+		{name: "negative first", first: -1, end: 2},
+		{name: "end before first", first: 5, end: 4},
+	}
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+			generator := &emitter{syntax: newSyntax(nil, false)}
+			start, count := generator.specTableRange(testCase.first, testCase.end, "DAG union arm")
+			assert.Zero(t, start)
+			assert.Zero(t, count)
+			require.ErrorIs(t, generator.err, errVerifierSpecOverflow)
+		})
+	}
 }

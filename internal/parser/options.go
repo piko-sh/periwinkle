@@ -19,6 +19,7 @@
 package parser
 
 import (
+	"context"
 	"errors"
 	"strings"
 
@@ -55,6 +56,22 @@ const (
 
 	// DefaultMaxFields is the default maximum total fields and variants per schema.
 	DefaultMaxFields = 65_536
+
+	// DefaultMaxImportDepth caps nested schema imports by default.
+	DefaultMaxImportDepth = 16
+
+	// MaximumImportDepth is the hard upper cap on nested schema import depth.
+	MaximumImportDepth = 64
+
+	// DefaultMaxImportedFiles caps total distinct imported files per parse by default.
+	DefaultMaxImportedFiles = 64
+
+	// MaximumImportedFiles is the hard upper cap on distinct imported files per parse.
+	MaximumImportedFiles = 1024
+
+	// DefaultMaxTotalSchemaBytes caps combined source bytes across the entry schema and all
+	// imported schemas by default.
+	DefaultMaxTotalSchemaBytes = 16 << 20
 )
 
 var (
@@ -68,10 +85,31 @@ var (
 	ErrSyntax = errors.New("periwinkle: schema syntax error")
 )
 
+// SchemaLoader reads imported schema files by clean relative slash-separated path.
+//
+// Paths are resolved from the import root, not from the importing file. The parser
+// compares paths byte for byte, so two spellings of one file, such as a different letter
+// case on a case-insensitive file system or a link, load as two separate schemas. A
+// loader that also has a LoadSchemaWithLimit(ctx, path, maxBytes) method receives the
+// remaining byte budget and should fail with an error wrapping ErrLimitExceeded when a
+// file is larger.
+type SchemaLoader interface {
+	// LoadSchema reads the imported schema file at path.
+	//
+	// Takes path (string) which names the clean relative schema file.
+	//
+	// Returns []byte which contains the file contents on success.
+	// Returns error which reports cancellation, invalid paths or I/O failures.
+	LoadSchema(ctx context.Context, path string) ([]byte, error)
+}
+
 // ParseOptions configures resource bounds enforced during lexing and parsing, and the
 // work budgets that the parsed schema carries into resolution and vetting. A non-positive
 // field selects its default.
 type ParseOptions struct {
+	// ImportLoader resolves relative schema paths referenced by import directives.
+	ImportLoader SchemaLoader
+
 	// MaxFormattedBytes limits the byte count of canonical output.
 	MaxFormattedBytes int
 
@@ -108,6 +146,15 @@ type ParseOptions struct {
 
 	// MaxGraphPathDepth limits records and unions between two graph vertices.
 	MaxGraphPathDepth int
+
+	// MaxImportDepth limits nested schema import depth.
+	MaxImportDepth int
+
+	// MaxImportedFiles limits the total number of distinct imported schema files.
+	MaxImportedFiles int
+
+	// MaxTotalSchemaBytes limits cumulative bytes across the root and imported schemas.
+	MaxTotalSchemaBytes int
 }
 
 // normalised applies defaults to non-positive parser limits and caps type nesting at
@@ -152,6 +199,17 @@ func (o ParseOptions) normalised() ParseOptions {
 		o.MaxTypeDepth = DefaultMaxTypeDepth
 	}
 	o.MaxTypeDepth = min(o.MaxTypeDepth, schema.MaximumTypeDepth)
+	if o.MaxImportDepth <= 0 {
+		o.MaxImportDepth = DefaultMaxImportDepth
+	}
+	o.MaxImportDepth = min(o.MaxImportDepth, MaximumImportDepth)
+	if o.MaxImportedFiles <= 0 {
+		o.MaxImportedFiles = DefaultMaxImportedFiles
+	}
+	o.MaxImportedFiles = min(o.MaxImportedFiles, MaximumImportedFiles)
+	if o.MaxTotalSchemaBytes <= 0 {
+		o.MaxTotalSchemaBytes = DefaultMaxTotalSchemaBytes
+	}
 	return o
 }
 
@@ -222,5 +280,48 @@ func newDiagnostic(code string, position schema.Position, message string) schema
 		Message:  message,
 		Position: position,
 		Severity: schema.SeverityError,
+	}
+}
+
+// newEmptySchema allocates an empty Schema with RootRecordIndex initialised to -1.
+//
+// Returns *schema.Schema which contains no declarations and has no selected root.
+func newEmptySchema() *schema.Schema {
+	return &schema.Schema{
+		ResolutionDiagnostics:  nil,
+		Resolved:               false,
+		MaxDiagnostics:         0,
+		Limits:                 schema.WorkLimits{},
+		Emit:                   nil,
+		Imports:                nil,
+		Enums:                  nil,
+		Structs:                nil,
+		Unions:                 nil,
+		Records:                nil,
+		Sections:               nil,
+		SCCs:                   nil,
+		TopologicalVerifyOrder: nil,
+		TopologicalRecordOrder: nil,
+		CanonicalASTBytes:      nil,
+		LineageASTBytes:        nil,
+		Name:                   "",
+		Package:                "",
+		FileComment:            "",
+		Position:               schema.Position{},
+		RootRecordIndex:        -1,
+		RootRecordIndices:      nil,
+		CompatibilityID:        0,
+		ValueIntroducedEpoch:   0,
+		Fingerprint:            [schema.FingerprintBytes]byte{},
+		RootSectionID:          0,
+		ValueNodeSectionID:     0,
+		ValueNodeSlot:          0,
+		ValueMapSectionID:      0,
+		ValueMapSlot:           0,
+		UsesStrings:            false,
+		UsesBlobs:              false,
+		UsesValue:              false,
+		Epoch0UsesStrings:      false,
+		Epoch0UsesBlobs:        false,
 	}
 }

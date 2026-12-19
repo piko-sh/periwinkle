@@ -314,7 +314,7 @@ func (e *emitter) recordNeedsPlan(record *schema.RecordDeclaration) bool {
 // Returns bool which is true when pass 1 must visit the field.
 func (e *emitter) fieldNeedsPlan(record *schema.RecordDeclaration, field *schema.FieldDeclaration) bool {
 	switch field.Type.Kind {
-	case schema.TypeString, schema.TypeBytes, schema.TypeMap:
+	case schema.TypeString, schema.TypeBytes, schema.TypeMap, schema.TypeValue:
 		return true
 	case schema.TypeSlice:
 		return e.sliceFieldNeedsPlan(record, field)
@@ -347,7 +347,7 @@ func (e *emitter) sliceFieldNeedsPlan(record *schema.RecordDeclaration, field *s
 	if element == nil {
 		return false
 	}
-	if element.Kind == schema.TypeString || element.Kind == schema.TypeBytes {
+	if element.Kind == schema.TypeString || element.Kind == schema.TypeBytes || element.Kind == schema.TypeValue {
 		return true
 	}
 	if element.Kind != schema.TypeNamed {
@@ -506,7 +506,7 @@ func (e *emitter) emitTreeBreadthFirstField(
 			e.emitTreeOwnedPosition(positions, asUint32(lengthOf(selector(encoderReceiverID, queuePrefix+mapRecord.Name))), valueExpression)
 			e.emitTreeBreadthFirstMap(component, mapRecord, valueExpression, depth)
 		}
-	case schema.TypeScalar, schema.TypeString, schema.TypeBytes, schema.TypeArray:
+	case schema.TypeScalar, schema.TypeString, schema.TypeBytes, schema.TypeArray, schema.TypeValue:
 	}
 }
 
@@ -976,7 +976,7 @@ func (e *emitter) emitDAGDTOFieldEdge(
 
 	case schema.TypeMap:
 		e.emitDAGDTOMapEdge(component, anchorName, field, vertexIndexByRecord, valueExpression, depth)
-	case schema.TypeScalar, schema.TypeString, schema.TypeBytes, schema.TypeArray:
+	case schema.TypeScalar, schema.TypeString, schema.TypeBytes, schema.TypeArray, schema.TypeValue:
 	}
 }
 
@@ -1293,6 +1293,14 @@ func (e *emitter) emitPlanField(record *schema.RecordDeclaration, field *schema.
 			),
 			nil,
 		))
+	case schema.TypeValue:
+		if field.Type.Optional {
+			e.begin(when(binaryExpression(e.expression(valueExpression), token.NEQ, nilID)))
+			e.emitCollectValueCall(unary(token.MUL, e.expression(valueExpression)))
+			e.end()
+		} else {
+			e.emitCollectValueCall(e.expression(valueExpression))
+		}
 	case schema.TypeNamed:
 		e.emitPlanNamedField(record, field, valueExpression, stringSlice, directRoot, fixedStringIndex)
 	case schema.TypeSlice:

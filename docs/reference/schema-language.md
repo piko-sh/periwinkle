@@ -1,6 +1,8 @@
 # Schema language
 
-A `.pwk` file declares the types and roots for one generated package. See [schema limits](resource-limits.md#schema-parsing) for budgets and [diagnostic codes](diagnostics.md) for parser and validation findings.
+A `.pwk` file declares the types and roots for one generated package. See
+[schema limits](resource-limits.md#schema-parsing) for budgets and
+[diagnostic codes](diagnostics.md) for parser and validation findings.
 
 ## Define a schema
 
@@ -24,13 +26,23 @@ type Snapshot record {
 }
 ```
 
-A schema file starts with `package` and `schema` declarations on separate lines. Declare
-at least one `@root` record. Add fields on separate lines. Scalars are
-`bool`, `int8`, `int16`, `int32`, `int64`, `uint8`, `uint16`, `uint32`,
-`uint64`, `float32` and `float64`. `byte` is an alias for `uint8`. Fields
-can also use `string`, `[]byte`, fixed arrays, slices, `map[string]V` or
-named types.
+A schema file starts with `package` and `schema` declarations on separate
+lines. Optional `import` declarations come next, then an optional `emit`
+block. Declare at least one `@root` record. Add fields on separate lines.
+Scalars are `bool`, `int8`, `int16`, `int32`, `int64`, `uint8`, `uint16`,
+`uint32`, `uint64`, `float32` and `float64`. `byte` is an alias for `uint8`.
+Fields can also use `string`, `[]byte`, `value`, fixed arrays, slices,
+`map[string]V` or named types.
 
+- Use `value` for dynamic data. A `value` holds `null`, a `bool`, an
+  `int64`, a `uint64`, a `float64`, a `string`, a `[]byte`, a list or a map
+  with sorted string keys. In Go it is a `wire.Value`, and views return a
+  `wire.ValueView` that reads the frame bytes without copying. Use `value`
+  in record fields, optional fields (`?value`), slices (`[]value`), map
+  values (`map[string]value`) and union variants. Inline structs cannot hold
+  a `value`. A schema that does not use `value` gets no dynamic value
+  sections or helpers. `value` is a reserved name, so no declaration can use
+  it (`P013`).
 - Use an `enum` for named integers, a `struct` for inline data and a `union` for
   alternative payloads. Mark an enum `@open` to let compatible readers accept
   values from newer revisions. See [Verification](frame-apis.md#verification) for how
@@ -44,8 +56,9 @@ named types.
   values included, starts a separate tree. A recursive reference needs a way out, such as
   `?Node` or `[]Node`, because a record whose required references never end has no
   value to encode (`P047`).
-- Use `@sorted_by(Field)` for record sequences searched by key. The encoder sorts
-  each sequence and rejects duplicate keys.
+- Use `@sorted_by(Field)` on a `record` or inline `struct` for sequences
+  searched by key. The encoder sorts each sequence and rejects duplicate
+  keys. The key field must be an integer, a string or an enum.
 - Add fields with `@since(N)` using a new epoch number. In this example,
   a reader can open a frame written before `Region` was added. The missing field
   reads as the empty string.
@@ -74,7 +87,7 @@ named types.
 | `@root` | Record | Makes the record an entry point for a frame. |
 | `@id(N)` | Record | Reserves an explicit section ID from 2 to 65,534. |
 | `@tree`, `@dag`, `@shared` | Record | Selects graph ownership and sharing rules. |
-| `@sorted_by(Field)` | Record | Makes sequences of the record searchable by the named field. |
+| `@sorted_by(Field)` | Record or struct | Makes sequences of the record or inline struct searchable by the named field. |
 | `@open` | Enum | Accepts unknown member numbers during compatible verification. |
 | `@since(N)` | Field or secondary root | Introduces a field or root in a later layout epoch. |
 | `@deprecated` | Field | Retains the layout while retiring the field. See the [compatibility rules](schema-compatibility.md). |
@@ -84,6 +97,52 @@ named types.
 
 A schema can also carry an [`emit` block](generation.md#schema-emit-block)
 to choose the generated APIs.
+
+## Imports
+
+Use `import` to add the declarations of another `.pwk` file when the schema
+is compiled:
+
+```pwk
+package replay
+
+schema snapshot
+
+import "shared/common.pwk"
+import audit "shared/audit.pwk"
+```
+
+- Import paths start at the import root, not at the importing file, in the
+  same way as Go module paths. In Go, the import root is the directory your
+  `SchemaLoader` serves. In the [CLI](cli.md) it is `--root`, or the
+  directory of the entry schema when `--root` is not set.
+- A path must be valid UTF-8, must not start with `/`, and must not hold
+  empty, `.` or `..` parts. It must not hold control characters or any of
+  `\ : < > " | ? *`. Other paths yield `P071`.
+- Paths are compared byte for byte. On a file system that ignores case, or
+  through a link, two different paths can load the same file twice. The
+  repeated names then yield `P073`.
+- Refer to a type from an aliased import as `audit.Event`. A type from an
+  import without an alias can be named on its own, such as `Span`.
+- A bare name is found in this order. A declaration in the same file wins.
+  Otherwise the nearest declaration through imports without an alias wins.
+  Two declarations at the same distance make the name ambiguous (`P073`).
+  A bare name that no visible file declares yields `P072`.
+- Generated Go names stay as declared when they are unique. Otherwise the
+  name gets a prefix: the smallest alias used for that file, such as
+  `Audit_Event`, or a prefix built from the path, such as `CommonSpan_T`
+  for type `T` in `common/span.pwk`.
+- The order of `import` lines does not change how names resolve or the
+  generated names, so `periwinkle fmt` can sort them.
+- `@root` markers in imported files are ignored, so the importing file
+  chooses its own roots.
+- Only the entry schema can hold an `emit` block. An `emit` block in an
+  imported file yields `P074`.
+- Import cycles yield `P070`. All import findings are reported when the
+  schema is parsed.
+
+See [schema limits](resource-limits.md#schema-parsing) for the import depth,
+file count and total byte limits.
 
 ## Several roots
 
@@ -109,5 +168,6 @@ When adding a root to a published schema, give it `@since(N)` with a new epoch t
 keep the compatibility identifier unchanged. Only secondary roots can declare a
 nonzero record epoch (`P039`). Epoch 0 is the default for every record and field,
 and `periwinkle fmt` removes explicit `@since(0)`. Turning an existing record into
-a root or removing a root breaks compatibility (`P091`). A lineage revision may
-declare only one root (`P066`).
+a root or removing a root breaks compatibility (`P091`). A schema with several
+roots can also change across breaking [lineage](schema-compatibility.md#lineages)
+revisions.

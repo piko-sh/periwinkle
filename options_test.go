@@ -247,3 +247,38 @@ func TestGenerateWithDigestAddsOneFile(t *testing.T) {
 	require.Equal(t, without[0], with[0])
 	require.True(t, strings.HasSuffix(with[1].Name, "_digest_pwk.go"))
 }
+
+func TestGenerateSurfaceOptionsShrinkOutput(t *testing.T) {
+	t.Parallel()
+
+	parsed, err := periwinkle.Parse([]byte(lineageFixtureV1))
+	require.NoError(t, err)
+	baseline := generatedSourceLength(t, parsed)
+
+	testCases := []struct {
+		option periwinkle.GenerateOption
+		name   string
+	}{
+		{name: "without partial views", option: periwinkle.WithEmitPartialViews(false)},
+		{name: "without encoder", option: periwinkle.WithEmitEncoder(false)},
+		{name: "without views", option: periwinkle.WithEmitViews(false)},
+		{name: "with only reference accessors", option: periwinkle.WithAccessors(periwinkle.AccessorReference)},
+	}
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Less(t, generatedSourceLength(t, parsed, testCase.option), baseline)
+		})
+	}
+}
+
+func generatedSourceLength(t *testing.T, parsed *periwinkle.Schema, options ...periwinkle.GenerateOption) int {
+	t.Helper()
+	files, err := periwinkle.Generate(parsed, options...)
+	require.NoError(t, err)
+	total := 0
+	for _, file := range files {
+		total += len(file.Content)
+	}
+	return total
+}

@@ -9,6 +9,12 @@ covers file confinement, the shared `--root` flag and all byte and
 directory limits. The Go command's [package documentation](../../cmd/periwinkle/doc.go)
 describes the same exit status contract.
 
+Paths in schema `import` declarations start at the import root, not at the
+importing file. The import root is `--root` when set. Otherwise it is the
+directory of the schema file named on the command line, or the lineage
+directory. Imported files must stay inside that root. `vet`,
+`compatibility`, `generate` and `inspect --schema` all load imports this way.
+
 ## fmt
 
 ```text
@@ -59,7 +65,8 @@ periwinkle generate [--lineage] [flags] <lineage-directory>
 Generate Go source into `--out` (default `.`). Set `--prefix` to
 override the filename prefix. The default prefix is the schema name.
 The command recognises a single lineage directory, with or without
-`--lineage`. `--check` reports missing and stale files. `--diff` also uses
+`--lineage`. Vet warnings go to standard error, even when generation
+succeeds. `--check` reports missing and stale files. `--diff` also uses
 check mode and prints unified diffs where existing output fits the read
 limits. Oversized files get a diagnostic. Both modes exit with status 1
 when they find differences and leave output files untouched. The write
@@ -72,7 +79,8 @@ command also accepts the [lineage and input flags](#lineage-and-input-flags),
 ## inspect
 
 ```text
-periwinkle inspect [--schema <schema.pwk>] [--strict] <frame.pwkbin>
+periwinkle inspect [--schema <schema.pwk>] [--strict] [--json]
+                   [--max-json-bytes <bytes>] <frame.pwkbin>
 ```
 
 Print the header and section directory to standard output. The command
@@ -81,13 +89,23 @@ string and blob slabs. It checks a CRC32C when present. With `--schema`,
 it also checks the recognised roots, section layout and schema identity.
 It matches the fingerprint in strict mode with a full header and the
 compatibility ID otherwise. `--strict` applies canonical structural
-checks using the layout and checksum flags in the input header. A success line starts with
-`structure: OK`. Findings go to standard error.
+checks using the layout and checksum flags in the input header. A success
+line starts with `structure: OK`. Findings go to standard error.
 
-To check record contents, presence bits and references, use a
+`--json` prints the frame contents as JSON instead of the text summary. It
+needs `--schema` and does not run the Go toolchain. The command first runs
+the structural checks above. If they fail, it prints the finding and exits
+with status 1. It then checks each value against the schema while it
+writes the JSON: booleans, references, enum values, union tags, padding and
+value ranges. `--max-json-bytes` limits the output size.
+
+The JSON mode does not check sort order, DAG sharing or canonical floats.
+To check those, and to check record contents fully, use a
 [generated verifier or full opener](frame-apis.md#entry-points).
-The CLI accepts `--root`, `--max-bytes` (64 MiB by default) and
-`--max-schema-bytes` (16 MiB by default).
+
+The CLI accepts `--root`, `--max-bytes` (64 MiB by default),
+`--max-schema-bytes` (16 MiB by default) and `--max-json-bytes` (16 MiB by
+default). `--max-json-bytes` must be positive.
 
 ## version
 

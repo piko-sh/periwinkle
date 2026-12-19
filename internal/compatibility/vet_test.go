@@ -318,3 +318,20 @@ func TestVetTruncatesLongTypeExpressions(t *testing.T) {
 	}
 	require.True(t, found, "expected a nested slice diagnostic: %v", diagnostics)
 }
+
+func TestVetRejectsTheBuiltinValueTypeName(t *testing.T) {
+	t.Parallel()
+	diagnostics := vetSource(t, "package sample\n\nschema sample\n\ntype value record {\n\tA uint32\n}\n\n@root\ntype R record {\n\tV value\n}\n")
+	require.True(t, hasDiagnosticCode(diagnostics, schema.CodeNameCollision), "%v", diagnostics)
+	require.Contains(t, fmt.Sprint(diagnostics), "built-in dynamic value type")
+}
+
+func TestVetChecksStructSortedByField(t *testing.T) {
+	t.Parallel()
+	unknown := vetSource(t, "package sample\n\nschema sample\n\n@sorted_by(Missing)\ntype Pair struct {\n\tA uint32\n}\n\n@root\ntype R record {\n\tP []Pair\n}\n")
+	require.True(t, hasDiagnosticCode(unknown, schema.CodeInvalidSortedBy), "%v", unknown)
+	require.Contains(t, fmt.Sprint(unknown), "unknown field")
+
+	valid := vetSource(t, "package sample\n\nschema sample\n\n@sorted_by(A)\ntype Pair struct {\n\tA uint32\n\tB uint32\n}\n\n@root\ntype R record {\n\tP []Pair\n}\n")
+	require.False(t, hasDiagnosticCode(valid, schema.CodeInvalidSortedBy), "%v", valid)
+}

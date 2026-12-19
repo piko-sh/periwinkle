@@ -191,7 +191,7 @@ func (e *emitter) fixedRoot() bool {
 			if !isEnum && !isStruct {
 				return false
 			}
-		case schema.TypeString, schema.TypeBytes, schema.TypeSlice, schema.TypeMap:
+		case schema.TypeString, schema.TypeBytes, schema.TypeSlice, schema.TypeMap, schema.TypeValue:
 			return false
 		}
 	}
@@ -358,6 +358,7 @@ func (e *emitter) emitVariableFrameLayout() {
 	))
 	e.add(returnIf(errNotNil(), nilID, errID))
 	e.add(returnIf(binaryExpression(totalLengthID, token.GTR, wireMaxWireBytesV1), nilID, wireErrLimitExceeded))
+	e.emitFrameMaxBytesCheck()
 }
 
 // emitFrameChecksum stores the CRC32C of the whole frame in the header when the caller
@@ -747,6 +748,11 @@ func (e *emitter) emitFrameCallWrite(rootStringSlotCount int, writeBlobs, fixed 
 // emitFrameCollectDescriptors appends wire.SectionDescriptor entries in ascending
 // SectionID order.
 func (e *emitter) emitFrameCollectDescriptors() {
+	if e.schema.UsesValue {
+		e.add(set(encoderBlobCount, token.ADD_ASSIGN, selector(selector(encoderReceiverID, symbolValueCounts), "Blobs")))
+		e.add(set(encoderBlobBytes, token.ADD_ASSIGN, selector(selector(encoderReceiverID, symbolValueCounts), "BlobBytes")))
+		e.add(returnIf(binaryExpression(encoderBlobBytes, token.GTR, wireMaxWireBytesV1), nilID, wireErrLimitExceeded))
+	}
 	stringSection, blobSection := e.scopedSlabSections()
 	hasSlabs := stringSection != nil || blobSection != nil
 	writtenID := identifier("written")
@@ -849,13 +855,7 @@ func (e *emitter) emitFrameTableDescriptors(hasSlabs bool, writtenID *ast.Ident)
 		if section.Kind != wire.SectionKindRecordTable {
 			continue
 		}
-		record := &e.schema.Records[section.RecordIndex]
-		slot := e.slotConstant(section)
-		if isDirectRoot(record) {
-			e.add(set(indexed(countsID, identifier(slot)), token.ASSIGN, integer(1)))
-		} else {
-			e.add(set(indexed(countsID, identifier(slot)), token.ASSIGN, asUint64(lengthOf(e.rootRecordSource(record)))))
-		}
+		e.emitRecordTableDescriptorCount(countsID, section)
 	}
 	tableCountID := identifier("tableCount")
 	var descriptorTail, slotTail ast.Expr
@@ -890,6 +890,32 @@ func (e *emitter) emitFrameTableDescriptors(hasSlabs bool, writtenID *ast.Ident)
 		nilID, selector(wireID, "ErrInvalidDirectory"),
 	))
 	e.add(set(sectionCountID, token.ASSIGN, invoke(uint16ID, totalSectionsID)))
+}
+
+// emitRecordTableDescriptorCount populates countsID[slot] for one record table section.
+//
+// Takes countsID (*ast.Ident) which names the per-slot counts array.
+// Takes section (*schema.ResolvedSection) which describes the record table section.
+func (e *emitter) emitRecordTableDescriptorCount(countsID *ast.Ident, section *schema.ResolvedSection) {
+	slot := e.slotConstant(section)
+	if section.RecordIndex < 0 {
+		if !e.schema.UsesValue {
+			return
+		}
+		switch section.SectionID {
+		case e.schema.ValueNodeSectionID:
+			e.add(set(indexed(countsID, identifier(slot)), token.ASSIGN, selector(selector(encoderReceiverID, symbolValueCounts), symbolValueNodesField)))
+		case e.schema.ValueMapSectionID:
+			e.add(set(indexed(countsID, identifier(slot)), token.ASSIGN, selector(selector(encoderReceiverID, symbolValueCounts), symbolValueMapEntriesField)))
+		}
+		return
+	}
+	record := &e.schema.Records[section.RecordIndex]
+	if isDirectRoot(record) {
+		e.add(set(indexed(countsID, identifier(slot)), token.ASSIGN, integer(1)))
+		return
+	}
+	e.add(set(indexed(countsID, identifier(slot)), token.ASSIGN, asUint64(lengthOf(e.rootRecordSource(record)))))
 }
 
 // fixedScalarRootFastPath reports whether compatible opens and verifications of the root
@@ -934,7 +960,7 @@ func (e *emitter) fixedScalarRootFieldEligible(field *schema.FieldDeclaration) b
 		_, isEnum := e.isEnum(field.Type.Name)
 		_, isStruct := e.isStruct(field.Type.Name)
 		return isEnum || isStruct
-	case schema.TypeString, schema.TypeBytes, schema.TypeSlice, schema.TypeMap:
+	case schema.TypeString, schema.TypeBytes, schema.TypeSlice, schema.TypeMap, schema.TypeValue:
 		return false
 	}
 	return false

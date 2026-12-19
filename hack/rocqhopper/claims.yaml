@@ -975,10 +975,12 @@ sections:
           input. Vetting checks cancellation before each record while validating records, recursive groups and
           generated names. In multi-root schemas, fields referencing any root produce `P038`. Only secondary
           roots accept a nonzero record-level `@since(N)` within the maximum epoch. Other nonzero uses produce
-          `P039`. `@since(0)` selects the default epoch. A lineage revision with several roots produces
-          `P066`. `P050` identifies structs that can save padding by reordering fields. `P047` rejects chains
-          of required records or record-only unions that have no finite value. `P013` reports conflicts with
-          predeclared Go names, default imports and generated identifiers. These include view and partial view
+          `P039`. `@since(0)` selects the default epoch. Multi-root lineages use per-root dispatch and
+          upcasters. A revision that drops or renames an earlier root produces `P062`, and adding roots to a
+          single-root lineage warns with `P067`. `P050` identifies structs that can save padding by
+          reordering fields. `P047` rejects chains of required records or record-only unions that have no
+          finite value. `P013` reports conflicts with predeclared Go names, the built-in `value` type,
+          default imports and generated identifiers. These include view and partial view
           methods, DAG accessors, record and element counts, builders, decoders and root entry points. Count
           names are reserved even when omitted. Enum member constants that are Go keywords, predeclared names
           or required imports produce `P013`, as do roots whose exported names are equal. A name derived from

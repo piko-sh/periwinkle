@@ -243,6 +243,13 @@ func (c *comparison) checkStructsCompatibility(ctx context.Context, oldSchema, n
 // Takes oldStruct (*schema.StructDeclaration) which supplies the published struct.
 // Takes newStruct (*schema.StructDeclaration) which supplies the proposed struct.
 func (c *comparison) checkOneStructCompatibility(ctx context.Context, oldStruct, newStruct *schema.StructDeclaration) {
+	if oldStruct.SortedBy != newStruct.SortedBy {
+		c.add(
+			schema.CodeStructChanged,
+			oldStruct.Name,
+			fmt.Sprintf("struct %q @sorted_by changed from %q to %q", oldStruct.Name, oldStruct.SortedBy, newStruct.SortedBy),
+		)
+	}
 	if oldStruct.Size != newStruct.Size || oldStruct.Alignment != newStruct.Alignment {
 		c.add(
 			schema.CodeStructChanged,
@@ -687,7 +694,7 @@ func (c *comparison) zeroValueReadable(ctx context.Context, definition *schema.S
 		return expression.Element != nil && c.zeroValueReadable(ctx, definition, expression.Element, depth+1)
 	case schema.TypeNamed:
 		return c.namedZeroValueReadable(ctx, definition, expression.Name, depth)
-	case schema.TypeScalar, schema.TypeString, schema.TypeBytes, schema.TypeSlice, schema.TypeMap:
+	case schema.TypeScalar, schema.TypeString, schema.TypeBytes, schema.TypeSlice, schema.TypeMap, schema.TypeValue:
 		return true
 	}
 	return false

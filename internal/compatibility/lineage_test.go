@@ -639,3 +639,61 @@ func TestVetReservesThePwkPrefix(t *testing.T) {
 		require.True(t, hasDiagnosticCode(diagnostics, schema.CodeReservedPrefix), "%s: %v", name, diagnostics)
 	}
 }
+
+func TestVetLineageMultiRootKeepsEveryRoot(t *testing.T) {
+	t.Parallel()
+	const twoRoots = "package p\n\nschema s\n\n@root\ntype A record {\n\tX uint32\n}\n\n@root\ntype B record {\n\tY uint32\n}\n"
+	testCases := []struct {
+		name    string
+		later   string
+		dropped []string
+	}{
+		{
+			name:    "every root renamed",
+			later:   "package p\n\nschema s\n\n@root\ntype C record {\n\tX uint32\n}\n\n@root\ntype D record {\n\tY uint32\n}\n",
+			dropped: []string{"A", "B"},
+		},
+		{
+			name:    "one root removed",
+			later:   "package p\n\nschema s\n\n@root\ntype A record {\n\tX uint32\n}\n\n@root\ntype C record {\n\tY uint32\n}\n",
+			dropped: []string{"B"},
+		},
+		{
+			name:    "a root added",
+			later:   "package p\n\nschema s\n\n@root\ntype A record {\n\tX uint32\n}\n\n@root\ntype B record {\n\tY uint32\n}\n\n@root\ntype C record {\n\tZ uint32\n}\n",
+			dropped: nil,
+		},
+	}
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+			diagnostics := compatibility.VetLineage([]schema.LineageRevision{
+				{Schema: parseLineageSchema(t, "v1.pwk", twoRoots), Version: 1},
+				{Schema: parseLineageSchema(t, "v2.pwk", testCase.later), Version: 2},
+			})
+			mismatches := findDiagnosticsByCode(diagnostics, schema.CodeLineageIdentityMismatch)
+			require.Len(t, mismatches, len(testCase.dropped), "%v", diagnostics)
+			for index, name := range testCase.dropped {
+				assert.Contains(t, mismatches[index].Message, fmt.Sprintf("root record %q", name))
+				assert.Equal(t, schema.SeverityError, mismatches[index].Severity)
+			}
+			assert.False(t, hasDiagnosticCode(diagnostics, schema.CodeLineageRootsAdded), "%v", diagnostics)
+		})
+	}
+}
+
+func TestVetLineageWarnsWhenRootsAreAdded(t *testing.T) {
+	t.Parallel()
+	single := parseLineageSchema(t, "v1.pwk", "package p\n\nschema s\n\n@root\ntype A record {\n\tX uint32\n}\n")
+	multiple := parseLineageSchema(t, "v2.pwk", "package p\n\nschema s\n\n@root\ntype A record {\n\tX uint32\n}\n\n@root\ntype B record {\n\tY uint32\n}\n")
+	diagnostics := compatibility.VetLineage([]schema.LineageRevision{
+		{Schema: single, Version: 1},
+		{Schema: multiple, Version: 2},
+	})
+	warnings := findDiagnosticsByCode(diagnostics, schema.CodeLineageRootsAdded)
+	require.Len(t, warnings, 1, "%v", diagnostics)
+	assert.Equal(t, schema.SeverityWarning, warnings[0].Severity)
+	assert.Contains(t, warnings[0].Message, `"ARevision"`)
+	assert.Contains(t, warnings[0].Message, `"SRevision"`)
+	assert.False(t, hasDiagnosticCode(diagnostics, schema.CodeLineageIdentityMismatch), "%v", diagnostics)
+}

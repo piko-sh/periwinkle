@@ -47,6 +47,90 @@ var (
 	errNotRegularFile = errors.New("path is not a regular file")
 )
 
+// safediskImportLoader reads imported schema files through safedisk confinement.
+//
+// Import paths are resolved against one import root, like Go module paths: the --root
+// directory when it is set, and otherwise the directory of the entry schema. They are
+// never resolved against the importing file.
+type safediskImportLoader struct {
+	// remaining tracks the shared batch byte budget when non-nil.
+	remaining *int64
+
+	// rootDirectory confines all reads when non-empty.
+	rootDirectory string
+
+	// importRoot names the directory that import paths are relative to.
+	importRoot string
+
+	// maxFileBytes caps the size of any single imported schema.
+	maxFileBytes int64
+}
+
+// LoadSchema reads importPath relative to the import root under safedisk confinement.
+//
+// Takes importPath (string) which names the clean relative schema path.
+//
+// Returns []byte which contains the imported schema bytes on success.
+// Returns error which reports cancellation, confinement or read failures, or wraps
+// periwinkle.ErrSchemaLimit when a size limit is hit.
+func (l *safediskImportLoader) LoadSchema(ctx context.Context, importPath string) ([]byte, error) {
+	return l.load(ctx, importPath, l.maxFileBytes)
+}
+
+// LoadSchemaWithLimit reads importPath relative to the import root, reading at most the
+// smaller of maxBytes and the loader's own limits.
+//
+// Takes importPath (string) which names the clean relative schema path.
+// Takes maxBytes (int) which is the parser's remaining budget, or is non-positive for
+// none.
+//
+// Returns []byte which contains the imported schema bytes on success.
+// Returns error which reports cancellation, confinement or read failures, or wraps
+// periwinkle.ErrSchemaLimit when a size limit is hit.
+func (l *safediskImportLoader) LoadSchemaWithLimit(ctx context.Context, importPath string, maxBytes int) ([]byte, error) {
+	limit := l.maxFileBytes
+	if maxBytes > 0 {
+		limit = min(limit, int64(maxBytes))
+	}
+	return l.load(ctx, importPath, limit)
+}
+
+// load reads one import within limit and the shared batch budget.
+//
+// Takes importPath (string) which names the clean relative schema path.
+// Takes limit (int64) which caps this file before the batch budget applies.
+//
+// Returns []byte which contains the imported schema bytes on success.
+// Returns error which reports cancellation, confinement or read failures, or wraps
+// periwinkle.ErrSchemaLimit when a size limit is hit.
+func (l *safediskImportLoader) load(ctx context.Context, importPath string, limit int64) ([]byte, error) {
+	if err := context.Cause(ctx); err != nil {
+		return nil, err
+	}
+	reason := "the per-file limit"
+	if l.remaining != nil {
+		if *l.remaining <= 0 {
+			return nil, fmt.Errorf("%w: the total input budget was used up before import %s", periwinkle.ErrSchemaLimit, importPath)
+		}
+		if *l.remaining < limit {
+			limit = *l.remaining
+			reason = "the remaining total input budget"
+		}
+	}
+	targetPath := filepath.Join(l.importRoot, filepath.FromSlash(importPath))
+	data, err := readFileBounded(l.rootDirectory, targetPath, limit)
+	if errors.Is(err, errInputTooLarge) {
+		return nil, fmt.Errorf("%w: import %s is larger than %s of %d bytes: %w", periwinkle.ErrSchemaLimit, importPath, reason, limit, err)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if l.remaining != nil {
+		*l.remaining -= int64(len(data))
+	}
+	return data, nil
+}
+
 // openFileSandbox opens a sandbox at the requested file's parent directory.
 //
 // The sandbox refuses symbolic links below the root and files with multiple hard links.

@@ -231,7 +231,7 @@ func (b *seedBuilder) field(expression *schema.TypeExpression, depth uint32, inl
 		if expression.Scalar.Size() != 0 {
 			return seedValue{}, nil
 		}
-	case schema.TypeString, schema.TypeBytes:
+	case schema.TypeString, schema.TypeBytes, schema.TypeValue:
 		if !inline {
 			return seedValue{}, nil
 		}
@@ -403,7 +403,7 @@ func (b *seedBuilder) payload(variant *schema.UnionVariant, depth uint32) (ast.E
 	switch variant.PayloadKind {
 	case schema.UnionPayloadUnit:
 		return nil, nil
-	case schema.UnionPayloadScalar, schema.UnionPayloadString, schema.UnionPayloadBytes:
+	case schema.UnionPayloadScalar, schema.UnionPayloadString, schema.UnionPayloadBytes, schema.UnionPayloadValue:
 		if validSeedPayload(variant) {
 			return nil, nil
 		}
@@ -717,7 +717,7 @@ func (e *emitter) rootZeroValueMapField() *schema.FieldDeclaration {
 			continue
 		}
 		switch field.Type.Value.Kind {
-		case schema.TypeScalar, schema.TypeString, schema.TypeBytes, schema.TypeSlice:
+		case schema.TypeScalar, schema.TypeString, schema.TypeBytes, schema.TypeSlice, schema.TypeValue:
 			return field
 		case schema.TypeArray, schema.TypeMap, schema.TypeNamed:
 		}
@@ -1094,6 +1094,8 @@ func validSeedPayload(variant *schema.UnionVariant) bool {
 		return variant.Payload.Kind == schema.TypeString
 	case schema.UnionPayloadBytes:
 		return variant.Payload.Kind == schema.TypeBytes
+	case schema.UnionPayloadValue:
+		return variant.Payload.Kind == schema.TypeValue
 	case schema.UnionPayloadUnit, schema.UnionPayloadEnum, schema.UnionPayloadRecord:
 		return false
 	}

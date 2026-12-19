@@ -48,7 +48,11 @@ builder can build the next value. Its previous arena values have expired.
 ## Reuse a decoder
 
 Use `view.DecodeInto(&message, &decoder)` on a verified view. Give each
-goroutine its own `event.EventDecoder` and destination. Copy anything you
-need beyond the next decode or reset. Keep the default string mode when
-releasing the original frame as soon as decoding finishes. See
+goroutine its own `event.EventDecoder` and destination. `DecodeInto` reuses
+the decoder's storage, and each call overwrites the results of the call
+before. This lets repeated decoding run without allocations. Do not keep
+values from an earlier call unless you copy them. If you need values that
+last after the next decode, call `view.Decode()` or copy the fields you
+need. Keep the default string mode when you release the original frame as
+soon as decoding finishes. See
 [decoder lifetimes](../reference/frame-apis.md#decoding).

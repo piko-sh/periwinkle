@@ -19,8 +19,10 @@
 package parser
 
 import (
+	"cmp"
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -88,6 +90,11 @@ func (f *formatter) writeFile(ctx context.Context, file *parsedFile) {
 	f.writeInline(file.schemaInline)
 	f.writeByte('\n')
 
+	if len(file.imports) > 0 {
+		f.writeByte('\n')
+		f.writeImports(ctx, file.schema.Imports, file.imports)
+	}
+
 	if file.emitBlock != nil {
 		f.writeByte('\n')
 		f.writeEmitBlock(ctx, file.emitBlock)
@@ -104,6 +111,40 @@ func (f *formatter) writeFile(ctx context.Context, file *parsedFile) {
 	if len(file.eofComments) > 0 {
 		f.writeByte('\n')
 		f.writeTopComments(ctx, file.eofComments, false)
+	}
+}
+
+// writeImports formats import statements sorted canonically by path and alias.
+//
+// Takes declarations ([]schema.ImportDeclaration) which supplies the parsed imports.
+// Takes trivia ([]importTrivia) which supplies comment trivia in source order.
+func (f *formatter) writeImports(ctx context.Context, declarations []schema.ImportDeclaration, trivia []importTrivia) {
+	ordered := slices.Clone(trivia)
+	slices.SortStableFunc(ordered, func(left, right importTrivia) int {
+		leftImport := declarations[left.index]
+		rightImport := declarations[right.index]
+		if order := cmp.Compare(leftImport.Path, rightImport.Path); order != 0 {
+			return order
+		}
+		return cmp.Compare(leftImport.Alias, rightImport.Alias)
+	})
+	for _, item := range ordered {
+		if f.cancelled(ctx) {
+			return
+		}
+		if len(item.leading) > 0 {
+			f.writeTopComments(ctx, item.leading, false)
+		}
+		declaration := declarations[item.index]
+		f.writeString(keywordImport)
+		f.writeByte(' ')
+		if declaration.Alias != "" {
+			f.writeString(declaration.Alias)
+			f.writeByte(' ')
+		}
+		f.writeStringLiteral(ctx, declaration.Path)
+		f.writeInline(item.inline)
+		f.writeByte('\n')
 	}
 }
 
@@ -171,6 +212,17 @@ func (f *formatter) writeEnumGroup(ctx context.Context, values []schema.EnumValu
 // Takes declaration (*schema.StructDeclaration) which supplies the declaration.
 // Takes metadata (*declarationTrivia) which supplies the comments and spacing.
 func (f *formatter) writeStruct(ctx context.Context, declaration *schema.StructDeclaration, metadata *declarationTrivia) {
+	if len(metadata.rawAttributes) > 0 {
+		for _, attribute := range metadata.rawAttributes {
+			f.writeString(attribute)
+			f.writeByte('\n')
+		}
+	} else if declaration.SortedBy != "" {
+		f.writeString(attributeSortedBy)
+		f.writeByte('(')
+		f.writeString(declaration.SortedBy)
+		f.writeString(")\n")
+	}
 	f.writeTypeBlock(ctx, declaration.Name, keywordStruct, metadata, func(group itemGroup) {
 		f.writeStructGroup(ctx, declaration.Fields, metadata.items, group)
 	})

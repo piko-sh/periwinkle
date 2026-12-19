@@ -126,7 +126,7 @@ func parseProbeCodegenSchema(source string) (*schema.Schema, bool) {
 
 func generatedFileMatchesPolicy(file GeneratedFile) bool {
 	text := string(file.Content)
-	if !strings.HasPrefix(text, generatedNote) {
+	if !strings.HasPrefix(text, generatedNotePrefix) {
 		return false
 	}
 	if strings.Contains(text, "//nolint") || strings.Contains(text, "//rocq:") {

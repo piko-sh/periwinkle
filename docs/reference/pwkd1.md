@@ -58,8 +58,9 @@ the number of elements, entries or fields.
 | `?T` | The node of `T`, even when `T` is zero | Absent |
 | `[]byte`, `[N]uint8` | BYTES | Empty, or all zero |
 | `[N]T`, `[]T` | LIST in index order | All zero, or empty |
-| `[]R` with `@sorted_by(K)` | LIST in key order. Repeated keys have no digest (`digest.ErrDuplicateKey`). | Empty |
+| `[]R` or `[]S` with `@sorted_by(K)` | LIST in key order. Repeated keys have no digest (`digest.ErrDuplicateKey`). | Empty |
 | `map[string]V` | MAP in bytewise key order. An absent `?V` value is UNIT. | Empty |
+| `value` | The node for the kind it holds: UNIT for `null`, FALSE or TRUE for `bool`, UINT for zero or more and NINT for less than zero (`int64`, `uint64`), FLOAT for `float64`, STRING, BYTES, LIST, or MAP in bytewise key order. | UNIT (`null`) |
 | struct | RECORD of its members by declaration ordinal | Every member absent |
 | record | RECORD, inline | Absent only when optional |
 | `@dag` or `@shared` record | LINK | Absent only when optional |

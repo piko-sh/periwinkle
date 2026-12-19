@@ -29,6 +29,7 @@ import (
 	"math"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"runtime"
 	"syscall"
 
@@ -235,7 +236,7 @@ func runVersion(arguments []string, stdout, stderr io.Writer) int {
 	fmt.Fprintf(
 		stdout,
 		"periwinkle %s (wire %s, %s)\n",
-		periwinkle.Version,
+		periwinkle.ModuleVersion(),
 		periwinkle.WireFormatVersion,
 		runtime.Version(),
 	)
@@ -405,7 +406,7 @@ func dispatchCompatibilityPaths(ctx context.Context, paths []string, options lin
 	return exitSuccess
 }
 
-// loadAndVetSchema reads, parses, and vets one schema file, printing diagnostics.
+// loadSchema reads and parses one schema file without running semantic vetting.
 //
 // Takes command (string) which names the subcommand in diagnostics.
 // Takes rootDirectory (string) which confines access when set.
@@ -414,9 +415,9 @@ func dispatchCompatibilityPaths(ctx context.Context, paths []string, options lin
 // Takes remaining (*int64) which tracks the remaining batch budget when non-nil.
 // Takes stderr (io.Writer) which receives diagnostics.
 //
-// Returns *periwinkle.Schema which contains the validated schema on success.
+// Returns *periwinkle.Schema which contains the parsed schema on success.
 // Returns int which gives the command exit status.
-func loadAndVetSchema(ctx context.Context,
+func loadSchema(ctx context.Context,
 	command string,
 	rootDirectory string,
 	schemaPath string,
@@ -442,10 +443,40 @@ func loadAndVetSchema(ctx context.Context,
 	if remaining != nil {
 		*remaining -= int64(len(source))
 	}
-	parsed, err := periwinkle.ParseNamedContext(ctx, schemaPath, source, schemaParseOptions(maxBytes)...)
+	parseOptions := schemaParseOptionsWithImports(rootDirectory, filepath.Dir(schemaPath), maxBytes, int64(len(source)), remaining)
+	parsed, err := periwinkle.ParseNamedContext(ctx, schemaPath, source, parseOptions...)
 	if err != nil {
+		if cause := context.Cause(ctx); cause != nil {
+			fmt.Fprintf(stderr, "periwinkle %s: %v\n", command, cause)
+			return nil, exitInternal
+		}
 		fmt.Fprintln(stderr, err.Error())
 		return nil, exitFailure
+	}
+	return parsed, exitSuccess
+}
+
+// loadAndVetSchema reads, parses, and vets one schema file, printing diagnostics.
+//
+// Takes command (string) which names the subcommand in diagnostics.
+// Takes rootDirectory (string) which confines access when set.
+// Takes schemaPath (string) which identifies the schema file.
+// Takes maxBytes (int64) which limits the size of this schema.
+// Takes remaining (*int64) which tracks the remaining batch budget when non-nil.
+// Takes stderr (io.Writer) which receives diagnostics.
+//
+// Returns *periwinkle.Schema which contains the validated schema on success.
+// Returns int which gives the command exit status.
+func loadAndVetSchema(ctx context.Context,
+	command string,
+	rootDirectory string,
+	schemaPath string,
+	maxBytes int64, remaining *int64,
+	stderr io.Writer,
+) (*periwinkle.Schema, int) {
+	parsed, code := loadSchema(ctx, command, rootDirectory, schemaPath, maxBytes, remaining, stderr)
+	if code != exitSuccess {
+		return nil, code
 	}
 	diagnostics, err := periwinkle.VetContext(ctx, parsed)
 	if err != nil {
@@ -456,6 +487,46 @@ func loadAndVetSchema(ctx context.Context,
 		return nil, exitFailure
 	}
 	return parsed, exitSuccess
+}
+
+// schemaParseOptionsWithImports builds ParseOption values with safedisk import loading.
+//
+// Imports resolve against rootDirectory when it is set, and otherwise against
+// entryDirectory.
+//
+// Takes rootDirectory (string) which confines access and is the import root when set.
+// Takes entryDirectory (string) which locates the entry schema's directory.
+// Takes maxBytes (int64) which bounds each schema file size in bytes.
+// Takes entryBytes (int64) which gives the size of the entry schema already read.
+// Takes remaining (*int64) which tracks the remaining batch byte budget, already reduced
+// by entryBytes, when non-nil.
+//
+// Returns []periwinkle.ParseOption which limits source bytes and configures import
+// loading.
+func schemaParseOptionsWithImports(
+	rootDirectory string,
+	entryDirectory string,
+	maxBytes int64,
+	entryBytes int64,
+	remaining *int64,
+) []periwinkle.ParseOption {
+	options := schemaParseOptions(maxBytes)
+	importRoot := rootDirectory
+	if importRoot == "" {
+		importRoot = entryDirectory
+	}
+	loader := &safediskImportLoader{
+		remaining:     remaining,
+		rootDirectory: rootDirectory,
+		importRoot:    importRoot,
+		maxFileBytes:  maxBytes,
+	}
+	options = append(options, periwinkle.WithImportLoader(loader))
+	if remaining != nil && *remaining > 0 {
+		totalCap := min(*remaining+entryBytes, int64(math.MaxInt))
+		options = append(options, periwinkle.WithMaxTotalSchemaBytes(int(totalCap)))
+	}
+	return options
 }
 
 // schemaParseOptions converts a bounded int64 limit into a slice of ParseOption.

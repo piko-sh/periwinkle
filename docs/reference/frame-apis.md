@@ -13,6 +13,7 @@ for which APIs each package includes.
 | `Open<Root>Header` | Checks the header, directory bounds and root section ID. | A header value. |
 | `Open<Root>Section`, `Open<Root>Directory` | Checks framing, schema identity, configured checksum and section directory. | Borrowed partial access. Record contents still need their own checks. |
 | `Open<Root>Trusted` | Locates and slices the root record. Requires the exact bytes previously accepted for that root and schema. | A narrow borrowed view. |
+| `Open<Root>TrustedFull` | Checks the header, directory, slab offset tables, record references and dynamic values. Skips the checksum, UTF-8 and strict canonical checks. Use it only for bytes your program trusts. | A full borrowed view. |
 | `Decode`, `DecodeInto` | Materialises a Go value from a verified view. | Detached storage or reusable storage as described below. |
 | `wire.OpenHeader` | Checks header and directory bounds. | A schema-independent header. |
 | `wire.OpenDirectory`, `wire.OpenSection` | Also checks the configured checksum and all descriptors. | Borrowed sections without schema-level validation. |
@@ -114,6 +115,50 @@ the checksum, schema identity, resource limits and payload validation. A success
 lookup alone cannot establish that a frame is valid. The view exposes inline
 fields, collection lengths and numeric slab references. It never follows them
 to other records, strings or blobs.
+
+Use `OpenEventTrustedFull(buffer)` when you need nested views, strings, blobs
+or dynamic `value` fields from a trusted frame. Examples are a bundle embedded
+at build time, or a frame your program wrote itself. It checks the header,
+the section directory and the slab offset tables with
+`wire.OpenTrustedDirectory` and `wire.TrustedSlabSlices`. It also runs the
+generated record checks, so every reference stays inside the frame. A damaged
+frame returns an error instead of making a later accessor panic.
+`wire.OpenTrustedDirectory` requires the header's `TotalByteLength` to equal
+the buffer length.
+
+`OpenEventTrustedFull` skips the CRC32C, UTF-8 and strict canonical checks.
+Do not pass bytes from the network or from disk to it unless `OpenEvent` has
+already accepted them.
+
+## Dynamic values
+
+A field, slice, map value or union variant of the built-in `value` type is a
+`wire.Value` in Go structs and a `wire.ValueView` on views. A `ValueView`
+reads the frame bytes without copying. Use these methods to read it:
+
+- `Kind` reports the type of the value.
+- `AsBool`, `AsInt`, `AsUint`, `AsFloat`, `AsString`, `AsStringBytes` and
+  `AsBytes` read a single value.
+- `ListLen`, `ListAt` and the `List` iterator read a list.
+- `MapLen`, `MapKeyAt`, `MapKeyBytesAt`, `MapValueAt`, `FindMapKey`,
+  `FindMapKeyBytes` and the `Map` iterator read a map. Keys come in sorted
+  order.
+- `Decode` copies the value into a `wire.Value`. It stops at
+  `ValueTable.MaxDepth`. `DecodeWithLimits` also takes a `MaxDepth` and a
+  byte limit for the copied strings, keys and bytes, and returns an error
+  when the value is larger.
+
+Verification checks:
+
+- node padding, canonical floats and sorted map keys;
+- that every node has one owner and the value has no cycles;
+- `MaxDepth`, `MaxSliceLength` and `MaxRecordsTotal`;
+- string references and the order of blob references.
+
+Each dynamic value counts its depth from 1, whatever the depth of the record
+that holds it. Strict verification also rejects map entries that are shared
+or that no map uses. Verification does not allocate for values of up to
+2,048 nodes and a depth of up to 256.
 
 ## Decoding
 
@@ -254,8 +299,21 @@ compatible verification and decodes as its number. Strict verification rejects i
 `wire.ErrInvalidValue`. Replace an unknown member with a declared one before
 re-encoding to avoid the same error from the encoder.
 
-Use `wire.WithEncodeLimits(limits)` with verify-on-encode enabled to reject frames that exceed your readers' limits.
-See [Resource limits](resource-limits.md#frame-encoding).
+Use `wire.WithEncodeLimits(limits)` with verify-on-encode enabled to reject
+frames that exceed your readers' limits. You can also set limits once:
+
+- on a reusable encoder with `encoder.SetLimits(&limits)` or
+  `NewEventEncoderWithLimits(&limits)`;
+- on a builder with `builder.SetLimits(&limits)` or
+  `NewEventBuilderWithLimits(&limits)`;
+- in a `wire.EncodeOptions` value from `EventEncodeOptions(limits)` or
+  `wire.EncodeOptionsWithLimits(limits)`.
+
+Limits held by an encoder apply from the start of each call, in the same way
+as `wire.WithEncodeLimits`. A frame that breaks a limit returns an error and
+no bytes. Set `verify_on_encode_default true` in the schema's `emit` block to
+make encoders use `wire.DefaultVerifyLimits()` when the caller passes no
+limits. See [Resource limits](resource-limits.md#frame-encoding).
 
 `wire.WithRequireFingerprint()` keeps compatible layout checks but rejects any frame
 whose schema fingerprint differs from the reader's with `wire.ErrSchemaMismatch`.
@@ -297,9 +355,36 @@ The inspectors take one optional salt and return `wire.ErrInvalidValue` when giv
 A non-positive byte limit selects `wire.DefaultMaxJSONBytes`. A depth of zero
 selects `wire.DefaultMaxDepth`.
 
-Like verification, JSON inspection counts the nodes on the current path within one
-`@tree` or `@dag` towards `MaxDepth`. Records outside a tree or DAG, structs and unions
-add no depth. JSON writers also cap depth at `wire.MaxJSONDepth` (16,384). Exceeding
+Like verification, JSON inspection counts the nodes on the current path within
+one `@tree`, `@dag` or dynamic `value` towards `MaxDepth`. Each dynamic value
+starts its count at 1. Records outside a tree or DAG, structs and unions add
+no depth. JSON writers also cap depth at `wire.MaxJSONDepth` (16,384). Exceeding
 that cap returns `wire.ErrJSONDepthExceeded`, which wraps `wire.ErrLimitExceeded`.
 
+To inspect a frame as JSON without generated code, call
+`periwinkle.InspectJSON` or `periwinkle.AppendInspectJSON` with a parsed
+`*periwinkle.Schema`. They use `schema.JSONSchema()`. They check the frame
+structure first, then check booleans, references, enum values, union tags,
+padding and value ranges while they write the JSON. They do not check sort
+order, DAG sharing or canonical floats. Use a generated verifier for those.
+
 See [Resource limits](resource-limits.md) for the default size and depth limits.
+
+## Compiler helpers
+
+These functions in package `periwinkle` help editors and build tools:
+
+- `schema.Declarations()` returns the source positions of declarations and
+  their members.
+- `GenerateWithDiagnostics` and `GenerateLineageWithDiagnostics` return the
+  generated files together with vet warnings. Their `...Context` forms also
+  take a context.
+- `ModuleVersion()` returns the module version that generated headers use.
+- `WithImportLoader` sets the `SchemaLoader` that reads `import` files.
+  `NewRootLoader` reads files inside an `*os.Root`. `NewMapLoader` reads
+  files from memory and returns an error for a key that is not a clean
+  relative path.
+- Import paths start at the loader's root, not at the importing file. A
+  loader that also has a `LoadSchemaWithLimit` method gets the number of
+  bytes it may read. It should return an error that wraps `ErrSchemaLimit`
+  when a file is larger. Both built-in loaders have this method.

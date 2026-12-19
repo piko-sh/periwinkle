@@ -237,6 +237,11 @@ func (e *emitter) emitMapValueReadStatement(valueField *schema.FieldDeclaration,
 			selector(document, "BlobBytes"),
 			invoke(littleEndianUint32, sliceOf(selector(document, bufferID.Name), offsetID, binaryExpression(offsetID, token.ADD, integer(size4)))),
 		)))
+	case schema.TypeValue:
+		e.add(giveBack(invoke(
+			selector(document, symbolValueViewMethod),
+			invoke(littleEndianUint32, sliceOf(selector(document, bufferID.Name), offsetID, binaryExpression(offsetID, token.ADD, integer(size4)))),
+		)))
 	case schema.TypeArray:
 		arrayType, _, _, _ := e.dtoTypeForExpression(&valueField.Type, false)
 		e.emitReadArray(&valueField.Type, valueField.Layout.Size, selector(document, bufferID.Name), offsetID, arrayType, false)

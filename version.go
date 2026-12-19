@@ -23,9 +23,17 @@ import (
 )
 
 const (
-	// Version is the semantic version of the Periwinkle compiler and library.
+	// Version is the fallback semantic version of the Periwinkle compiler and library.
 	Version = codegen.GeneratorVersion
 
 	// WireFormatVersion identifies the Periwinkle binary wire format version.
 	WireFormatVersion = "PWK1 v1"
 )
+
+// ModuleVersion returns the Periwinkle module version from Go build information, falling
+// back to Version for local development builds.
+//
+// Returns string which contains the version without a leading "v".
+func ModuleVersion() string {
+	return codegen.ResolveModuleVersion()
+}

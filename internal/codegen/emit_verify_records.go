@@ -164,7 +164,17 @@ func (e *emitter) emitRecordUnionCheck(record *schema.RecordDeclaration, field *
 // Takes sectionID (string) which identifies the section in the wire directory.
 // Takes offset (uint32) which locates the field within the record for diagnostics.
 func (e *emitter) emitKeyOrderCheck(keyField *schema.FieldDeclaration, sectionID string, offset uint32) {
-	switch keyField.Type.Kind {
+	e.emitKeyTypeOrderCheck(&keyField.Type, sectionID, offset)
+}
+
+// emitKeyTypeOrderCheck compares adjacent keys at previousOffsetID and currentOffsetID
+// using keyType.
+//
+// Takes keyType (*schema.TypeExpression) which gives the sort key wire type.
+// Takes sectionID (string) which identifies the section in the wire directory.
+// Takes offset (uint32) which locates the field within the record for diagnostics.
+func (e *emitter) emitKeyTypeOrderCheck(keyType *schema.TypeExpression, sectionID string, offset uint32) {
+	switch keyType.Kind {
 	case schema.TypeString:
 		e.add(returnIf(
 			binaryExpression(
@@ -179,8 +189,8 @@ func (e *emitter) emitKeyOrderCheck(keyField *schema.FieldDeclaration, sectionID
 	case schema.TypeScalar:
 		e.add(returnIf(
 			binaryExpression(
-				readScalarExpression(keyField.Type.Scalar, bufferID, previousOffsetID), token.GEQ,
-				readScalarExpression(keyField.Type.Scalar, bufferID, currentOffsetID),
+				readScalarExpression(keyType.Scalar, bufferID, previousOffsetID), token.GEQ,
+				readScalarExpression(keyType.Scalar, bufferID, currentOffsetID),
 			),
 			verificationFailure(
 				wirePhaseRecords, identifier(sectionID), binaryExpression(recordOffsetID, token.ADD, integer(offset)), recordIndexID,
@@ -188,7 +198,7 @@ func (e *emitter) emitKeyOrderCheck(keyField *schema.FieldDeclaration, sectionID
 			),
 		))
 	case schema.TypeNamed:
-		if enumDeclaration, ok := e.isEnum(keyField.Type.Name); ok {
+		if enumDeclaration, ok := e.isEnum(keyType.Name); ok {
 			e.add(returnIf(
 				binaryExpression(
 					readScalarExpression(enumDeclaration.Underlying, bufferID, previousOffsetID), token.GEQ,
@@ -200,7 +210,7 @@ func (e *emitter) emitKeyOrderCheck(keyField *schema.FieldDeclaration, sectionID
 				),
 			))
 		}
-	case schema.TypeBytes, schema.TypeArray, schema.TypeSlice, schema.TypeMap:
+	case schema.TypeBytes, schema.TypeArray, schema.TypeSlice, schema.TypeMap, schema.TypeValue:
 	}
 }
 
@@ -279,7 +289,7 @@ func (e *emitter) fixedVectorNeedsVerify(section *schema.ResolvedSection) bool {
 	switch element.Kind {
 	case schema.TypeScalar:
 		return element.Scalar == schema.ScalarBool || (element.Scalar.IsFloat() && !section.ElementRawIEEE754)
-	case schema.TypeString, schema.TypeBytes:
+	case schema.TypeString, schema.TypeBytes, schema.TypeValue:
 		return true
 	case schema.TypeArray:
 		return e.inlineTypeNeedsCheck(element, section.ElementRawIEEE754)
@@ -581,6 +591,9 @@ func (e *emitter) emitRecordFieldValueCheck(record *schema.RecordDeclaration, fi
 			),
 			errNotNil(), blockOf(giveBack(errID)), nil,
 		))
+	case schema.TypeValue:
+		referenceExpression := invoke(littleEndianUint32, sliceOf(e.expression(slice.sliceVariable), integer(relativeOffset), integer(relativeOffset+size4)))
+		e.emitVerifyValueRef(record.SectionID, binaryExpression(recordOffsetID, token.ADD, integer(absoluteOffset)), recordIndexID, referenceExpression)
 	case schema.TypeArray:
 		if e.inlineTypeNeedsCheck(&field.Type, field.RawIEEE754) {
 			e.emitRecordInlineCheck(slice, &field.Type, absoluteOffset, field.Layout.Size, field.RawIEEE754)
@@ -705,21 +718,21 @@ func (e *emitter) emitRecordNamedFieldCheck(record *schema.RecordDeclaration, fi
 	}
 	if target, ok := e.isRecord(field.Type.Name); ok {
 		isSameTree := e.isTreeWalkReference(record, target)
-		refExpr := invoke(littleEndianUint32, sliceOf(e.expression(slice.sliceVariable), integer(relativeOffset), integer(relativeOffset+size4)))
-		e.emitRecordReferenceDiagnosticCheck(refExpr, target, field.Type.Optional, isSameTree, slice.sectionID, absoluteOffset)
+		referenceExpression := invoke(littleEndianUint32, sliceOf(e.expression(slice.sliceVariable), integer(relativeOffset), integer(relativeOffset+size4)))
+		e.emitRecordReferenceDiagnosticCheck(referenceExpression, target, field.Type.Optional, isSameTree, slice.sectionID, absoluteOffset)
 	}
 }
 
 // emitRecordReferenceDiagnosticCheck emits a diagnostic for an invalid record reference.
 //
-// Takes refExpr (ast.Expr) which supplies the one-based record reference.
+// Takes referenceExpression (ast.Expr) which supplies the one-based record reference.
 // Takes target (*schema.RecordDeclaration) which identifies the referenced record type.
 // Takes optional (bool) which permits an absent reference.
 // Takes isSameTree (bool) which reports whether the tree walk checks the order of the
 // reference, so this pass checks only its bounds.
 // Takes sectionID (string) which identifies the section in the wire directory.
 // Takes offset (uint32) which locates the field within the record for diagnostics.
-func (e *emitter) emitRecordReferenceDiagnosticCheck(refExpr ast.Expr, target *schema.RecordDeclaration, optional, isSameTree bool, sectionID string, offset uint32) {
+func (e *emitter) emitRecordReferenceDiagnosticCheck(referenceExpression ast.Expr, target *schema.RecordDeclaration, optional, isSameTree bool, sectionID string, offset uint32) {
 	targetSection := &e.schema.Sections[target.Slot]
 	slot := e.slotConstant(targetSection)
 	count := selector(indexed(sectionsID, identifier(slot)), metaCount)
@@ -731,11 +744,11 @@ func (e *emitter) emitRecordReferenceDiagnosticCheck(refExpr ast.Expr, target *s
 	var check ast.Expr
 	switch {
 	case !isSameTree && (target.Graph == schema.GraphOwned || target.Graph == schema.GraphTree):
-		check = invoke(selector(wireID, "CheckOwnedRef"), refExpr, count, unary(token.AND, indexed(ownedCursorID, identifier(slot))), optionalExpr, strictID, site)
+		check = invoke(selector(wireID, "CheckOwnedRef"), referenceExpression, count, unary(token.AND, indexed(ownedCursorID, identifier(slot))), optionalExpr, strictID, site)
 	case !isSameTree && target.Graph == schema.GraphShared && !e.isDAGVertex(target):
-		check = invoke(selector(wireID, "CheckSharedRef"), refExpr, count, unary(token.AND, indexed(sharedCursorID, identifier(slot))), optionalExpr, strictID, site)
+		check = invoke(selector(wireID, "CheckSharedRef"), referenceExpression, count, unary(token.AND, indexed(sharedCursorID, identifier(slot))), optionalExpr, strictID, site)
 	default:
-		check = invoke(selector(wireID, "CheckOwnedRef"), refExpr, count, nilID, optionalExpr, strictID, site)
+		check = invoke(selector(wireID, "CheckOwnedRef"), referenceExpression, count, nilID, optionalExpr, strictID, site)
 	}
 	e.add(ifStatement(set(errID, token.DEFINE, check), errNotNil(), blockOf(giveBack(errID)), nil))
 }
@@ -765,12 +778,18 @@ func (e *emitter) emitRecordSliceFieldCheck(record *schema.RecordDeclaration, fi
 	if !isSameTree {
 		cursorExpr = unary(token.AND, indexed(ownedCursorID, identifier(slot)))
 	}
+	var targetStruct *schema.StructDeclaration
+	if targetSection.Kind == wire.SectionKindFixedVector && targetSection.ElementType != nil && targetSection.ElementType.Kind == schema.TypeNamed {
+		if candidate, ok := e.isStruct(targetSection.ElementType.Name); ok && candidate.SortedBy != "" && candidate.SortedByFieldIndex >= 0 {
+			targetStruct = candidate
+		}
+	}
 	raw8 := sliceOf(e.expression(slice.sliceVariable), integer(relativeOffset), integer(relativeOffset+size8))
 	targetCount := selector(indexed(sectionsID, identifier(slot)), metaCount)
 	site := verifySiteExpression(slice.sectionID, absoluteOffset)
 	needSorted := !isTreeChildren && targetRecord != nil && targetRecord.SortedBy != "" && targetRecord.SortedByFieldIndex >= 0
 	inlineRefTarget := e.inlineReferenceTarget(targetSection)
-	if !needSorted && inlineRefTarget == nil {
+	if !needSorted && targetStruct == nil && inlineRefTarget == nil {
 		e.add(ifStatement(
 			set(errID, token.DEFINE, invoke(selector(wireID, "CheckOwnedSlice"), raw8, targetCount, cursorExpr, maxSliceLengthID, strictID, site)),
 			errNotNil(), blockOf(giveBack(errID)), nil,
@@ -787,11 +806,29 @@ func (e *emitter) emitRecordSliceFieldCheck(record *schema.RecordDeclaration, fi
 	if needSorted {
 		e.emitPerSliceSortedCheck(targetRecord, slot, slice.sectionID, absoluteOffset)
 	}
+	if targetStruct != nil {
+		e.emitPerSliceSortedStructCheck(targetStruct, slot, slice.sectionID, absoluteOffset)
+	}
 	if inlineRefTarget != nil {
 		e.emitReferenceSliceCheck(inlineRefTarget, targetSection, slice.sectionID, absoluteOffset)
 	}
 	e.end()
 	e.end()
+}
+
+// emitPerSliceSortedStructCheck requires strictly increasing keys within a packed
+// FixedVector slice of a @sorted_by inline struct.
+//
+// Takes targetStruct (*schema.StructDeclaration) which describes the inline struct.
+// Takes slot (string) which selects the vector section in the metadata array.
+// Takes sectionID (string) which identifies the referring record section.
+// Takes offset (uint32) which locates the field within the record for diagnostics.
+func (e *emitter) emitPerSliceSortedStructCheck(targetStruct *schema.StructDeclaration, slot, sectionID string, offset uint32) {
+	keyField := &targetStruct.Fields[targetStruct.SortedByFieldIndex]
+	e.add(set(targetMetadataID, token.DEFINE, indexed(sectionsID, identifier(slot))))
+	e.emitSortedSliceKeyLoop(integer(targetStruct.Size), keyField.Offset, func() {
+		e.emitKeyTypeOrderCheck(&keyField.Type, sectionID, offset)
+	})
 }
 
 // emitPerSliceSortedCheck requires strictly increasing keys within each sorted slice.
@@ -818,29 +855,31 @@ func (e *emitter) emitPerSliceSortedCheck(targetRecord *schema.RecordDeclaration
 		)))
 		e.end()
 	}
+	e.emitSortedSliceKeyLoop(asUint64(selector(targetMetadataID, metaStride)), keyOffset, func() {
+		e.emitKeyOrderCheck(keyField, sectionID, offset)
+	})
+}
+
+// emitSortedSliceKeyLoop emits the loop that visits each adjacent pair of elements in a
+// sorted slice, with previousOffset and currentOffset set to their sort keys.
+//
+// Takes stride (ast.Expr) which gives the element width as a uint64 expression.
+// Takes keyOffset (uint32) which locates the sort key inside an element.
+// Takes compare (func()) which emits the key comparison inside the loop.
+func (e *emitter) emitSortedSliceKeyLoop(stride ast.Expr, keyOffset uint32, compare func()) {
+	keyAt := func(position ast.Expr) ast.Expr {
+		return binaryExpression(
+			binaryExpression(
+				asUint64(selector(targetMetadataID, metaOffset)), token.ADD,
+				binaryExpression(asUint64(position), token.MUL, stride),
+			),
+			token.ADD, integer(keyOffset),
+		)
+	}
 	e.begin(loop(set(elementPositionID, token.DEFINE, asUint32(integer(1))), binaryExpression(elementPositionID, token.LSS, sliceCountID), increment(elementPositionID, token.INC), blockOf()))
-	e.add(set(
-		previousOffsetID, token.DEFINE,
-		binaryExpression(
-			binaryExpression(
-				asUint64(selector(targetMetadataID, metaOffset)), token.ADD,
-				binaryExpression(asUint64(binaryExpression(binaryExpression(sliceStartID, token.ADD, elementPositionID), token.SUB, integer(1))), token.MUL,
-					asUint64(selector(targetMetadataID, metaStride))),
-			),
-			token.ADD, integer(keyOffset),
-		),
-	))
-	e.add(set(
-		currentOffsetID, token.DEFINE,
-		binaryExpression(
-			binaryExpression(
-				asUint64(selector(targetMetadataID, metaOffset)), token.ADD,
-				binaryExpression(asUint64(binaryExpression(sliceStartID, token.ADD, elementPositionID)), token.MUL, asUint64(selector(targetMetadataID, metaStride))),
-			),
-			token.ADD, integer(keyOffset),
-		),
-	))
-	e.emitKeyOrderCheck(keyField, sectionID, offset)
+	e.add(set(previousOffsetID, token.DEFINE, keyAt(binaryExpression(binaryExpression(sliceStartID, token.ADD, elementPositionID), token.SUB, integer(1)))))
+	e.add(set(currentOffsetID, token.DEFINE, keyAt(binaryExpression(sliceStartID, token.ADD, elementPositionID))))
+	compare()
 	e.end()
 }
 
@@ -927,7 +966,7 @@ func (e *emitter) emitWireFixedVectorCall(section *schema.ResolvedSection, slot,
 		}
 	case schema.TypeNamed:
 		return e.emitWireEnumVectorCall(element.Name, metaExpr, sectionID)
-	case schema.TypeArray, schema.TypeSlice, schema.TypeMap:
+	case schema.TypeArray, schema.TypeSlice, schema.TypeMap, schema.TypeValue:
 	}
 	return false
 }
@@ -1016,6 +1055,11 @@ func (e *emitter) emitFixedVectorLoopBody(section *schema.ResolvedSection, secti
 		}
 	case schema.TypeNamed:
 		e.emitFixedVectorNamedCheck(section, element, sectionID)
+	case schema.TypeValue:
+		e.emitFixedVectorStepStart(section.Stride)
+		referenceExpression := invoke(littleEndianUint32, sliceOf(vectorID, nil, integer(size4)))
+		e.emitVerifyValueRef(section.SectionID, elementOffsetID, indexID, referenceExpression)
+		e.emitFixedVectorStepEnd(section.Stride)
 	case schema.TypeString, schema.TypeBytes, schema.TypeSlice, schema.TypeMap:
 	}
 }

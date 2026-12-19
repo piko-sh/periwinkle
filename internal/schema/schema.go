@@ -21,6 +21,7 @@ package schema
 import (
 	"fmt"
 	"iter"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -88,6 +89,18 @@ const (
 
 	// SyntheticVectorSectionPrefix prefixes the names of owned vector sections.
 	SyntheticVectorSectionPrefix = "_Vector_"
+
+	// syntheticValueNodeSectionName names the synthetic dynamic value node table.
+	syntheticValueNodeSectionName = "_Value"
+
+	// syntheticValueMapSectionName names the synthetic dynamic value map entry table.
+	syntheticValueMapSectionName = "_ValueMapEntry"
+
+	// ValueNodeStride is the fixed wire width in bytes of one dynamic value node.
+	ValueNodeStride uint32 = 16
+
+	// ValueMapEntryStride is the fixed wire width in bytes of one dynamic value map entry.
+	ValueMapEntryStride uint32 = 8
 
 	// scalarWidth1 sets the width of a 1-byte scalar.
 	scalarWidth1 uint32 = 1
@@ -193,6 +206,9 @@ const (
 
 	// TypeMap represents a string-keyed sorted map map[string]V.
 	TypeMap
+
+	// TypeValue represents the built-in recursive dynamic value type.
+	TypeValue
 )
 
 // GraphKind classifies the ownership and reference graph policy of a record.
@@ -259,6 +275,9 @@ const (
 
 	// UnionPayloadRecord indicates a 1-based Ref into the target record section.
 	UnionPayloadRecord
+
+	// UnionPayloadValue indicates a 4-byte dynamic value reference into _Value.
+	UnionPayloadValue
 )
 
 // String returns the textual name of s.
@@ -516,6 +535,8 @@ func (k TypeKind) String() string {
 		return "slice"
 	case TypeMap:
 		return "map"
+	case TypeValue:
+		return "value"
 	default:
 		return labelUnknown
 	}
@@ -531,6 +552,9 @@ type TypeExpression struct {
 
 	// Value points to the value type of a map.
 	Value *TypeExpression
+
+	// Qualifier names the optional import alias preceding Name for a qualified type.
+	Qualifier string
 
 	// Name names the referenced type for a named expression.
 	Name string
@@ -567,6 +591,9 @@ func (t TypeExpression) String() string {
 	case TypeBytes:
 		return prefix + "[]byte"
 	case TypeNamed:
+		if t.Qualifier != "" {
+			return prefix + t.Qualifier + "." + t.Name
+		}
 		return prefix + t.Name
 	case TypeArray:
 		if t.Element == nil {
@@ -588,6 +615,8 @@ func (t TypeExpression) String() string {
 			valueText = t.Value.String()
 		}
 		return "map[" + keyText + "]" + valueText
+	case TypeValue:
+		return prefix + "value"
 	default:
 		return ""
 	}
@@ -750,20 +779,41 @@ type StructDeclaration struct {
 	// Pads lists byte ranges that must contain zeroes.
 	Pads []PadSpan
 
+	// DuplicateAttributes records repeated declaration attributes for vetting.
+	DuplicateAttributes []string
+
 	// Name stores the schema identifier.
 	Name string
 
 	// Comment preserves the leading declaration comment.
 	Comment string
 
+	// SortedBy names the field used to order slice elements of the struct.
+	SortedBy string
+
 	// Position locates the declaration in the schema source.
 	Position Position
+
+	// SortedByFieldIndex selects the sort field or is negative when unresolved.
+	SortedByFieldIndex int
 
 	// Size counts bytes in the wire layout.
 	Size uint32
 
 	// Alignment specifies the required byte alignment.
 	Alignment uint32
+}
+
+// fieldIndex returns the declaration index of name in s.Fields or -1.
+//
+// Takes name (string) which names the field to locate.
+//
+// Returns int which indexes s.Fields or is -1 when name is empty or missing.
+func (s *StructDeclaration) fieldIndex(name string) int {
+	if name == "" {
+		return -1
+	}
+	return slices.IndexFunc(s.Fields, func(field StructField) bool { return field.Name == name })
 }
 
 // String returns the textual name of k.
@@ -788,6 +838,8 @@ func (k UnionPayloadKind) String() string {
 		return "bytes"
 	case UnionPayloadRecord:
 		return "record"
+	case UnionPayloadValue:
+		return "value"
 	default:
 		return labelUnknown
 	}
@@ -1031,6 +1083,18 @@ type RecordDeclaration struct {
 	IsSCCIntermediate bool
 }
 
+// ImportDeclaration records a single compile-time schema import directive.
+type ImportDeclaration struct {
+	// Alias stores the optional local qualifier for imported declarations.
+	Alias string
+
+	// Path stores the declared relative import path.
+	Path string
+
+	// Position locates the import directive in the schema source.
+	Position Position
+}
+
 // ResolvedSection describes a single section in the resolved wire directory.
 type ResolvedSection struct {
 	// ElementType points to the element type for a vector section.
@@ -1125,6 +1189,9 @@ type Schema struct {
 	// FileComment preserves the leading file comment.
 	FileComment string
 
+	// Imports lists schema import statements in source order.
+	Imports []ImportDeclaration
+
 	// Enums lists enum declarations in source order.
 	Enums []EnumDeclaration
 
@@ -1177,8 +1244,25 @@ type Schema struct {
 	// CompatibilityID identifies the epoch-zero wire contract.
 	CompatibilityID uint64
 
+	// ValueIntroducedEpoch identifies the earliest epoch referencing the built-in value
+	// type.
+	ValueIntroducedEpoch uint32
+
 	// RootSectionID identifies the record table of the primary root.
 	RootSectionID uint16
+
+	// ValueNodeSectionID identifies the synthetic _Value table when UsesValue is true.
+	ValueNodeSectionID uint16
+
+	// ValueNodeSlot locates _Value in Sections when UsesValue is true.
+	ValueNodeSlot uint16
+
+	// ValueMapSectionID identifies the synthetic _ValueMapEntry table when UsesValue is
+	// true.
+	ValueMapSectionID uint16
+
+	// ValueMapSlot locates _ValueMapEntry in Sections when UsesValue is true.
+	ValueMapSlot uint16
 
 	// Fingerprint identifies the complete resolved schema.
 	Fingerprint [FingerprintBytes]byte
@@ -1191,6 +1275,9 @@ type Schema struct {
 
 	// UsesBlobs reports whether a blob slab is needed.
 	UsesBlobs bool
+
+	// UsesValue reports whether any field or union references the built-in value type.
+	UsesValue bool
 
 	// Epoch0UsesStrings reports whether epoch zero needs a string slab.
 	Epoch0UsesStrings bool

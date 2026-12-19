@@ -381,3 +381,39 @@ func TestVetLineageWithDigestReportsReusedFieldIDs(t *testing.T) {
 	_, ok := errors.AsType[*periwinkle.VetError](err)
 	require.True(t, ok, "%v", err)
 }
+
+func TestGenerateLineageWithDiagnostics(t *testing.T) {
+	t.Parallel()
+
+	parsed, err := periwinkle.Parse([]byte(paddedWarningFixture))
+	require.NoError(t, err)
+	lineage, err := periwinkle.NewLineage([]periwinkle.LineageRevision{{Version: 1, Schema: parsed}})
+	require.NoError(t, err)
+
+	result, err := periwinkle.GenerateLineageWithDiagnostics(lineage)
+	require.NoError(t, err)
+	require.NotEmpty(t, result.Files)
+	require.NotEmpty(t, result.Diagnostics)
+	assert.Equal(t, "P050", result.Diagnostics[0].Code)
+
+	_, err = periwinkle.GenerateLineageWithDiagnostics(nil)
+	require.ErrorIs(t, err, periwinkle.ErrNilLineage)
+}
+
+func TestGenerateLineageWithDiagnosticsContext(t *testing.T) {
+	t.Parallel()
+
+	parsed, err := periwinkle.Parse([]byte(paddedWarningFixture))
+	require.NoError(t, err)
+	lineage, err := periwinkle.NewLineage([]periwinkle.LineageRevision{{Version: 1, Schema: parsed}})
+	require.NoError(t, err)
+
+	result, err := periwinkle.GenerateLineageWithDiagnosticsContext(t.Context(), lineage)
+	require.NoError(t, err)
+	require.NotEmpty(t, result.Files)
+	require.NotEmpty(t, result.Diagnostics)
+	assert.Equal(t, "P050", result.Diagnostics[0].Code)
+
+	_, err = periwinkle.GenerateLineageWithDiagnosticsContext(t.Context(), nil)
+	require.ErrorIs(t, err, periwinkle.ErrNilLineage)
+}

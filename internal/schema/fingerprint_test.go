@@ -19,6 +19,7 @@
 package schema
 
 import (
+	"bytes"
 	"math"
 	"math/rand/v2"
 	"testing"
@@ -159,4 +160,42 @@ func requireIdentityMatchesWire(t *testing.T, data []byte) {
 	require.Equal(t, wire.SaltedFingerprint(data, []byte{}), fingerprintOf(data))
 	require.Equal(t, wire.SaltedCompatibilityID(data, nil), compatibilityIDOf(data))
 	require.Equal(t, wire.SaltedCompatibilityID(data, []byte{}), compatibilityIDOf(data))
+}
+
+func TestCanonicalASTAppendsStructSortKeysAtTheEnd(t *testing.T) {
+	t.Parallel()
+	build := func(sortKeys ...string) *Schema {
+		definition := &Schema{Name: "sample", Package: "sample", RootRecordIndex: -1}
+		for index, key := range sortKeys {
+			definition.Structs = append(definition.Structs, StructDeclaration{
+				Name:     string(rune('B' - index)),
+				SortedBy: key,
+				Fields: []StructField{{
+					Name: "A",
+					Type: TypeExpression{Kind: TypeScalar, Scalar: ScalarU32},
+				}},
+				SortedByFieldIndex: -1,
+			})
+		}
+		return definition
+	}
+
+	plain, ok := encodeCanonicalAST(build("", ""), DefaultMaxTypeDepth)
+	require.True(t, ok)
+	sorted, ok := encodeCanonicalAST(build("A", ""), DefaultMaxTypeDepth)
+	require.True(t, ok)
+
+	require.True(t, bytes.HasPrefix(sorted, plain), "struct sort keys must only add bytes after the rest of the encoding")
+	writer := astWriter{buffer: nil, maximumDepth: DefaultMaxTypeDepth, overflow: false}
+	writer.writeRaw(structSortKeysTag)
+	writer.writeLength(1)
+	writer.writeString("B")
+	writer.writeString("A")
+	require.Equal(t, writer.buffer, sorted[len(plain):])
+
+	lineagePlain, ok := encodeLineageAST(build("", ""), DefaultMaxTypeDepth)
+	require.True(t, ok)
+	lineageSorted, ok := encodeLineageAST(build("A", ""), DefaultMaxTypeDepth)
+	require.True(t, ok)
+	require.True(t, bytes.HasPrefix(lineageSorted, lineagePlain))
 }

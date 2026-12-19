@@ -137,7 +137,7 @@ func (e *emitter) emitStructFieldGetter(viewName string, field *schema.StructFie
 		e.emitStructNamedFieldGetter(viewName, name, field)
 	case schema.TypeArray:
 		e.emitStructArrayFieldGetter(viewName, name, field)
-	case schema.TypeString, schema.TypeBytes, schema.TypeSlice, schema.TypeMap:
+	case schema.TypeString, schema.TypeBytes, schema.TypeSlice, schema.TypeMap, schema.TypeValue:
 	}
 }
 
@@ -220,7 +220,7 @@ func (e *emitter) readInlineValueExpression(expression *schema.TypeExpression, s
 		if expression.Element.Kind == schema.TypeScalar && expression.Element.Scalar == schema.ScalarU8 {
 			return invoke(arrayOf(integer(expression.ArrayLength), uint8ID), bytesAt(expression.ArrayLength))
 		}
-	case schema.TypeString, schema.TypeBytes, schema.TypeSlice, schema.TypeMap:
+	case schema.TypeString, schema.TypeBytes, schema.TypeSlice, schema.TypeMap, schema.TypeValue:
 	}
 	return integer(0)
 }
@@ -250,7 +250,7 @@ func (e *emitter) decodeStructFieldExpression(name string, expression *schema.Ty
 //
 // Returns bool which is false when a payload needs a slab the schema does not use.
 func (e *emitter) unionFitsSlabs(declaration *schema.UnionDeclaration) bool {
-	return (e.schema.UsesStrings || !unionHasStringVariant(declaration)) && (e.schema.UsesBlobs || !unionHasBytesVariant(declaration))
+	return (e.schema.UsesStrings || !unionHasStringVariant(declaration)) && (e.schema.UsesBlobs || !unionNeedsBlobSlab(declaration))
 }
 
 // emitUnionView generates a tagged union view and its decoder.
@@ -318,6 +318,12 @@ func (e *emitter) emitUnionVariantViewMethods(unionName, viewName string, varian
 			parameters(parameter(identifier(childView)), parameter(boolID))))
 		e.add(returnIf(binaryExpression(viewTag, token.NEQ, identifier(tagConstant)), composite(identifier(childView)), falseID))
 		e.add(giveBack(invoke(selector(viewDocument, symbolRecordGetter+recordName), binaryExpression(viewPayload, token.SUB, integer(1))), trueID))
+		e.end()
+	case schema.UnionPayloadValue:
+		e.beginFunction(symbolUnionAccessor+variant.Name, parameters(parameter(identifier(viewName), viewReceiverID.Name)), signature(nil,
+			parameters(parameter(wireValueViewType), parameter(boolID))))
+		e.add(returnIf(binaryExpression(viewTag, token.NEQ, identifier(tagConstant)), composite(wireValueViewType), falseID))
+		e.add(giveBack(invoke(selector(viewDocument, symbolValueViewMethod), viewPayload), trueID))
 		e.end()
 	}
 }
@@ -552,6 +558,9 @@ func (e *emitter) emitDocumentFields() {
 		e.member(parameter(byteSliceType(), symbolBlobOffsets))
 		e.member(parameter(byteSliceType(), symbolBlobData))
 	}
+	if e.schema.UsesValue {
+		e.member(parameter(wireValueTableType, symbolValueTableField))
+	}
 	e.member(parameter(arrayOf(identifier(e.internalSymbol("SlotCount")), identifier(e.sharedSymbol("SectionMeta"))), sectionsID.Name))
 }
 
@@ -590,6 +599,9 @@ func (e *emitter) emitRootSlabHelpers(viewName string) {
 	}
 	if e.hasBlob {
 		e.emitRootBlobSlabHelpers(viewName)
+	}
+	if e.schema.UsesValue {
+		e.emitRootValueHelpers(viewName)
 	}
 }
 

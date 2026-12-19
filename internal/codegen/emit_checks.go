@@ -182,7 +182,7 @@ func (e *emitter) emitInlineValueCheckDepth(sliceVariable string, expression *sc
 			e.emitInlineValueCheckDepth(tailName, expression.Element, 0, elementSize, rawIEEE, depth+1)
 			e.end()
 		}
-	case schema.TypeString, schema.TypeBytes, schema.TypeSlice, schema.TypeMap:
+	case schema.TypeString, schema.TypeBytes, schema.TypeSlice, schema.TypeMap, schema.TypeValue:
 	}
 }
 
@@ -311,7 +311,7 @@ func (e *emitter) schemaHasCyclicComponent() bool {
 //
 // Returns bool which reports whether the record verifiers take *wire.VerifyLimits.
 func (e *emitter) verifyRecordsTakesLimits() bool {
-	return e.schemaHasCyclicComponent() || e.schemaHasCollectionField()
+	return e.schemaHasCyclicComponent() || e.schemaHasCollectionField() || e.schema.UsesValue
 }
 
 // schemaHasCollectionField looks for slice and map fields in any record the root being
@@ -337,6 +337,9 @@ func (e *emitter) schemaUsesOwnedCursor() bool {
 		case wire.SectionKindBlobSlab, wire.SectionKindFixedVector:
 			return true
 		case wire.SectionKindRecordTable:
+			if section.RecordIndex < 0 {
+				continue
+			}
 			record := &e.schema.Records[section.RecordIndex]
 			if !record.IsRoot && (record.Graph == schema.GraphOwned || record.Graph == schema.GraphTree) {
 				return true
@@ -352,7 +355,7 @@ func (e *emitter) schemaUsesOwnedCursor() bool {
 func (e *emitter) schemaUsesSharedCursor() bool {
 	for index := range e.schema.Sections {
 		section := &e.schema.Sections[index]
-		if section.Kind != wire.SectionKindRecordTable {
+		if section.Kind != wire.SectionKindRecordTable || section.RecordIndex < 0 {
 			continue
 		}
 		record := &e.schema.Records[section.RecordIndex]
@@ -373,6 +376,9 @@ func (e *emitter) rootUsesOwnedCursor() bool {
 		case wire.SectionKindBlobSlab, wire.SectionKindFixedVector:
 			return true
 		case wire.SectionKindRecordTable:
+			if section.RecordIndex < 0 {
+				continue
+			}
 			record := &e.schema.Records[section.RecordIndex]
 			if !record.IsRoot && (record.Graph == schema.GraphOwned || record.Graph == schema.GraphTree) {
 				return true
@@ -388,7 +394,7 @@ func (e *emitter) rootUsesOwnedCursor() bool {
 func (e *emitter) rootUsesSharedCursor() bool {
 	for _, index := range e.scopedSections() {
 		section := &e.schema.Sections[index]
-		if section.Kind != wire.SectionKindRecordTable {
+		if section.Kind != wire.SectionKindRecordTable || section.RecordIndex < 0 {
 			continue
 		}
 		record := &e.schema.Records[section.RecordIndex]
@@ -410,6 +416,9 @@ func (e *emitter) verifyCursorParameters() []*ast.Field {
 	}
 	if e.schemaUsesSharedCursor() {
 		result = append(result, parameter(cursorType, sharedCursorID.Name))
+	}
+	if e.schema.UsesValue {
+		result = append(result, parameter(pointerTo(wireValueVerifierType), valueVerifierID.Name))
 	}
 	return result
 }
@@ -435,6 +444,9 @@ func (e *emitter) verifyCursorArguments(address bool) []ast.Expr {
 	}
 	if e.schemaUsesSharedCursor() {
 		result = append(result, cursorArgument(sharedCursorID, e.rootUsesSharedCursor()))
+	}
+	if e.schema.UsesValue {
+		result = append(result, cursorArgument(valueVerifierID, true))
 	}
 	return result
 }
@@ -700,6 +712,16 @@ func (e *emitter) emitUnionVariantVerifyBody(variant *schema.UnionVariant, treeC
 			return
 		}
 		e.emitReferenceCheck("payload", target, false, target.InCyclicSCC && target.SCCIndex == treeComponent && e.isTreeComponent(treeComponent))
+	case schema.UnionPayloadValue:
+		blobSlot := e.slotConstant(&e.schema.Sections[e.blobSlot])
+		nextCursorID := identifier("pwkValueBlobCursor")
+		e.add(multiSet(
+			expressions(nextCursorID, errID), token.DEFINE,
+			invoke(selector(valueVerifierID, "VerifyRef"), payloadID, indexed(ownedCursorID, identifier(blobSlot))),
+		))
+		e.add(returnIf(errNotNil(), errID))
+		e.add(set(indexed(ownedCursorID, identifier(blobSlot)), token.ASSIGN, nextCursorID))
+		e.add(giveBack(nilID))
 	}
 }
 
@@ -753,16 +775,16 @@ func (e *emitter) emitReferenceCheck(referenceExpression string, target *schema.
 		optionalExpr = trueID
 	}
 	emptySite := composite(selector(wireID, symbolVerifySite))
-	refExpr := e.expression(referenceExpression)
+	referenceValue := e.expression(referenceExpression)
 	switch {
 	case !isSameTreeEdge && (target.Graph == schema.GraphOwned || target.Graph == schema.GraphTree):
 		cursor := unary(token.AND, indexed(ownedCursorID, identifier(slot)))
-		e.add(giveBack(invoke(selector(wireID, symbolCheckOwnedRef), refExpr, count, cursor, optionalExpr, strictID, emptySite)))
+		e.add(giveBack(invoke(selector(wireID, symbolCheckOwnedRef), referenceValue, count, cursor, optionalExpr, strictID, emptySite)))
 	case !isSameTreeEdge && target.Graph == schema.GraphShared && !e.isDAGVertex(target):
 		cursor := unary(token.AND, indexed(sharedCursorID, identifier(slot)))
-		e.add(giveBack(invoke(selector(wireID, "CheckSharedRef"), refExpr, count, cursor, optionalExpr, strictID, emptySite)))
+		e.add(giveBack(invoke(selector(wireID, "CheckSharedRef"), referenceValue, count, cursor, optionalExpr, strictID, emptySite)))
 	default:
-		e.add(giveBack(invoke(selector(wireID, symbolCheckOwnedRef), refExpr, count, nilID, optionalExpr, strictID, emptySite)))
+		e.add(giveBack(invoke(selector(wireID, symbolCheckOwnedRef), referenceValue, count, nilID, optionalExpr, strictID, emptySite)))
 	}
 }
 
@@ -813,7 +835,7 @@ func recordHasCollectionField(record *schema.RecordDeclaration) bool {
 		switch record.Fields[index].Type.Kind {
 		case schema.TypeSlice, schema.TypeMap:
 			return true
-		case schema.TypeScalar, schema.TypeString, schema.TypeBytes, schema.TypeArray, schema.TypeNamed:
+		case schema.TypeScalar, schema.TypeString, schema.TypeBytes, schema.TypeArray, schema.TypeNamed, schema.TypeValue:
 		}
 	}
 	return false

@@ -96,8 +96,8 @@ func (e *emitter) checkMultiRootShape() error {
 //
 // Each root exposes the same fingerprint and compatibility ID under its own names.
 func (e *emitter) emitMultiRootConstants() {
-	schemaCompatibility := expectedCompatibilityConstant("")
-	schemaFingerprint := expectedFingerprintVariable("")
+	schemaCompatibility := expectedCompatibilityConstant(e.scope.typeSuffix)
+	schemaFingerprint := expectedFingerprintVariable(e.scope.typeSuffix)
 	e.group(token.CONST)
 	e.valueSpecification(schemaCompatibility, uint64ID, hexInteger(e.schema.CompatibilityID))
 	for _, root := range e.roots {

@@ -85,6 +85,10 @@ type Options struct {
 	// FilePrefix replaces the default filename stem when non-empty.
 	FilePrefix string
 
+	// GeneratorVersion overrides the semantic version written to generated file headers when
+	// non-empty.
+	GeneratorVersion string
+
 	// MaxRevisions limits lineage length or selects schema.DefaultMaxLineageRevisions when
 	// non-positive.
 	MaxRevisions int
@@ -661,6 +665,15 @@ func (e *emitter) emitEncodeEntryPoints(root string) {
 		e.add(giveBack(invoke(selector(encoderID, onceMethod), destinationID, rootID, spreadCall(selector(wireID, "ApplyEncodeOptions"), optionsID))))
 	}
 	e.end()
+
+	if e.scope.surface.verifyOnEncode() {
+		e.beginFunction(
+			root+"EncodeOptions", nil,
+			signature(parameters(parameter(wireVerifyLimits, limitsID.Name)), parameters(parameter(wireEncodeOptions))),
+		)
+		e.add(giveBack(invoke(selector(wireID, "EncodeOptionsWithLimits"), limitsID)))
+		e.end()
+	}
 }
 
 // emitDirectOpen emits a frame opener using the default unsalted schema identity.
@@ -806,6 +819,9 @@ func (e *emitter) emitOpenViewInitialisation() {
 		e.emitSlabView(e.blobSlot, blobMetadataID, blobOffsetID, "blob")
 	}
 	e.add(set(e.rootDocSelect(viewID, maxDepthID.Name), token.ASSIGN, limitsMaxDepth))
+	if e.schema.UsesValue {
+		e.add(evaluate(invoke(e.rootDocSelect(viewID, symbolInitValues))))
+	}
 }
 
 // emitSlabView splits the verified slab into its offset table and data region.

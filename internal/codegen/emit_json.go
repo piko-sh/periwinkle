@@ -22,7 +22,6 @@ import (
 	"fmt"
 	"go/ast"
 	"go/token"
-	"math"
 
 	"piko.sh/periwinkle/internal/schema"
 	"piko.sh/periwinkle/wire"
@@ -50,6 +49,9 @@ const (
 	// jsonSchemaSymbol names the static wire.JSONSchema variable before scoping.
 	jsonSchemaSymbol = "JSONSchema"
 
+	// jsonEnvelopePrefixSymbol names the precomputed JSON envelope prefix constant.
+	jsonEnvelopePrefixSymbol = "JSONEnvelopePrefix"
+
 	// jsonSymbol ends the exported JSON inspection names.
 	jsonSymbol = "JSON"
 
@@ -64,6 +66,34 @@ const (
 
 	// jsonTargetIndexFieldName names the TargetIndex field on wire.JSONTypeSpec.
 	jsonTargetIndexFieldName = "TargetIndex"
+)
+
+var (
+	// jsonKindNames maps each wire.JSONKind to the name of its constant in package wire.
+	jsonKindNames = [...]string{
+		wire.JSONKindUnit:   "JSONKindUnit",
+		wire.JSONKindBool:   "JSONKindBool",
+		wire.JSONKindU8:     "JSONKindU8",
+		wire.JSONKindI8:     "JSONKindI8",
+		wire.JSONKindU16:    "JSONKindU16",
+		wire.JSONKindI16:    "JSONKindI16",
+		wire.JSONKindU32:    "JSONKindU32",
+		wire.JSONKindI32:    "JSONKindI32",
+		wire.JSONKindU64:    "JSONKindU64",
+		wire.JSONKindI64:    "JSONKindI64",
+		wire.JSONKindF32:    "JSONKindF32",
+		wire.JSONKindF64:    "JSONKindF64",
+		wire.JSONKindString: "JSONKindString",
+		wire.JSONKindBytes:  "JSONKindBytes",
+		wire.JSONKindEnum:   "JSONKindEnum",
+		wire.JSONKindStruct: "JSONKindStruct",
+		wire.JSONKindUnion:  "JSONKindUnion",
+		wire.JSONKindRecord: "JSONKindRecord",
+		wire.JSONKindArray:  "JSONKindArray",
+		wire.JSONKindSlice:  "JSONKindSlice",
+		wire.JSONKindMap:    "JSONKindMap",
+		wire.JSONKindValue:  "JSONKindValue",
+	}
 )
 
 // jsonEmitter renders reflection-free RFC 8259 JSON encoders and inspectors backed by
@@ -93,43 +123,48 @@ func (j *jsonEmitter) formatFile(packageName string) ([]byte, error) {
 // Returns map[string]uint16 which maps each record name to its index in the revision's
 // wire.JSONSchema.Records slice.
 func (j *jsonEmitter) emitRevisionMethods(generator *emitter) map[string]uint16 {
-	builder := newJSONSchemaBuilder(generator)
-	j.emitJSONSchemaVar(generator, builder)
+	jsonSchema, recordIndices, err := BuildJSONSchema(generator.schema, generator.scope.typeSuffix)
+	if err != nil {
+		if j.err == nil {
+			j.err = fmt.Errorf("build JSON schema for %s: %w", generator.rootName, err)
+		}
+		return nil
+	}
+	j.emitJSONSchemaVar(generator, &jsonSchema)
 
 	if generator.multiRoot() {
 		generator.forEachRoot(func() {
-			j.emitRootJSONMethods(generator, builder.recordIndex[generator.root.Name])
+			j.emitRootJSONMethods(generator, recordIndices[generator.root.Name])
 		})
 	} else {
-		j.emitRootJSONMethods(generator, builder.recordIndex[generator.root.Name])
+		j.emitRootJSONMethods(generator, recordIndices[generator.root.Name])
 	}
-	return builder.recordIndex
+	return recordIndices
 }
 
 // emitJSONSchemaVar declares the static wire.JSONSchema variable for generator.
 //
 // Takes generator (*emitter) which supplies the schema and revision prefix.
-// Takes builder (*jsonSchemaBuilder) which encodes records, structs, unions and enums.
-func (j *jsonEmitter) emitJSONSchemaVar(generator *emitter, builder *jsonSchemaBuilder) {
-	records := builder.buildRecords()
-	structs := builder.buildStructs()
-	unions := builder.buildUnions()
-	enums := builder.buildEnums()
-
+// Takes jsonSchema (*wire.JSONSchema) which supplies the descriptors to render.
+func (j *jsonEmitter) emitJSONSchemaVar(generator *emitter, jsonSchema *wire.JSONSchema) {
 	fields := []ast.Expr{
-		keyed(identifier("Records"), composite(arrayOf(nil, selector(wireID, "JSONRecordSpec")), records...)),
+		keyed(identifier("Records"), composite(arrayOf(nil, selector(wireID, "JSONRecordSpec")), jsonRecordsExprs(generator, jsonSchema.Records)...)),
 	}
-	if len(structs) > 0 {
-		fields = append(fields, keyed(identifier("Structs"), composite(arrayOf(nil, selector(wireID, "JSONStructSpec")), structs...)))
+	if len(jsonSchema.Structs) > 0 {
+		fields = append(fields, keyed(identifier("Structs"), composite(arrayOf(nil, selector(wireID, "JSONStructSpec")), jsonStructsExprs(generator, jsonSchema.Structs)...)))
 	}
-	if len(unions) > 0 {
-		fields = append(fields, keyed(identifier("Unions"), composite(arrayOf(nil, selector(wireID, "JSONUnionSpec")), unions...)))
+	if len(jsonSchema.Unions) > 0 {
+		fields = append(fields, keyed(identifier("Unions"), composite(arrayOf(nil, selector(wireID, "JSONUnionSpec")), jsonUnionsExprs(generator, jsonSchema.Unions)...)))
 	}
-	if len(enums) > 0 {
-		fields = append(fields, keyed(identifier("Enums"), composite(arrayOf(nil, selector(wireID, "JSONEnumSpec")), enums...)))
+	if len(jsonSchema.Enums) > 0 {
+		fields = append(fields, keyed(identifier("Enums"), composite(arrayOf(nil, selector(wireID, "JSONEnumSpec")), jsonEnumsExprs(jsonSchema.Enums)...)))
 	}
-	if len(builder.types) > 0 {
-		fields = append(fields, keyed(identifier("Types"), composite(arrayOf(nil, selector(wireID, jsonTypeSpecName)), builder.types...)))
+	if len(jsonSchema.Types) > 0 {
+		types := make([]ast.Expr, len(jsonSchema.Types))
+		for index := range jsonSchema.Types {
+			types[index] = jsonTypeSpecExpr(generator, &jsonSchema.Types[index], false)
+		}
+		fields = append(fields, keyed(identifier("Types"), composite(arrayOf(nil, selector(wireID, jsonTypeSpecName)), types...)))
 	}
 
 	j.group(token.VAR)
@@ -364,173 +399,220 @@ func (j *jsonEmitter) emitLineageInspectCases(l *lineageEmitter, recordIndices [
 		j.add(giveBack(nilID, openErrID))
 		j.end()
 		j.emitInspectEnvelopeAndPayload(
-			root+suffix, suffix, prefix+"JSONEnvelopePrefix",
+			root+suffix, suffix, prefix+jsonEnvelopePrefixSymbol,
 			l.emitters[index].internalSymbol(jsonSchemaSymbol),
 			recordIndices[index][l.emitters[index].root.Name],
 		)
 	}
 }
 
-// jsonSchemaBuilder constructs the static wire.JSONSchema literal for one revision.
-type jsonSchemaBuilder struct {
-	// generator supplies the resolved schema and scoped symbol names.
-	generator *emitter
+// emitLineageRootInspect emits Inspect<Root>JSON, Inspect<Root>JSONWithLimit and
+// AppendInspect<Root>JSON for one root in a lineage.
+//
+// Takes l (*lineageEmitter) which supplies the ordered schema revisions.
+// Takes root (string) which names the root record.
+// Takes recordIndices ([]map[string]uint16) which maps record names to schema indices.
+// Takes checkRootID (bool) which enforces header.RootSectionID in multi-root lineages.
+func (j *jsonEmitter) emitLineageRootInspect(l *lineageEmitter, root string, recordIndices []map[string]uint16, checkRootID bool) {
+	j.emitInspectEntryWrappers(root)
 
-	// recordIndex maps each schema record name (including synthetic maps) to its
-	// JSONSchema.Records index.
-	recordIndex map[string]uint16
-
-	// structIndex maps each schema struct name to its JSONSchema.Structs index.
-	structIndex map[string]uint16
-
-	// unionIndex maps each emitted union name to its JSONSchema.Unions index.
-	unionIndex map[string]uint16
-
-	// enumIndex maps each schema enum name to its JSONSchema.Enums index.
-	enumIndex map[string]uint16
-
-	// types accumulates nested element wire.JSONTypeSpec entries referenced by arrays and
-	// slices.
-	types []ast.Expr
+	activeLimits := j.beginAppendInspect(root)
+	j.add(set(activeSaltID, token.DEFINE, invoke(identifier(l.sharedSymbol("ActiveSalt")), saltID)))
+	j.begin(switchOn(nil, invoke(identifier(l.sharedSymbol("MatchRevision")), unary(token.AND, headerID), activeLimits, activeSaltID)))
+	if checkRootID {
+		j.emitMultiRootLineageInspectCases(l, root, recordIndices)
+	} else {
+		j.emitLineageInspectCases(l, recordIndices)
+	}
+	j.cases()
+	j.add(giveBack(nilID, wireErrSchemaMismatch))
+	j.end()
+	j.end()
 }
 
-// newJSONSchemaBuilder builds the lookup tables mapping schema declaration names to
-// indices in wire.JSONSchema.
+// emitMultiRootLineageInspectCases dispatches JSON inspection for one root in a
+// multi-root lineage, verifying header.RootSectionID per revision.
 //
-// Takes generator (*emitter) which supplies the resolved schema.
-//
-// Returns *jsonSchemaBuilder ready to build descriptors.
-func newJSONSchemaBuilder(generator *emitter) *jsonSchemaBuilder {
-	records := make(map[string]uint16, len(generator.schema.Records))
-	for index := range generator.schema.Records {
-		records[generator.schema.Records[index].Name] = uint16(index)
-	}
-	structs := make(map[string]uint16, len(generator.schema.Structs))
-	for index := range generator.schema.Structs {
-		structs[generator.schema.Structs[index].Name] = uint16(index)
-	}
-	unions := make(map[string]uint16, len(generator.schema.Unions))
-	unionCount := uint16(0)
-	for index := range generator.schema.Unions {
-		declaration := &generator.schema.Unions[index]
-		if generator.unionFitsSlabs(declaration) {
-			unions[declaration.Name] = unionCount
-			unionCount++
-		}
-	}
-	enums := make(map[string]uint16, len(generator.schema.Enums))
-	for index := range generator.schema.Enums {
-		enums[generator.schema.Enums[index].Name] = uint16(index)
-	}
-	return &jsonSchemaBuilder{
-		generator:   generator,
-		recordIndex: records,
-		structIndex: structs,
-		unionIndex:  unions,
-		enumIndex:   enums,
-		types:       nil,
+// Takes l (*lineageEmitter) which supplies the ordered schema revisions.
+// Takes root (string) which names the target root record.
+// Takes recordIndices ([]map[string]uint16) which maps record names to indices per
+// revision.
+func (j *jsonEmitter) emitMultiRootLineageInspectCases(l *lineageEmitter, root string, recordIndices []map[string]uint16) {
+	for _, index := range l.rootRevisionIndices(root) {
+		suffix := l.revisionSuffix(index)
+		prefix := l.revisionInternalPrefix(index)
+		j.cases(j.expression(l.revisionConstant(suffix)))
+		j.begin(when(binaryExpression(selector(headerID, symbolRootSectionID), token.NEQ, identifier("Root"+root+suffix+"SectionID"))))
+		j.add(giveBack(nilID, wireErrInvalidDirectory))
+		j.end()
+		j.add(multiSet(
+			expressions(viewID, openErrID), token.DEFINE,
+			invoke(identifier(l.rootOpenBodyName(index, root)), bufferID, unary(token.AND, headerID), identifier(symbolActiveLimits)),
+		))
+		j.begin(when(binaryExpression(openErrID, token.NEQ, nilID)))
+		j.add(giveBack(nilID, openErrID))
+		j.end()
+		j.emitInspectEnvelopeAndPayload(
+			root+suffix, suffix, prefix+jsonEnvelopePrefixSymbol,
+			l.emitters[index].internalSymbol(jsonSchemaSymbol),
+			recordIndices[index][root],
+		)
 	}
 }
 
-// buildRecords constructs the wire.JSONRecordSpec slice for every record in the schema.
+// emitInspectJSON generates the inspection entry point for a single schema.
 //
-// Returns []ast.Expr which holds one composite literal per schema record.
-func (b *jsonSchemaBuilder) buildRecords() []ast.Expr {
-	records := make([]ast.Expr, 0, len(b.generator.schema.Records))
-	for index := range b.generator.schema.Records {
-		record := &b.generator.schema.Records[index]
-		fields := b.buildRecordFields(record)
-		slot := b.generator.slotConstant(&b.generator.schema.Sections[record.Slot])
+// Takes root (string) which names the root record in generated Go.
+// Takes generator (*emitter) which supplies the layout and revision-specific names.
+// Takes envelopeConstant (string) which names the precomputed JSON prefix for the schema.
+// Takes schemaVar (string) which names the revision's static wire.JSONSchema variable.
+// Takes rootRecordIndex (uint16) which indexes the root in wire.JSONSchema.Records.
+func (j *jsonEmitter) emitInspectJSON(root string, generator *emitter, envelopeConstant, schemaVar string, rootRecordIndex uint16) {
+	activeLimits := j.beginAppendInspect(root)
+	j.add(local(token.VAR, identityID.Name, pointerTo(identifier(generator.identityTypeName()))))
+	j.begin(when(binaryExpression(binaryExpression(lengthOf(saltID), token.GTR, integer(0)), token.LAND, binaryExpression(lengthOf(indexed(saltID, integer(0))), token.GTR, integer(0)))))
+	j.add(set(identityID, token.ASSIGN, invoke(newID, invoke(identifier("New"+generator.identityTypeName()), indexed(saltID, integer(0))))))
+	j.end()
+	j.add(local(token.VAR, viewID.Name, identifier(root+viewSuffix)))
+	j.add(set(errID, token.ASSIGN, invoke(
+		identifier(generator.openWithHeaderFunctionName()), bufferID, unary(token.AND, headerID), activeLimits, identityID, unary(token.AND, viewID),
+	)))
+	j.begin(when(errNotNil()))
+	j.add(giveBack(nilID, errID))
+	j.end()
+	j.emitInspectEnvelopeAndPayload(root, "V1", envelopeConstant, schemaVar, rootRecordIndex)
+	j.end()
+}
+
+// beginAppendInspect opens AppendInspect<Root>JSON and emits the shared opening checks.
+//
+// Takes root (string) which names the root record in generated Go.
+//
+// Returns *ast.Ident which names the resolved verify limits local.
+func (j *jsonEmitter) beginAppendInspect(root string) *ast.Ident {
+	if j.emitRocqDirectives {
+		j.rocqLine("ensures maxJSONBytes > 0 && result.1 == nil ==> len(result.0) - len(destination) <= maxJSONBytes claim=P-LINEAGE-CANONICAL")
+	}
+	j.beginFunction(
+		jsonAppendInspectFunction(root), nil,
+		signature(
+			parameters(parameter(byteSliceType(), destinationID.Name, bufferID.Name), parameterLimits(), parameter(intID, maxJSONBytesID.Name), parameterSalt()),
+			parameters(parameter(byteSliceType()), parameter(errorID)),
+		),
+	)
+	return j.emitInspectPrelude()
+}
+
+// emitInspectPrelude applies the default JSON limit, rejects extra salts, resolves the
+// verify limits and opens the frame header.
+//
+// Returns *ast.Ident which names the resolved verify limits local.
+func (j *jsonEmitter) emitInspectPrelude() *ast.Ident {
+	j.begin(when(binaryExpression(maxJSONBytesID, token.LEQ, integer(0))))
+	j.add(set(maxJSONBytesID, token.ASSIGN, wireDefaultMaxJSONBytes))
+	j.end()
+	j.add(returnIf(binaryExpression(lengthOf(saltID), token.GTR, integer(1)), nilID, wireErrInvalidValue))
+	fallbackLimits := identifier(symbolFallbackLimits)
+	activeLimits := identifier(symbolActiveLimits)
+	j.add(local(token.VAR, fallbackLimits.Name, wireVerifyLimits))
+	j.add(set(activeLimits, token.DEFINE, invoke(wireResolveVerifyLimits, limitsID, unary(token.AND, fallbackLimits))))
+	j.add(local(token.VAR, headerID.Name, wireHeader))
+	j.add(set(errID, token.DEFINE, invoke(wireOpenHeaderNormalisedAndVerifyChecksumInto, bufferID, activeLimits, unary(token.AND, headerID))))
+	j.begin(when(errNotNil()))
+	j.add(giveBack(nilID, errID))
+	j.end()
+	return activeLimits
+}
+
+// jsonRecordsExprs renders wire.JSONRecordSpec descriptors as Go AST literals.
+//
+// Takes generator (*emitter) which resolves section slot constant names.
+// Takes records ([]wire.JSONRecordSpec) which holds the descriptors to render.
+//
+// Returns []ast.Expr which holds one composite literal per record.
+func jsonRecordsExprs(generator *emitter, records []wire.JSONRecordSpec) []ast.Expr {
+	result := make([]ast.Expr, 0, len(records))
+	for index := range records {
+		record := &records[index]
+		slot := generator.slotConstant(&generator.schema.Sections[record.Slot])
 		entries := []ast.Expr{
 			keyed(identifier("Slot"), identifier(slot)),
-			keyed(identifier("Cycle"), signedInteger(recordCycle(record))),
+			keyed(identifier("Cycle"), signedInteger(int(record.Cycle))),
 		}
-		if len(fields) > 0 {
-			entries = append([]ast.Expr{keyed(identifier("Fields"), composite(arrayOf(nil, selector(wireID, "JSONFieldSpec")), fields...))}, entries...)
+		if len(record.Fields) > 0 {
+			entries = append([]ast.Expr{keyed(identifier("Fields"), composite(arrayOf(nil, selector(wireID, "JSONFieldSpec")), jsonFieldsExprs(generator, record.Fields)...))}, entries...)
 		}
-		if isJSONDepthNode(record) {
+		if record.IsDepthNode {
 			entries = append(entries, keyed(identifier("IsDepthNode"), trueID))
 		}
-		records = append(records, composite(nil, entries...))
+		result = append(result, composite(nil, entries...))
 	}
-	return records
+	return result
 }
 
-// buildRecordFields encodes all non-deprecated fields of record in declaration order.
+// jsonFieldsExprs renders wire.JSONFieldSpec descriptors as Go AST literals.
 //
-// Takes record (*schema.RecordDeclaration) which supplies the fields and epochs.
+// Takes generator (*emitter) which resolves section slot constant names.
+// Takes fields ([]wire.JSONFieldSpec) which holds the field descriptors to render.
 //
-// Returns []ast.Expr which holds one wire.JSONFieldSpec literal per live field.
-func (b *jsonSchemaBuilder) buildRecordFields(record *schema.RecordDeclaration) []ast.Expr {
-	fields := make([]ast.Expr, 0, len(record.Fields))
-	for fieldIndex := range record.Fields {
-		field := &record.Fields[fieldIndex]
-		if field.Deprecated {
-			continue
-		}
+// Returns []ast.Expr which holds one composite literal per field.
+func jsonFieldsExprs(generator *emitter, fields []wire.JSONFieldSpec) []ast.Expr {
+	result := make([]ast.Expr, 0, len(fields))
+	for index := range fields {
+		field := &fields[index]
 		entries := []ast.Expr{
 			keyed(identifier(jsonFieldName), quoted(field.Name)),
-			keyed(identifier("Type"), b.buildFieldTypeSpec(field)),
+			keyed(identifier("Type"), jsonTypeSpecExpr(generator, &field.Type, true)),
 		}
-		if field.Layout.Offset > 0 {
-			entries = append(entries, keyed(identifier("Offset"), integer(field.Layout.Offset)))
+		if field.Offset > 0 {
+			entries = append(entries, keyed(identifier("Offset"), integer(field.Offset)))
 		}
-		if field.Since > 0 {
-			entries = append(entries, keyed(identifier("EpochEnd"), integer(record.Epochs[field.Since].EndOffset)))
+		if field.EpochEnd > 0 {
+			entries = append(entries, keyed(identifier("EpochEnd"), integer(field.EpochEnd)))
 		}
-		if field.Layout.HasBitmask {
-			epoch := &record.Epochs[field.Since]
+		if field.HasBitmask {
 			entries = append(
 				entries,
-				keyed(identifier("BitmaskOffset"), integer(epoch.BitmaskOffset)),
-				keyed(identifier("BitmaskSize"), integer(epoch.BitmaskSize)),
-				keyed(identifier("BitmaskBit"), integer(field.Layout.BitmaskBit)),
+				keyed(identifier("BitmaskOffset"), integer(field.BitmaskOffset)),
+				keyed(identifier("BitmaskSize"), integer(field.BitmaskSize)),
+				keyed(identifier("BitmaskBit"), integer(field.BitmaskBit)),
 				keyed(identifier("HasBitmask"), trueID),
 			)
 		}
-		fields = append(fields, composite(nil, entries...))
+		result = append(result, composite(nil, entries...))
 	}
-	return fields
+	return result
 }
 
-// buildStructs constructs the wire.JSONStructSpec slice for every inline struct.
+// jsonStructsExprs renders wire.JSONStructSpec descriptors as Go AST literals.
 //
-// Returns []ast.Expr which holds one composite literal per schema struct.
-func (b *jsonSchemaBuilder) buildStructs() []ast.Expr {
-	structs := make([]ast.Expr, 0, len(b.generator.schema.Structs))
-	for index := range b.generator.schema.Structs {
-		structDecl := &b.generator.schema.Structs[index]
-		fields := make([]ast.Expr, 0, len(structDecl.Fields))
-		for fieldIndex := range structDecl.Fields {
-			field := &structDecl.Fields[fieldIndex]
-			entries := []ast.Expr{
-				keyed(identifier(jsonFieldName), quoted(field.Name)),
-				keyed(identifier("Type"), b.buildTypeSpec(&field.Type, 0, "")),
-			}
-			if field.Offset > 0 {
-				entries = append(entries, keyed(identifier("Offset"), integer(field.Offset)))
-			}
-			fields = append(fields, composite(nil, entries...))
+// Takes generator (*emitter) which resolves nested type descriptors.
+// Takes structs ([]wire.JSONStructSpec) which holds the struct descriptors to render.
+//
+// Returns []ast.Expr which holds one composite literal per struct.
+func jsonStructsExprs(generator *emitter, structs []wire.JSONStructSpec) []ast.Expr {
+	result := make([]ast.Expr, 0, len(structs))
+	for index := range structs {
+		declaration := &structs[index]
+		entries := []ast.Expr{keyed(identifier("Size"), integer(declaration.Size))}
+		if len(declaration.Fields) > 0 {
+			entries = append([]ast.Expr{keyed(identifier("Fields"), composite(arrayOf(nil, selector(wireID, "JSONFieldSpec")), jsonFieldsExprs(generator, declaration.Fields)...))}, entries...)
 		}
-		entries := []ast.Expr{keyed(identifier("Size"), integer(structDecl.Size))}
-		if len(fields) > 0 {
-			entries = append([]ast.Expr{keyed(identifier("Fields"), composite(arrayOf(nil, selector(wireID, "JSONFieldSpec")), fields...))}, entries...)
-		}
-		structs = append(structs, composite(nil, entries...))
+		result = append(result, composite(nil, entries...))
 	}
-	return structs
+	return result
 }
 
-// buildUnions constructs the wire.JSONUnionSpec slice for every emitted union.
+// jsonUnionsExprs renders wire.JSONUnionSpec descriptors as Go AST literals.
 //
-// Returns []ast.Expr which holds one composite literal per emitted schema union.
-func (b *jsonSchemaBuilder) buildUnions() []ast.Expr {
-	unions := make([]ast.Expr, 0, len(b.unionIndex))
-	for index := range b.generator.schema.Unions {
-		declaration := &b.generator.schema.Unions[index]
-		if !b.generator.unionFitsSlabs(declaration) {
-			continue
-		}
+// Takes generator (*emitter) which resolves nested type descriptors.
+// Takes unions ([]wire.JSONUnionSpec) which holds the union descriptors to render.
+//
+// Returns []ast.Expr which holds one composite literal per union.
+func jsonUnionsExprs(generator *emitter, unions []wire.JSONUnionSpec) []ast.Expr {
+	result := make([]ast.Expr, 0, len(unions))
+	for index := range unions {
+		declaration := &unions[index]
 		variants := make([]ast.Expr, 0, len(declaration.Variants))
 		for variantIndex := range declaration.Variants {
 			variant := &declaration.Variants[variantIndex]
@@ -538,237 +620,124 @@ func (b *jsonSchemaBuilder) buildUnions() []ast.Expr {
 				keyed(identifier(jsonFieldName), quoted(variant.Name)),
 				keyed(identifier("Tag"), integer(variant.Tag)),
 			}
-			if variant.PayloadKind != schema.UnionPayloadUnit {
-				entries = append(entries, keyed(identifier("Payload"), b.buildUnionPayloadSpec(variant)))
+			if variant.Payload.Kind != wire.JSONKindUnit {
+				entries = append(entries, keyed(identifier("Payload"), jsonTypeSpecExpr(generator, &variant.Payload, true)))
 			}
 			variants = append(variants, composite(nil, entries...))
 		}
-		unions = append(unions, composite(
+		result = append(result, composite(
 			nil,
 			keyed(identifier("Variants"), composite(arrayOf(nil, selector(wireID, "JSONUnionVariantSpec")), variants...)),
-			keyed(identifier("Cycle"), signedInteger(b.generator.unionCycle(declaration))),
+			keyed(identifier("Cycle"), signedInteger(int(declaration.Cycle))),
 		))
 	}
-	return unions
+	return result
 }
 
-// buildEnums constructs the wire.JSONEnumSpec slice for every schema enumeration.
+// jsonEnumsExprs renders wire.JSONEnumSpec descriptors as Go AST literals.
 //
-// Returns []ast.Expr which holds one composite literal per schema enum.
-func (b *jsonSchemaBuilder) buildEnums() []ast.Expr {
-	enums := make([]ast.Expr, 0, len(b.generator.schema.Enums))
-	for index := range b.generator.schema.Enums {
-		declaration := &b.generator.schema.Enums[index]
-		entries := make([]ast.Expr, 0, len(declaration.Values))
-		for valueIndex := range declaration.Values {
-			item := &declaration.Values[valueIndex]
+// Takes enums ([]wire.JSONEnumSpec) which holds the enum descriptors to render.
+//
+// Returns []ast.Expr which holds one composite literal per enum.
+func jsonEnumsExprs(enums []wire.JSONEnumSpec) []ast.Expr {
+	result := make([]ast.Expr, 0, len(enums))
+	for index := range enums {
+		declaration := &enums[index]
+		entries := make([]ast.Expr, 0, len(declaration.Entries))
+		for entryIndex := range declaration.Entries {
+			item := &declaration.Entries[entryIndex]
 			entries = append(entries, composite(
 				nil,
 				keyed(identifier(jsonFieldName), quoted(item.Name)),
-				keyed(identifier("Value"), integer(signedBits(item.Value, declaration.Underlying))),
+				keyed(identifier("Value"), integer(item.Value)),
 			))
 		}
-		enums = append(enums, composite(
+		result = append(result, composite(
 			nil,
-			keyed(identifier(jsonFieldName), quoted(b.generator.scopedType(declaration.Name))),
+			keyed(identifier(jsonFieldName), quoted(declaration.Name)),
 			keyed(identifier("Entries"), composite(arrayOf(nil, selector(wireID, "JSONEnumEntry")), entries...)),
-			keyed(identifier("Underlying"), jsonScalarKindExpr(declaration.Underlying)),
+			keyed(identifier("Underlying"), jsonKindExpr(declaration.Underlying)),
 		))
 	}
-	return enums
+	return result
 }
 
-// buildFieldTypeSpec builds the wire.JSONTypeSpec for one record field, including epoch
-// default values and target section slots.
+// jsonTypeSpecExpr renders one wire.JSONTypeSpec as a Go AST composite literal.
 //
-// Takes field (*schema.FieldDeclaration) which declares the record field.
+// Takes generator (*emitter) which resolves section slot constant names.
+// Takes spec (*wire.JSONTypeSpec) which supplies the descriptor fields.
+// Takes typed (bool) which includes the wire.JSONTypeSpec type name when true.
 //
-// Returns ast.Expr which builds a wire.JSONTypeSpec composite literal.
-func (b *jsonSchemaBuilder) buildFieldTypeSpec(field *schema.FieldDeclaration) ast.Expr {
-	switch field.Type.Kind {
-	case schema.TypeSlice:
-		section, ok := b.generator.schema.SectionByID(field.TargetSectionID)
-		if !ok {
-			b.generator.fail("missing slice section for " + field.Name)
-			return composite(selector(wireID, jsonTypeSpecName))
-		}
-		elementIndex := b.appendTypeSpec(field.Type.Element)
-		entries := []ast.Expr{
-			keyed(identifier(jsonKindFieldName), selector(wireID, "JSONKindSlice")),
-			keyed(identifier(jsonTargetIndexFieldName), integer(elementIndex)),
-			keyed(identifier("TargetSlot"), identifier(b.generator.slotConstant(section))),
-		}
-		if section.IsReferenceVector {
-			entries = append(entries, keyed(identifier("IsRefVector"), trueID))
-		}
-		return composite(selector(wireID, jsonTypeSpecName), entries...)
-	case schema.TypeMap:
-		mapRecord, ok := b.generator.isRecord(field.DesugaredRecord)
-		if !ok {
-			b.generator.fail("missing desugared map record " + field.DesugaredRecord)
-			return composite(selector(wireID, jsonTypeSpecName))
-		}
-		slot := b.generator.slotConstant(&b.generator.schema.Sections[mapRecord.Slot])
-		return composite(
-			selector(wireID, jsonTypeSpecName),
-			keyed(identifier(jsonKindFieldName), selector(wireID, "JSONKindMap")),
-			keyed(identifier(jsonTargetIndexFieldName), integer(b.recordIndex[mapRecord.Name])),
-			keyed(identifier("TargetSlot"), identifier(slot)),
-		)
-	default:
-		defaultBits, defaultString := b.fieldDefault(field)
-		return b.buildTypeSpec(&field.Type, defaultBits, defaultString)
-	}
-}
-
-// buildTypeSpec builds a wire.JSONTypeSpec composite literal for expression.
-//
-// Takes expression (*schema.TypeExpression) which describes the wire value type.
-// Takes defaultBits (uint64) which holds the raw default bits for an epoch scalar or
-// enum.
-// Takes defaultString (string) which holds the default string for an epoch string field.
-//
-// Returns ast.Expr which builds a wire.JSONTypeSpec composite literal.
-func (b *jsonSchemaBuilder) buildTypeSpec(expression *schema.TypeExpression, defaultBits uint64, defaultString string) ast.Expr {
-	var entries []ast.Expr
-	switch expression.Kind {
-	case schema.TypeScalar:
-		entries = append(entries, keyed(identifier(jsonKindFieldName), jsonScalarKindExpr(expression.Scalar)))
-	case schema.TypeString:
-		entries = append(entries, keyed(identifier(jsonKindFieldName), selector(wireID, "JSONKindString")))
-	case schema.TypeBytes:
-		entries = append(entries, keyed(identifier(jsonKindFieldName), selector(wireID, "JSONKindBytes")))
-	case schema.TypeArray:
-		elementIndex := b.appendTypeSpec(expression.Element)
-		elemStride := inlineWireSize(b.generator, expression.Element)
+// Returns ast.Expr which builds the descriptor literal.
+func jsonTypeSpecExpr(generator *emitter, spec *wire.JSONTypeSpec, typed bool) ast.Expr {
+	entries := []ast.Expr{keyed(identifier(jsonKindFieldName), jsonKindExpr(spec.Kind))}
+	switch spec.Kind {
+	case wire.JSONKindArray:
 		entries = append(
 			entries,
-			keyed(identifier(jsonKindFieldName), selector(wireID, "JSONKindArray")),
-			keyed(identifier("ArrayLen"), integer(expression.ArrayLength)),
-			keyed(identifier("ElemStride"), integer(elemStride)),
-			keyed(identifier(jsonTargetIndexFieldName), integer(elementIndex)),
+			keyed(identifier("ArrayLen"), integer(spec.ArrayLen)),
+			keyed(identifier("ElemStride"), integer(spec.ElemStride)),
+			keyed(identifier(jsonTargetIndexFieldName), integer(spec.TargetIndex)),
 		)
-	case schema.TypeNamed:
-		entries = b.appendNamedTypeSpec(entries, expression)
-	case schema.TypeSlice, schema.TypeMap:
-	}
-	if defaultBits != 0 {
-		entries = append(entries, keyed(identifier("DefaultBits"), integer(defaultBits)))
-	}
-	if defaultString != "" {
-		entries = append(entries, keyed(identifier("DefaultString"), quoted(defaultString)))
-	}
-	return composite(selector(wireID, jsonTypeSpecName), entries...)
-}
-
-// appendNamedTypeSpec adds Kind, TargetIndex and Optional entries for a named type.
-//
-// Takes entries ([]ast.Expr) which holds existing keyed fields.
-// Takes expression (*schema.TypeExpression) which names an enum, struct, union or record.
-//
-// Returns []ast.Expr which holds entries extended with the named type fields.
-func (b *jsonSchemaBuilder) appendNamedTypeSpec(entries []ast.Expr, expression *schema.TypeExpression) []ast.Expr {
-	if enumIdx, ok := b.enumIndex[expression.Name]; ok {
-		return append(entries, keyed(identifier(jsonKindFieldName), selector(wireID, "JSONKindEnum")), keyed(identifier(jsonTargetIndexFieldName), integer(enumIdx)))
-	}
-	if structIdx, ok := b.structIndex[expression.Name]; ok {
-		return append(entries, keyed(identifier(jsonKindFieldName), selector(wireID, "JSONKindStruct")), keyed(identifier(jsonTargetIndexFieldName), integer(structIdx)))
-	}
-	if unionIdx, ok := b.unionIndex[expression.Name]; ok {
-		return append(entries, keyed(identifier(jsonKindFieldName), selector(wireID, "JSONKindUnion")), keyed(identifier(jsonTargetIndexFieldName), integer(unionIdx)))
-	}
-	if recordIdx, ok := b.recordIndex[expression.Name]; ok {
-		entries = append(entries, keyed(identifier(jsonKindFieldName), selector(wireID, "JSONKindRecord")), keyed(identifier(jsonTargetIndexFieldName), integer(recordIdx)))
-		if expression.Optional {
+	case wire.JSONKindSlice:
+		slot := generator.slotConstant(&generator.schema.Sections[spec.TargetSlot])
+		entries = append(
+			entries,
+			keyed(identifier(jsonTargetIndexFieldName), integer(spec.TargetIndex)),
+			keyed(identifier("TargetSlot"), identifier(slot)),
+		)
+		if spec.IsRefVector {
+			entries = append(entries, keyed(identifier("IsRefVector"), trueID))
+		}
+	case wire.JSONKindMap:
+		slot := generator.slotConstant(&generator.schema.Sections[spec.TargetSlot])
+		entries = append(
+			entries,
+			keyed(identifier(jsonTargetIndexFieldName), integer(spec.TargetIndex)),
+			keyed(identifier("TargetSlot"), identifier(slot)),
+		)
+	case wire.JSONKindEnum, wire.JSONKindStruct, wire.JSONKindUnion:
+		entries = append(entries, keyed(identifier(jsonTargetIndexFieldName), integer(spec.TargetIndex)))
+	case wire.JSONKindRecord:
+		entries = append(entries, keyed(identifier(jsonTargetIndexFieldName), integer(spec.TargetIndex)))
+		if spec.Optional {
 			entries = append(entries, keyed(identifier("Optional"), trueID))
 		}
-		return entries
-	}
-	b.generator.fail("unknown JSON named type " + expression.Name)
-	return entries
-}
-
-// buildUnionPayloadSpec builds the wire.JSONTypeSpec for a non-unit union variant.
-//
-// Takes variant (*schema.UnionVariant) which describes the variant payload.
-//
-// Returns ast.Expr which builds a wire.JSONTypeSpec composite literal.
-func (b *jsonSchemaBuilder) buildUnionPayloadSpec(variant *schema.UnionVariant) ast.Expr {
-	switch variant.PayloadKind {
-	case schema.UnionPayloadScalar:
-		return composite(selector(wireID, jsonTypeSpecName), keyed(identifier(jsonKindFieldName), jsonScalarKindExpr(variant.Payload.Scalar)))
-	case schema.UnionPayloadEnum:
-		return composite(
-			selector(wireID, jsonTypeSpecName),
-			keyed(identifier(jsonKindFieldName), selector(wireID, "JSONKindEnum")),
-			keyed(identifier(jsonTargetIndexFieldName), integer(b.enumIndex[variant.Payload.Name])),
+	case wire.JSONKindValue:
+		nodeSlot := generator.slotConstant(&generator.schema.Sections[spec.TargetIndex])
+		mapSlot := generator.slotConstant(&generator.schema.Sections[spec.TargetSlot])
+		entries = append(
+			entries,
+			keyed(identifier(jsonTargetIndexFieldName), identifier(nodeSlot)),
+			keyed(identifier("TargetSlot"), identifier(mapSlot)),
 		)
-	case schema.UnionPayloadString:
-		return composite(selector(wireID, jsonTypeSpecName), keyed(identifier(jsonKindFieldName), selector(wireID, "JSONKindString")))
-	case schema.UnionPayloadBytes:
-		return composite(selector(wireID, jsonTypeSpecName), keyed(identifier(jsonKindFieldName), selector(wireID, "JSONKindBytes")))
-	case schema.UnionPayloadRecord:
-		return composite(
-			selector(wireID, jsonTypeSpecName),
-			keyed(identifier(jsonKindFieldName), selector(wireID, "JSONKindRecord")),
-			keyed(identifier(jsonTargetIndexFieldName), integer(b.recordIndex[variant.Payload.Name])),
-		)
-	case schema.UnionPayloadUnit:
+		if spec.Optional {
+			entries = append(entries, keyed(identifier("Optional"), trueID))
+		}
+	default:
 	}
-	return composite(selector(wireID, jsonTypeSpecName))
+	if spec.DefaultBits != 0 {
+		entries = append(entries, keyed(identifier("DefaultBits"), integer(spec.DefaultBits)))
+	}
+	if spec.DefaultString != "" {
+		entries = append(entries, keyed(identifier("DefaultString"), quoted(spec.DefaultString)))
+	}
+	if typed {
+		return composite(selector(wireID, jsonTypeSpecName), entries...)
+	}
+	return composite(nil, entries...)
 }
 
-// appendTypeSpec appends a nested element wire.JSONTypeSpec to b.types and returns its
-// index.
+// jsonKindExpr maps a runtime wire.JSONKind value to its Go selector expression.
 //
-// Takes expression (*schema.TypeExpression) which describes the element type.
+// Takes kind (wire.JSONKind) which identifies the JSON representation kind.
 //
-// Returns uint16 which indexes the appended element in wire.JSONSchema.Types.
-func (b *jsonSchemaBuilder) appendTypeSpec(expression *schema.TypeExpression) uint16 {
-	spec := b.buildTypeSpec(expression, 0, "")
-	if lit, ok := spec.(*ast.CompositeLit); ok {
-		lit.Type = nil
+// Returns ast.Expr which selects the matching wire.JSONKind* constant.
+func jsonKindExpr(kind wire.JSONKind) ast.Expr {
+	if int(kind) < len(jsonKindNames) && jsonKindNames[kind] != "" {
+		return selector(wireID, jsonKindNames[kind])
 	}
-	index := safeUint16(len(b.types))
-	b.types = append(b.types, spec)
-	return index
-}
-
-// fieldDefault extracts the raw default bits or default string for an epoch field.
-//
-// Takes field (*schema.FieldDeclaration) which declares the field and its default value.
-//
-// Returns bits (uint64) which holds the zero-extended scalar or enum default bit pattern.
-// Returns text (string) which holds the default string value.
-func (b *jsonSchemaBuilder) fieldDefault(field *schema.FieldDeclaration) (bits uint64, text string) {
-	literal := field.Default
-	switch literal.Kind {
-	case schema.DefaultBool:
-		if literal.BoolValue {
-			return 1, ""
-		}
-		return 0, ""
-	case schema.DefaultInt:
-		return signedBits(literal.IntValue, field.Type.Scalar), ""
-	case schema.DefaultUint:
-		return maskScalarBits(literal.UintValue, field.Type.Scalar), ""
-	case schema.DefaultFloat:
-		return floatDefaultBits(field.Type.Scalar, literal.FloatValue, field.RawIEEE754), ""
-	case schema.DefaultEnum:
-		if enumDecl, ok := b.generator.isEnum(field.Type.Name); ok {
-			for index := range enumDecl.Values {
-				if enumDecl.Values[index].Name == literal.EnumValue {
-					return signedBits(enumDecl.Values[index].Value, enumDecl.Underlying), ""
-				}
-			}
-		}
-		return 0, ""
-	case schema.DefaultString:
-		return 0, literal.StringValue
-	case schema.DefaultNone:
-		return 0, ""
-	}
-	return 0, ""
+	return selector(wireID, jsonKindNames[wire.JSONKindUnit])
 }
 
 // emitSingleSchemaJSONFile generates JSON helpers for a single schema.
@@ -794,11 +763,11 @@ func emitSingleSchemaJSONFile(generator *emitter) ([]byte, error) {
 	if generator.multiRoot() {
 		generator.forEachRoot(func() {
 			writer.emitInspectEntryWrappers(generator.rootName)
-			emitInspectJSON(writer, generator.rootName, generator, envelopeConstant, schemaVar, recordIndices[generator.root.Name])
+			writer.emitInspectJSON(generator.rootName, generator, envelopeConstant, schemaVar, recordIndices[generator.root.Name])
 		})
 	} else {
 		writer.emitInspectEntryWrappers(root)
-		emitInspectJSON(writer, root, generator, envelopeConstant, schemaVar, recordIndices[generator.root.Name])
+		writer.emitInspectJSON(root, generator, envelopeConstant, schemaVar, recordIndices[generator.root.Name])
 	}
 
 	return writer.formatFile(generator.packageName)
@@ -821,7 +790,7 @@ func emitLineageJSONFile(l *lineageEmitter) ([]byte, error) {
 	for index := range l.revisions {
 		suffix := l.revisionSuffix(index)
 		prefix := l.revisionInternalPrefix(index)
-		writer.valueSpecification(prefix+"JSONEnvelopePrefix", nil, quoted(formatJSONEnvelopePrefix(suffix, l.revisions[index].Schema)))
+		writer.valueSpecification(prefix+jsonEnvelopePrefixSymbol, nil, quoted(formatJSONEnvelopePrefix(suffix, l.revisions[index].Schema)))
 	}
 	writer.end()
 
@@ -829,39 +798,13 @@ func emitLineageJSONFile(l *lineageEmitter) ([]byte, error) {
 	for index := range l.emitters {
 		recordIndices[index] = writer.emitRevisionMethods(l.emitters[index])
 	}
-	writer.emitInspectEntryWrappers(root)
-
-	if writer.emitRocqDirectives {
-		writer.rocqLine("ensures maxJSONBytes > 0 && result.1 == nil ==> len(result.0) - len(destination) <= maxJSONBytes claim=P-LINEAGE-CANONICAL")
+	if l.multiRoot {
+		for _, latestRoot := range l.latestRevision().Schema.RootRecords() {
+			writer.emitLineageRootInspect(l, latestRoot.Name, recordIndices, true)
+		}
+		return writer.formatFile(l.packageName)
 	}
-	writer.beginFunction(
-		jsonAppendInspectFunction(root), nil,
-		signature(
-			parameters(parameter(byteSliceType(), destinationID.Name, bufferID.Name), parameterLimits(), parameter(intID, maxJSONBytesID.Name), parameterSalt()),
-			parameters(parameter(byteSliceType()), parameter(errorID)),
-		),
-	)
-	writer.begin(when(binaryExpression(maxJSONBytesID, token.LEQ, integer(0))))
-	writer.add(set(maxJSONBytesID, token.ASSIGN, wireDefaultMaxJSONBytes))
-	writer.end()
-	writer.add(returnIf(binaryExpression(lengthOf(saltID), token.GTR, integer(1)), nilID, wireErrInvalidValue))
-	fallbackLimits := identifier(symbolFallbackLimits)
-	activeLimits := identifier(symbolActiveLimits)
-	writer.add(local(token.VAR, fallbackLimits.Name, wireVerifyLimits))
-	writer.add(set(activeLimits, token.DEFINE, invoke(wireResolveVerifyLimits, limitsID, unary(token.AND, fallbackLimits))))
-	writer.add(local(token.VAR, headerID.Name, wireHeader))
-	writer.add(set(errID, token.DEFINE, invoke(wireOpenHeaderNormalisedAndVerifyChecksumInto, bufferID, activeLimits, unary(token.AND, headerID))))
-	writer.begin(when(errNotNil()))
-	writer.add(giveBack(nilID, errID))
-	writer.end()
-	writer.add(set(activeSaltID, token.DEFINE, invoke(identifier(l.sharedSymbol("ActiveSalt")), saltID)))
-	writer.begin(switchOn(nil, invoke(identifier(l.sharedSymbol("MatchRevision")), unary(token.AND, headerID), activeLimits, activeSaltID)))
-	writer.emitLineageInspectCases(l, recordIndices)
-	writer.cases()
-	writer.add(giveBack(nilID, wireErrSchemaMismatch))
-	writer.end()
-	writer.end()
-
+	writer.emitLineageRootInspect(l, root, recordIndices, false)
 	return writer.formatFile(l.packageName)
 }
 
@@ -891,191 +834,4 @@ func jsonInspectFunction(root string) string {
 // Returns string which names the generated function.
 func jsonAppendInspectFunction(root string) string {
 	return "Append" + jsonInspectFunction(root)
-}
-
-// emitInspectJSON generates the inspection entry point for a single schema.
-//
-// Takes writer (*jsonEmitter) which receives the generated JSON inspection declarations.
-// Takes root (string) which names the root record in generated Go.
-// Takes generator (*emitter) which supplies the layout and revision-specific names.
-// Takes envelopeConstant (string) which names the precomputed JSON prefix for the schema.
-// Takes schemaVar (string) which names the revision's static wire.JSONSchema variable.
-// Takes rootRecordIndex (uint16) which indexes the root in wire.JSONSchema.Records.
-func emitInspectJSON(writer *jsonEmitter, root string, generator *emitter, envelopeConstant, schemaVar string, rootRecordIndex uint16) {
-	if writer.emitRocqDirectives {
-		writer.rocqLine("ensures maxJSONBytes > 0 && result.1 == nil ==> len(result.0) - len(destination) <= maxJSONBytes claim=P-LINEAGE-CANONICAL")
-	}
-	writer.beginFunction(
-		jsonAppendInspectFunction(root), nil,
-		signature(
-			parameters(parameter(byteSliceType(), destinationID.Name, bufferID.Name), parameterLimits(), parameter(intID, maxJSONBytesID.Name), parameterSalt()),
-			parameters(parameter(byteSliceType()), parameter(errorID)),
-		),
-	)
-	writer.begin(when(binaryExpression(maxJSONBytesID, token.LEQ, integer(0))))
-	writer.add(set(maxJSONBytesID, token.ASSIGN, wireDefaultMaxJSONBytes))
-	writer.end()
-	writer.add(returnIf(binaryExpression(lengthOf(saltID), token.GTR, integer(1)), nilID, wireErrInvalidValue))
-	fallbackLimits := identifier(symbolFallbackLimits)
-	activeLimits := identifier(symbolActiveLimits)
-	writer.add(local(token.VAR, fallbackLimits.Name, wireVerifyLimits))
-	writer.add(set(activeLimits, token.DEFINE, invoke(wireResolveVerifyLimits, limitsID, unary(token.AND, fallbackLimits))))
-	writer.add(local(token.VAR, headerID.Name, wireHeader))
-	writer.add(set(errID, token.DEFINE, invoke(wireOpenHeaderNormalisedAndVerifyChecksumInto, bufferID, activeLimits, unary(token.AND, headerID))))
-	writer.begin(when(errNotNil()))
-	writer.add(giveBack(nilID, errID))
-	writer.end()
-	writer.add(local(token.VAR, identityID.Name, pointerTo(identifier(generator.identityTypeName()))))
-	writer.begin(when(binaryExpression(binaryExpression(lengthOf(saltID), token.GTR, integer(0)), token.LAND, binaryExpression(lengthOf(indexed(saltID, integer(0))), token.GTR, integer(0)))))
-	computedID := identifier("computedIdentity")
-	writer.add(set(computedID, token.DEFINE, invoke(identifier("New"+generator.identityTypeName()), indexed(saltID, integer(0)))))
-	writer.add(set(identityID, token.ASSIGN, unary(token.AND, computedID)))
-	writer.end()
-	writer.add(local(token.VAR, viewID.Name, identifier(root+viewSuffix)))
-	writer.add(set(errID, token.ASSIGN, invoke(
-		identifier(generator.openWithHeaderFunctionName()), bufferID, unary(token.AND, headerID), activeLimits, identityID, unary(token.AND, viewID),
-	)))
-	writer.begin(when(errNotNil()))
-	writer.add(giveBack(nilID, errID))
-	writer.end()
-	writer.emitInspectEnvelopeAndPayload(root, "V1", envelopeConstant, schemaVar, rootRecordIndex)
-	writer.end()
-}
-
-// jsonScalarKindExpr maps a schema scalar kind to its wire.JSONKind constant.
-//
-// Takes kind (schema.ScalarKind) which identifies the scalar representation.
-//
-// Returns ast.Expr which selects wire.JSONKind*.
-func jsonScalarKindExpr(kind schema.ScalarKind) ast.Expr {
-	switch kind {
-	case schema.ScalarBool:
-		return selector(wireID, "JSONKindBool")
-	case schema.ScalarU8:
-		return selector(wireID, "JSONKindU8")
-	case schema.ScalarI8:
-		return selector(wireID, "JSONKindI8")
-	case schema.ScalarU16:
-		return selector(wireID, "JSONKindU16")
-	case schema.ScalarI16:
-		return selector(wireID, "JSONKindI16")
-	case schema.ScalarU32:
-		return selector(wireID, "JSONKindU32")
-	case schema.ScalarI32:
-		return selector(wireID, "JSONKindI32")
-	case schema.ScalarU64:
-		return selector(wireID, "JSONKindU64")
-	case schema.ScalarI64:
-		return selector(wireID, "JSONKindI64")
-	case schema.ScalarF32:
-		return selector(wireID, "JSONKindF32")
-	case schema.ScalarF64:
-		return selector(wireID, "JSONKindF64")
-	case schema.ScalarNone:
-	}
-	return selector(wireID, "JSONKindUnit")
-}
-
-// signedBits returns the zero-extended two's complement wire bit pattern for value.
-//
-// Takes value (int64) which holds the signed integer or enum value.
-// Takes kind (schema.ScalarKind) which selects the wire width.
-//
-// Returns uint64 which holds value's masked wire bits.
-func signedBits(value int64, kind schema.ScalarKind) uint64 {
-	return maskScalarBits(uint64(value), kind) //nolint:gosec // G115: intentional two's complement wire bit pattern
-}
-
-// safeUint16 clamps a slice length to uint16 without overflow.
-//
-// Takes value (int) which holds a non-negative slice length.
-//
-// Returns uint16 which holds value clamped to [0, math.MaxUint16].
-func safeUint16(value int) uint16 {
-	return uint16(min(max(value, 0), math.MaxUint16))
-}
-
-// maskScalarBits zero-extends raw scalar bits to the wire width of kind.
-//
-// Takes bits (uint64) which holds the raw integer bit pattern.
-// Takes kind (schema.ScalarKind) which selects the wire width.
-//
-// Returns uint64 which holds bits masked to the wire width of kind.
-func maskScalarBits(bits uint64, kind schema.ScalarKind) uint64 {
-	const (
-		mask8  uint64 = 0xff
-		mask16 uint64 = 0xffff
-		mask32 uint64 = 0xffffffff
-	)
-	switch kind {
-	case schema.ScalarBool, schema.ScalarU8, schema.ScalarI8:
-		return bits & mask8
-	case schema.ScalarU16, schema.ScalarI16:
-		return bits & mask16
-	case schema.ScalarU32, schema.ScalarI32, schema.ScalarF32:
-		return bits & mask32
-	case schema.ScalarU64, schema.ScalarI64, schema.ScalarF64, schema.ScalarNone:
-		return bits
-	}
-	return bits
-}
-
-// floatDefaultBits encodes a floating-point schema default as raw IEEE 754 bits.
-//
-// Takes kind (schema.ScalarKind) which selects float32 or float64.
-// Takes value (float64) which supplies the default value.
-// Takes rawIEEE (bool) which preserves raw NaN/negative-zero bit patterns.
-//
-// Returns uint64 which holds the wire bit pattern of value.
-func floatDefaultBits(kind schema.ScalarKind, value float64, rawIEEE bool) uint64 {
-	if kind == schema.ScalarF32 {
-		if rawIEEE {
-			return uint64(math.Float32bits(float32(value)))
-		}
-		return uint64(wire.CanonicalF32Bits(float32(value)))
-	}
-	if rawIEEE {
-		return math.Float64bits(value)
-	}
-	return wire.CanonicalF64Bits(value)
-}
-
-// inlineWireSize computes the wire byte width of an inline array element type.
-//
-// Takes generator (*emitter) which resolves named enum and struct declarations.
-// Takes expression (*schema.TypeExpression) which describes the inline element.
-//
-// Returns uint32 which gives the wire byte width of one element.
-func inlineWireSize(generator *emitter, expression *schema.TypeExpression) uint32 {
-	if expression == nil {
-		return 0
-	}
-	switch expression.Kind {
-	case schema.TypeScalar:
-		return expression.Scalar.Size()
-	case schema.TypeArray:
-		return expression.ArrayLength * inlineWireSize(generator, expression.Element)
-	case schema.TypeNamed:
-		if enumDecl, ok := generator.isEnum(expression.Name); ok {
-			return enumDecl.Underlying.Size()
-		}
-		if structDecl, ok := generator.isStruct(expression.Name); ok {
-			return structDecl.Size
-		}
-	case schema.TypeString, schema.TypeBytes, schema.TypeSlice, schema.TypeMap:
-	}
-	return 0
-}
-
-// signedInteger builds a signed integer literal AST expression (supporting negative
-// values via unary minus).
-//
-// Takes value (int) which supplies the signed integer.
-//
-// Returns ast.Expr which represents value in Go syntax.
-func signedInteger(value int) ast.Expr {
-	if value < 0 {
-		return unary(token.SUB, integer(-value))
-	}
-	return integer(value)
 }

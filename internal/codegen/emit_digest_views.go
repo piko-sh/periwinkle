@@ -119,6 +119,9 @@ func (j *digestEmitter) emitUnionViewVariant(unionName string, variant *schema.U
 	case schema.UnionPayloadBytes:
 		j.add(multiSet(expressions(payload, blankID), token.DEFINE, invoke(accessor)))
 		j.write(nodeBytes, payload)
+	case schema.UnionPayloadValue:
+		j.add(multiSet(expressions(payload, blankID), token.DEFINE, invoke(accessor)))
+		j.call(selector(digestPackageID, digestWriteValueView), digesterID, payload, binaryExpression(digestDepthID, token.ADD, integer(1)))
 	case schema.UnionPayloadRecord:
 		target, ok := generator.isRecord(variant.Payload.Name)
 		if !ok {
@@ -221,6 +224,14 @@ func (j *digestEmitter) viewFieldPlan(field digestField) fieldPlan {
 			func(local *ast.Ident) { j.write(nodeStringBytes, local) })
 	case schema.TypeBytes:
 		return j.viewPlan(names, false, names.accessor, notEmptyLocal, func(local *ast.Ident) { j.write(nodeBytes, local) })
+	case schema.TypeValue:
+		return j.viewPlan(names, optional, names.accessor,
+			func(local *ast.Ident) ast.Expr {
+				return binaryExpression(invoke(selector(local, "Kind")), token.NEQ, selector(wireID, "ValueNull"))
+			},
+			func(local *ast.Ident) {
+				j.call(selector(digestPackageID, digestWriteValueView), digesterID, local, binaryExpression(digestDepthID, token.ADD, integer(1)))
+			})
 	case schema.TypeArray:
 		return j.viewPlan(names, optional, names.accessor,
 			func(local *ast.Ident) ast.Expr { return j.arrayPresent(expression, raw, unary(token.AND, local)) },
@@ -431,6 +442,8 @@ func (j *digestEmitter) viewPresentValueNode(value *schema.TypeExpression, local
 		j.arrayNode(value, false, unary(token.AND, local))
 	case schema.TypeNamed:
 		j.viewNamedValueNode(value, local)
+	case schema.TypeValue:
+		j.call(selector(digestPackageID, digestWriteValueView), digesterID, local, binaryExpression(digestDepthID, token.ADD, integer(1)))
 	case schema.TypeString, schema.TypeBytes, schema.TypeSlice, schema.TypeMap:
 	}
 }
@@ -449,6 +462,8 @@ func (j *digestEmitter) viewElementNode(element *schema.TypeExpression, raw bool
 		j.write(nodeStringBytes, bytesAccess)
 	case schema.TypeBytes:
 		j.write(nodeBytes, valueAccess)
+	case schema.TypeValue:
+		j.call(selector(digestPackageID, digestWriteValueView), digesterID, valueAccess, binaryExpression(digestDepthID, token.ADD, integer(1)))
 	case schema.TypeArray:
 		j.begin(blockOf())
 		j.add(set(itemID, token.DEFINE, valueAccess))

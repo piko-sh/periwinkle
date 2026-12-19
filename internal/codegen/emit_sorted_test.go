@@ -500,3 +500,114 @@ func TestGeneratedCanonicalEncodingAndByteKeyLookups(t *testing.T) {
 	require.True(t, strings.Contains(output, "PWKDIGEST "+canonicalDigest), "unexpected canonical digest:\n%s", output)
 	runGoTest(t, directory, "-tags", "safe", "-count=1", "./...")
 }
+
+const (
+	sortedPostingSchema = `package posting_pwk
+
+schema posting
+
+@sorted_by(DocID)
+type Posting struct {
+	DocID uint32
+	Freq  uint16
+	Flags uint16
+}
+
+@root
+type Index record {
+	Term     string
+	Postings []Posting
+	Payload  []byte
+}
+`
+	sortedPostingRuntimeTest = `package posting_pwk
+
+import (
+	"bytes"
+	"errors"
+	"testing"
+
+	"piko.sh/periwinkle/wire"
+)
+
+func samplePostingIndex() Index {
+	return Index{
+		Term: "periwinkle",
+		Postings: []Posting{
+			{DocID: 30, Freq: 3, Flags: 1},
+			{DocID: 10, Freq: 1, Flags: 2},
+			{DocID: 20, Freq: 2, Flags: 3},
+		},
+		Payload: []byte{0xca, 0xfe},
+	}
+}
+
+func TestSortedStructVectors(t *testing.T) {
+	input := samplePostingIndex()
+	var encoder IndexEncoder
+	frame, err := encoder.Encode(nil, &input)
+	if err != nil {
+		t.Fatalf("Encode failed: %v", err)
+	}
+	if input.Postings[0].DocID != 30 {
+		t.Fatalf("the caller's slice was changed: %+v", input.Postings)
+	}
+
+	duplicate := Index{Term: "duplicate", Postings: []Posting{{DocID: 5, Freq: 1}, {DocID: 5, Freq: 2}}}
+	if _, err := encoder.Encode(nil, &duplicate); !errors.Is(err, wire.ErrUnsorted) {
+		t.Fatalf("duplicate key encode = %v, want ErrUnsorted", err)
+	}
+
+	view, err := OpenIndex(frame, nil)
+	if err != nil {
+		t.Fatalf("OpenIndex failed: %v", err)
+	}
+	if view.PostingsAt(0).DocID() != 10 || view.PostingsAt(1).DocID() != 20 || view.PostingsAt(2).DocID() != 30 {
+		t.Fatal("postings are not sorted on the wire")
+	}
+	found, ok := view.FindPostings(20)
+	if !ok || found.Freq() != 2 || found.Flags() != 3 {
+		t.Fatalf("FindPostings(20) = (%+v, %v)", found, ok)
+	}
+	if _, ok := view.FindPostings(25); ok {
+		t.Fatal("FindPostings(25) matched")
+	}
+	if lowerBound := view.LowerBoundPostings(25); lowerBound != 2 {
+		t.Fatalf("LowerBoundPostings(25) = %d, want 2", lowerBound)
+	}
+	searchAllocations := testing.AllocsPerRun(100, func() {
+		item, hit := view.FindPostings(30)
+		if !hit || item.DocID() != 30 || view.LowerBoundPostings(15) != 1 {
+			t.Fatal("binary search failed")
+		}
+	})
+	if searchAllocations != 0 {
+		t.Fatalf("binary search allocations = %v, want 0", searchAllocations)
+	}
+
+	corrupt := bytes.Clone(frame)
+	first := bytes.Index(corrupt, []byte{10, 0, 0, 0, 1, 0, 2, 0})
+	second := bytes.Index(corrupt, []byte{20, 0, 0, 0, 2, 0, 3, 0})
+	if first < 0 || second < 0 {
+		t.Fatalf("packed struct bytes not found: %d %d", first, second)
+	}
+	var swap [8]byte
+	copy(swap[:], corrupt[first:first+8])
+	copy(corrupt[first:first+8], corrupt[second:second+8])
+	copy(corrupt[second:second+8], swap[:])
+	if _, err := OpenIndex(corrupt, nil); !errors.Is(err, wire.ErrUnsorted) {
+		t.Fatalf("unsorted struct vector = %v, want ErrUnsorted", err)
+	}
+}
+`
+)
+
+func TestGeneratedSortedStructVectors(t *testing.T) {
+	t.Parallel()
+	files, err := generate(parseAndVetInline(t, sortedPostingSchema), Options{})
+	require.NoError(t, err)
+	directory := createTempConsumerModule(t)
+	packageDirectory := writeGeneratedPackage(t, directory, "posting", files)
+	require.NoError(t, os.WriteFile(filepath.Join(packageDirectory, "posting_runtime_test.go"), []byte(sortedPostingRuntimeTest), 0o600))
+	runGoTest(t, directory, "./...")
+}

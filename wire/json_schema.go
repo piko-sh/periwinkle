@@ -138,6 +138,9 @@ const (
 
 	// JSONKindMap encodes an 8-byte (start, count) desugared map table as a JSON object.
 	JSONKindMap
+
+	// JSONKindValue encodes a 4-byte dynamic value reference natively as JSON.
+	JSONKindValue
 )
 
 // JSONEnumEntry maps one raw integer enum value to its schema member name.
@@ -182,7 +185,7 @@ type JSONTypeSpec struct {
 	// TargetSlot locates the section slot for JSONKindSlice and JSONKindMap.
 	TargetSlot uint16
 
-	// Kind selects the wire decoding rule for this type.
+	// Kind selects the wire decoding rule for the type.
 	Kind JSONKind
 
 	// Optional allows a zero record reference to encode as null.
@@ -203,7 +206,7 @@ type JSONFieldSpec struct {
 	// Offset locates the field within its containing record or struct.
 	Offset uint32
 
-	// EpochEnd gives the record stride required for this field (0 for epoch 0 or structs).
+	// EpochEnd gives the record stride the field requires (0 for epoch 0 or structs).
 	EpochEnd uint32
 
 	// BitmaskOffset locates the epoch presence bitmask within the record.
@@ -215,7 +218,7 @@ type JSONFieldSpec struct {
 	// BitmaskBit selects the presence bit inside the epoch bitmask.
 	BitmaskBit uint8
 
-	// HasBitmask reports whether an optional presence bit guards this field.
+	// HasBitmask reports whether an optional presence bit guards the field.
 	HasBitmask bool
 }
 
@@ -469,7 +472,7 @@ func (w *jsonWalker) appendDefaultValue(spec *JSONTypeSpec, destination []byte, 
 		return w.appendEnumBits(spec.TargetIndex, spec.DefaultBits, destination), nil
 	case JSONKindString:
 		return appendJSONTextLimit(destination, spec.DefaultString, w.maxBytes)
-	case JSONKindBytes, JSONKindRecord, JSONKindUnion, JSONKindUnit:
+	case JSONKindBytes, JSONKindRecord, JSONKindUnion, JSONKindUnit, JSONKindValue:
 		return append(destination, jsonNullLiteral...), nil
 	case JSONKindSlice:
 		return append(destination, '[', ']'), nil
@@ -522,6 +525,8 @@ func (w *jsonWalker) appendWireValue(
 		return w.appendWireSlice(spec, byteOffset, sourceCycle, destination, depth)
 	case JSONKindMap:
 		return w.appendWireMap(spec, byteOffset, sourceCycle, destination, depth)
+	case JSONKindValue:
+		return w.appendWireDynamicValue(spec, byteOffset, destination, depth)
 	case JSONKindUnit:
 		return append(destination, jsonNullLiteral...), nil
 	}
@@ -534,13 +539,15 @@ func (w *jsonWalker) appendWireValue(
 // Takes destination ([]byte) which receives the appended JSON string.
 //
 // Returns []byte which contains the updated output buffer on success.
-// Returns error which reports bounds or maxBytes violations.
+// Returns error which reports bounds, out-of-range references or maxBytes violations.
 func (w *jsonWalker) appendWireString(byteOffset uint64, destination []byte) ([]byte, error) {
 	if byteOffset+verifyRefWidth > uint64(len(w.frame.Buffer)) {
 		return nil, ErrBoundsViolation
 	}
-	ref := binary.LittleEndian.Uint32(w.frame.Buffer[byteOffset : byteOffset+verifyRefWidth])
-	raw := lookupSplitSlabBytes(w.frame.StringOffsets, w.frame.StringData, w.frame.StringCount, ref, w.frame.StringOffsets16)
+	raw, err := w.stringBytes(binary.LittleEndian.Uint32(w.frame.Buffer[byteOffset : byteOffset+verifyRefWidth]))
+	if err != nil {
+		return nil, err
+	}
 	return appendJSONStringLimit(destination, raw, w.maxBytes)
 }
 
@@ -550,14 +557,42 @@ func (w *jsonWalker) appendWireString(byteOffset uint64, destination []byte) ([]
 // Takes destination ([]byte) which receives the appended JSON string or null.
 //
 // Returns []byte which contains the updated output buffer on success.
-// Returns error which reports bounds or maxBytes violations.
+// Returns error which reports bounds, out-of-range references or maxBytes violations.
 func (w *jsonWalker) appendWireBytes(byteOffset uint64, destination []byte) ([]byte, error) {
 	if byteOffset+verifyRefWidth > uint64(len(w.frame.Buffer)) {
 		return nil, ErrBoundsViolation
 	}
-	ref := binary.LittleEndian.Uint32(w.frame.Buffer[byteOffset : byteOffset+verifyRefWidth])
-	raw := lookupSplitSlabBytes(w.frame.BlobOffsets, w.frame.BlobData, w.frame.BlobCount, ref, w.frame.BlobOffsets16)
+	raw, err := w.blobBytes(binary.LittleEndian.Uint32(w.frame.Buffer[byteOffset : byteOffset+verifyRefWidth]))
+	if err != nil {
+		return nil, err
+	}
 	return appendJSONBase64Limit(destination, raw, w.maxBytes)
+}
+
+// stringBytes resolves a StringRef against the frame's string slab.
+//
+// Takes ref (uint32) which is 0 for the empty string or a 1-based StringSlab reference.
+//
+// Returns []byte which borrows the string bytes, or nil for ref 0.
+// Returns error which wraps ErrBoundsViolation when ref is past the end of the slab.
+func (w *jsonWalker) stringBytes(ref uint32) ([]byte, error) {
+	if ref > w.frame.StringCount {
+		return nil, errJSONSlabReference
+	}
+	return lookupSplitSlabBytes(w.frame.StringOffsets, w.frame.StringData, w.frame.StringCount, ref, w.frame.StringOffsets16), nil
+}
+
+// blobBytes resolves a BlobRef against the frame's blob slab.
+//
+// Takes ref (uint32) which is 0 for empty bytes or a 1-based BlobSlab reference.
+//
+// Returns []byte which borrows the blob bytes, or nil for ref 0.
+// Returns error which wraps ErrBoundsViolation when ref is past the end of the slab.
+func (w *jsonWalker) blobBytes(ref uint32) ([]byte, error) {
+	if ref > w.frame.BlobCount {
+		return nil, errJSONSlabReference
+	}
+	return lookupSplitSlabBytes(w.frame.BlobOffsets, w.frame.BlobData, w.frame.BlobCount, ref, w.frame.BlobOffsets16), nil
 }
 
 // appendWireEnum reads an enumeration scalar from wire bytes and formats its name.
@@ -737,6 +772,9 @@ func (w *jsonWalker) appendWireUnion(
 		break
 	}
 	if !matched {
+		if tag != 0 {
+			return nil, errJSONUnionTag
+		}
 		destination = append(destination, jsonNullLiteral...)
 	}
 	if len(destination) > w.maxBytes {
@@ -778,13 +816,19 @@ func (w *jsonWalker) appendUnionVariant(
 		}
 		destination = w.appendEnumBits(variant.Payload.TargetIndex, uint64(payload), destination)
 	case JSONKindString:
-		raw := lookupSplitSlabBytes(w.frame.StringOffsets, w.frame.StringData, w.frame.StringCount, payload, w.frame.StringOffsets16)
-		destination, err = appendJSONStringLimit(destination, raw, w.maxBytes)
+		var raw []byte
+		if raw, err = w.stringBytes(payload); err == nil {
+			destination, err = appendJSONStringLimit(destination, raw, w.maxBytes)
+		}
 	case JSONKindBytes:
-		raw := lookupSplitSlabBytes(w.frame.BlobOffsets, w.frame.BlobData, w.frame.BlobCount, payload, w.frame.BlobOffsets16)
-		destination, err = appendJSONBase64Limit(destination, raw, w.maxBytes)
+		var raw []byte
+		if raw, err = w.blobBytes(payload); err == nil {
+			destination, err = appendJSONBase64Limit(destination, raw, w.maxBytes)
+		}
 	case JSONKindRecord:
 		destination, err = w.appendRecordByRef(variant.Payload.TargetIndex, payload, unionCycle, destination, depth)
+	case JSONKindValue:
+		destination, err = w.appendDynamicValueByRef(&variant.Payload, payload, destination, depth)
 	default:
 		return nil, ErrInvalidValue
 	}

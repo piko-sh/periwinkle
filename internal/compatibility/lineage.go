@@ -48,6 +48,9 @@ const (
 	// symbolPrefixOpen starts the generated open entry point names.
 	symbolPrefixOpen = "Open"
 
+	// symbolLatest names latest-revision generated functions and constants.
+	symbolLatest = "Latest"
+
 	// symbolPrefixFind starts the generated exact-key search method names.
 	symbolPrefixFind = "Find"
 
@@ -240,7 +243,6 @@ func VetLineageContext(ctx context.Context, revisions []schema.LineageRevision, 
 		return schema.LimitDiagnostics(diagnostics, limit), nil
 	}
 
-	diagnostics = checkLineageSingleRoot(sorted, diagnostics)
 	diagnostics = checkLineageIdentity(sorted, configuration.packageOverride, diagnostics)
 	diagnostics = checkLineageCompatibilityIDs(sorted, diagnostics)
 	diagnostics, err = checkLineageRedundantRevisions(ctx, sorted, diagnostics)
@@ -512,6 +514,7 @@ func checkLineageIdentity(
 	packageOverride string,
 	diagnostics []schema.Diagnostic,
 ) []schema.Diagnostic {
+	multiRoot := isMultiRootLineage(sorted)
 	base := sorted[0]
 	baseRoot, baseHasRoot := base.Schema.RootRecord()
 
@@ -547,6 +550,10 @@ func checkLineageIdentity(
 				Severity: schema.SeverityError,
 			})
 		}
+		if multiRoot {
+			diagnostics = checkMultiRootRevisionPair(sorted[index-1], current, diagnostics)
+			continue
+		}
 		currentRoot, currentHasRoot := current.Schema.RootRecord()
 		if baseHasRoot && currentHasRoot && currentRoot.Name != baseRoot.Name {
 			diagnostics = append(diagnostics, schema.Diagnostic{
@@ -566,34 +573,67 @@ func checkLineageIdentity(
 	return diagnostics
 }
 
-// checkLineageSingleRoot reports P066 at the second root of each revision with multiple
-// roots.
+// checkMultiRootRevisionPair reports P062 for each root of previous that current drops or
+// renames, and warns with P067 when current adds roots to a single-root revision.
 //
-// Lineage dispatch and upcasting require a single root per revision.
-//
-// Takes sorted ([]schema.LineageRevision) which lists validated revisions in ascending
-// version order.
+// Takes previous (schema.LineageRevision) which supplies the earlier revision.
+// Takes current (schema.LineageRevision) which supplies the next revision.
 // Takes diagnostics ([]schema.Diagnostic) which collects earlier findings.
 //
 // Returns []schema.Diagnostic which lists errors and warnings in reporting order.
-func checkLineageSingleRoot(sorted []schema.LineageRevision, diagnostics []schema.Diagnostic) []schema.Diagnostic {
-	for index := range sorted {
-		roots := sorted[index].Schema.RootRecords()
-		if len(roots) <= 1 {
+func checkMultiRootRevisionPair(
+	previous schema.LineageRevision,
+	current schema.LineageRevision,
+	diagnostics []schema.Diagnostic,
+) []schema.Diagnostic {
+	previousRoots := previous.Schema.RootRecords()
+	currentRoots := current.Schema.RootRecords()
+	for _, root := range previousRoots {
+		if revisionHasRoot(current, root.Name) {
 			continue
 		}
 		diagnostics = append(diagnostics, schema.Diagnostic{
-			Code: schema.CodeLineageMultipleRoots,
+			Code: schema.CodeLineageIdentityMismatch,
 			Message: fmt.Sprintf(
-				"revision V%d declares %d root records; a lineage revision must declare exactly one",
-				sorted[index].Version,
-				len(roots),
+				"revision V%d drops or renames root record %q declared by V%d",
+				current.Version,
+				root.Name,
+				previous.Version,
 			),
-			Position: roots[1].Position,
+			Position: schemaPosition(current.Schema),
 			Severity: schema.SeverityError,
 		})
 	}
+	if len(previousRoots) == 1 && len(currentRoots) > 1 {
+		diagnostics = append(diagnostics, schema.Diagnostic{
+			Code: schema.CodeLineageRootsAdded,
+			Message: fmt.Sprintf(
+				"revision V%d adds roots to single-root revision V%d, which renames the generated lineage API from %q to %q",
+				current.Version,
+				previous.Version,
+				previousRoots[0].Name+"Revision",
+				schema.ExportGoName(current.Schema.Name)+"Revision",
+			),
+			Position: currentRoots[1].Position,
+			Severity: schema.SeverityWarning,
+		})
+	}
 	return diagnostics
+}
+
+// isMultiRootLineage reports whether any revision declares more than one root record.
+//
+// Takes sorted ([]schema.LineageRevision) which lists validated revisions in ascending
+// version order.
+//
+// Returns bool which is true when at least one revision has multiple roots.
+func isMultiRootLineage(sorted []schema.LineageRevision) bool {
+	for index := range sorted {
+		if len(sorted[index].Schema.RootRecords()) > 1 {
+			return true
+		}
+	}
+	return false
 }
 
 // checkLineageCompatibilityIDs enforces P063 pairwise-distinct fingerprints and IDs.
@@ -956,9 +996,144 @@ func checkLineageSymbolCollisions(
 	for index := range sorted {
 		declareRevisionSymbols(&table, sorted[index].Schema, schema.RevisionSuffix(sorted[index].Version))
 	}
+	if isMultiRootLineage(sorted) {
+		declareMultiRootLineageSymbols(&table, sorted, latest, emitJSONInspect)
+		return table.diagnostics
+	}
 	declareLineageDispatchSymbols(&table, sorted, latestRoot.Name, emitJSONInspect)
 	declareLatestAliasSymbols(&table, latest, latestRoot.Name)
 	return table.diagnostics
+}
+
+// declareMultiRootLineageSymbols registers schema-level revision symbols and per-root
+// dispatch and latest alias symbols for a multi-root lineage.
+//
+// Takes table (*symbolTable) which tracks generated Go identifiers.
+// Takes sorted ([]schema.LineageRevision) which lists validated revisions in ascending
+// version order.
+// Takes latest (schema.LineageRevision) which supplies the newest revision.
+// Takes emitJSONInspect (bool) which includes JSON inspection helpers when true.
+func declareMultiRootLineageSymbols(
+	table *symbolTable,
+	sorted []schema.LineageRevision,
+	latest schema.LineageRevision,
+	emitJSONInspect bool,
+) {
+	definition := latest.Schema
+	latestPosition := schemaPosition(definition)
+	schemaSymbol := schema.ExportGoName(definition.Name)
+	const (
+		origin         = "lineage API"
+		revisionSuffix = "Revision"
+	)
+
+	table.declare(schemaSymbol+revisionSuffix, origin, latestPosition)
+	table.declare(schemaSymbol+revisionSuffix+"Unknown", origin, latestPosition)
+	for index := range sorted {
+		suffix := schema.RevisionSuffix(sorted[index].Version)
+		table.declare(schemaSymbol+revisionSuffix+suffix, origin, latestPosition)
+	}
+	table.declare(schemaSymbol+symbolLatest+revisionSuffix, origin, latestPosition)
+	table.declare("Detect"+schemaSymbol+revisionSuffix, origin, latestPosition)
+
+	originPrefix := "latest alias (" + schema.RevisionSuffix(latest.Version) + ")"
+	for _, root := range definition.RootRecords() {
+		declareRootDispatchSymbols(table, root.Name, root.Position, countRevisionsWithRoot(sorted, root.Name), emitJSONInspect)
+		declareLatestRootAliasSymbols(table, root.Name, originPrefix, root.Position)
+	}
+	declareRevisionDeclarationSymbols(table, definition, "", originPrefix)
+}
+
+// declareRootDispatchSymbols registers per-root lineage dispatch, upcaster and JSON
+// inspection symbols.
+//
+// Takes table (*symbolTable) which tracks generated Go identifiers.
+// Takes rootName (string) which names the root record.
+// Takes position (schema.Position) which locates the declaration.
+// Takes revisionCount (int) which counts revisions declaring rootName.
+// Takes emitJSONInspect (bool) which includes JSON inspection helpers when true.
+func declareRootDispatchSymbols(
+	table *symbolTable,
+	rootName string,
+	position schema.Position,
+	revisionCount int,
+	emitJSONInspect bool,
+) {
+	const (
+		origin         = "lineage API"
+		jsonOrigin     = "lineage JSON API"
+		revisionSuffix = "Revision"
+	)
+
+	table.declare(symbolPrefixExpected+rootName+"SchemaCompatibilityID", origin, position)
+	table.declare("Root"+rootName+"SectionID", origin, position)
+	table.declare(symbolPrefixExpected+rootName+"SchemaFingerprint", origin, position)
+	table.declare(rootName+"Matcher", origin, position)
+	table.declare(symbolPrefixEncode+rootName+"WithOptions", origin, position)
+	table.declare(symbolPrefixEncode+rootName, origin, position)
+	table.declare(symbolPrefixOpen+rootName+symbolLatest, origin, position)
+	table.declare(symbolPrefixOpen+rootName+symbolLatest+"Clone", origin, position)
+	table.declare(symbolPrefixVerify+rootName+symbolLatest, origin, position)
+	table.declare("Detect"+rootName+revisionSuffix, origin, position)
+	table.declare(symbolPrefixVerify+rootName, origin, position)
+	table.declare(symbolPrefixVerify+rootName+"Detailed", origin, position)
+	table.declare("Match"+rootName, origin, position)
+
+	if revisionCount >= lineageMinimumUpcastRevisions {
+		table.declare(rootName+"Upcaster", origin, position)
+		table.declare("Decode"+rootName+"WithUpcaster", origin, position)
+		table.declare(symbolPrefixOpen+rootName+"WithUpcaster", origin, position)
+	}
+	if emitJSONInspect {
+		table.declare("AppendInspect"+rootName+"JSON", jsonOrigin, position)
+		table.declare("Inspect"+rootName+"JSON", jsonOrigin, position)
+		table.declare("Inspect"+rootName+"JSONWithLimit", jsonOrigin, position)
+	}
+}
+
+// declareLatestRootAliasSymbols registers unsuffixed latest root type aliases for one
+// root record.
+//
+// Takes table (*symbolTable) which tracks generated Go identifiers.
+// Takes rootName (string) which names the root record.
+// Takes originPrefix (string) which describes the latest alias origin.
+// Takes position (schema.Position) which locates the declaration.
+func declareLatestRootAliasSymbols(table *symbolTable, rootName, originPrefix string, position schema.Position) {
+	table.declare(rootName+"Encoder", originPrefix+" root encoder", position)
+	table.declare(rootName+"Builder", originPrefix+" root builder", position)
+	table.declare(rootName+"Decoder", originPrefix+" root decoder", position)
+	table.declare(rootName+"Identity", originPrefix+originRootIdentity, position)
+	table.declare(rootName+"SectionView", originPrefix+" root section view", position)
+	table.declare(rootName+"Directory", originPrefix+" root section directory", position)
+}
+
+// countRevisionsWithRoot counts how many revisions in sorted declare a @root record named
+// rootName.
+//
+// Takes sorted ([]schema.LineageRevision) which lists validated revisions.
+// Takes rootName (string) which names the root record.
+//
+// Returns int which gives the number of revisions containing rootName as a root.
+func countRevisionsWithRoot(sorted []schema.LineageRevision, rootName string) int {
+	count := 0
+	for index := range sorted {
+		if revisionHasRoot(sorted[index], rootName) {
+			count++
+		}
+	}
+	return count
+}
+
+// revisionHasRoot reports whether revision declares a @root record named rootName.
+//
+// Takes revision (schema.LineageRevision) which supplies the schema to inspect.
+// Takes rootName (string) which names the root record.
+//
+// Returns bool which is true when the root is present.
+func revisionHasRoot(revision schema.LineageRevision, rootName string) bool {
+	return slices.ContainsFunc(revision.Schema.RootRecords(), func(root *schema.RecordDeclaration) bool {
+		return root.Name == rootName
+	})
 }
 
 // declareRevisionSymbols registers all Go identifiers emitted for one revision file.
@@ -1094,40 +1269,19 @@ func declareLineageDispatchSymbols(
 	emitJSONInspect bool,
 ) {
 	latestPosition := schemaPosition(sorted[len(sorted)-1].Schema)
-	const origin = "lineage API"
+	const (
+		origin         = "lineage API"
+		revisionSuffix = "Revision"
+	)
 
-	table.declare(rootName+"Revision", origin, latestPosition)
-	table.declare(rootName+"RevisionUnknown", origin, latestPosition)
+	table.declare(rootName+revisionSuffix, origin, latestPosition)
+	table.declare(rootName+revisionSuffix+"Unknown", origin, latestPosition)
 	for index := range sorted {
 		suffix := schema.RevisionSuffix(sorted[index].Version)
-		table.declare(rootName+"Revision"+suffix, origin, latestPosition)
+		table.declare(rootName+revisionSuffix+suffix, origin, latestPosition)
 	}
-	table.declare(rootName+"LatestRevision", origin, latestPosition)
-	table.declare(symbolPrefixExpected+rootName+"SchemaCompatibilityID", origin, latestPosition)
-	table.declare("Root"+rootName+"SectionID", origin, latestPosition)
-	table.declare(symbolPrefixExpected+rootName+"SchemaFingerprint", origin, latestPosition)
-
-	table.declare(rootName+"Matcher", origin, latestPosition)
-	table.declare(symbolPrefixEncode+rootName+"WithOptions", origin, latestPosition)
-	table.declare(symbolPrefixEncode+rootName, origin, latestPosition)
-	table.declare(symbolPrefixOpen+rootName+"Latest", origin, latestPosition)
-	table.declare(symbolPrefixOpen+rootName+"LatestClone", origin, latestPosition)
-	table.declare(symbolPrefixVerify+rootName+"Latest", origin, latestPosition)
-	table.declare("Detect"+rootName+"Revision", origin, latestPosition)
-	table.declare(symbolPrefixVerify+rootName, origin, latestPosition)
-	table.declare(symbolPrefixVerify+rootName+"Detailed", origin, latestPosition)
-	table.declare("Match"+rootName, origin, latestPosition)
-
-	if len(sorted) >= lineageMinimumUpcastRevisions {
-		table.declare(rootName+"Upcaster", origin, latestPosition)
-		table.declare("Decode"+rootName+"WithUpcaster", origin, latestPosition)
-		table.declare(symbolPrefixOpen+rootName+"WithUpcaster", origin, latestPosition)
-	}
-	if emitJSONInspect {
-		table.declare("AppendInspect"+rootName+"JSON", "lineage JSON API", latestPosition)
-		table.declare("Inspect"+rootName+"JSON", "lineage JSON API", latestPosition)
-		table.declare("Inspect"+rootName+"JSONWithLimit", "lineage JSON API", latestPosition)
-	}
+	table.declare(rootName+symbolLatest+revisionSuffix, origin, latestPosition)
+	declareRootDispatchSymbols(table, rootName, latestPosition, len(sorted), emitJSONInspect)
 }
 
 // declareLatestAliasSymbols registers unsuffixed latest aliases for the newest revision.
@@ -1142,14 +1296,7 @@ func declareLatestAliasSymbols(
 ) {
 	definition := latest.Schema
 	originPrefix := "latest alias (" + schema.RevisionSuffix(latest.Version) + ")"
-	latestPosition := schemaPosition(definition)
-
-	table.declare(rootName+"Encoder", originPrefix+" root encoder", latestPosition)
-	table.declare(rootName+"Builder", originPrefix+" root builder", latestPosition)
-	table.declare(rootName+"Decoder", originPrefix+" root decoder", latestPosition)
-	table.declare(rootName+"Identity", originPrefix+originRootIdentity, latestPosition)
-	table.declare(rootName+"SectionView", originPrefix+" root section view", latestPosition)
-	table.declare(rootName+"Directory", originPrefix+" root section directory", latestPosition)
+	declareLatestRootAliasSymbols(table, rootName, originPrefix, schemaPosition(definition))
 	declareRevisionDeclarationSymbols(table, definition, "", originPrefix)
 }
 

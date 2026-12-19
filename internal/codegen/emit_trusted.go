@@ -73,6 +73,141 @@ func (e *emitter) emitTrustedRoot(root string) {
 			e.emitTrustedField(field, receiver)
 		}
 	}
+	e.emitTrustedFullOpen(root)
+}
+
+// emitTrustedFullOpen generates Open<Root>TrustedFull, which returns a full <Root>View
+// without the checksum, UTF-8 and strict canonical checks of Open<Root>.
+//
+// The function still checks the header, the directory, the slab offset tables, every
+// record reference and any dynamic value graph, so a damaged frame returns an error
+// instead of making a later accessor panic. It suits frames that the program wrote itself
+// or received over an authenticated channel, where the cost of full verification is not
+// wanted.
+//
+// Takes root (string) which names the scoped root type.
+func (e *emitter) emitTrustedFullOpen(root string) {
+	fullView := identifier(root + viewSuffix)
+	sectionSpecs := sliceOf(identifier(e.internalSymbol("SectionSpecs")), nil, nil)
+	if e.fixedLeafView() {
+		e.rocqLine("allocates 0 claim=P-CODEGEN-PERF")
+	}
+	e.beginFunction(
+		openPrefix+root+"TrustedFull", nil,
+		signature(parameters(parameterBuffer()), parameters(parameter(fullView), parameter(errorID))),
+	)
+	e.add(local(token.VAR, viewID.Name, fullView))
+	if e.fixedLeafView() {
+		e.add(local(token.VAR, sectionsID.Name, arrayOf(identifier(e.symbolSlotCount()), identifier(e.symbolSectionMetadata()))))
+		e.add(ifStatement(
+			multiSet(expressions(blankID, errID), token.DEFINE, invoke(
+				selector(wireID, "OpenTrustedDirectory"), bufferID, sectionSpecs, identifier(rootSectionIDConstant(root)), sliceOf(sectionsID, nil, nil),
+			)),
+			errNotNil(), blockOf(giveBack(composite(fullView), errID)), nil,
+		))
+		e.emitFixedLeafViewInitialisation(sectionsID)
+		e.add(giveBack(viewID, nilID))
+		e.end()
+		return
+	}
+	sectionsReference := e.rootDocSelect(viewID, sectionsID.Name)
+	e.add(ifStatement(
+		multiSet(expressions(blankID, errID), token.DEFINE, invoke(
+			selector(wireID, "OpenTrustedDirectory"), bufferID, sectionSpecs, identifier(rootSectionIDConstant(root)), sliceOf(sectionsReference, nil, nil),
+		)),
+		errNotNil(), blockOf(giveBack(composite(fullView), errID)), nil,
+	))
+	trustedLimitsID := identifier("trustedLimits")
+	e.add(set(trustedLimitsID, token.DEFINE, invoke(selector(wireID, "DefaultVerifyLimits"))))
+	e.add(set(selector(trustedLimitsID, "Mode"), token.ASSIGN, selector(wireID, "VerifyCompatible")))
+	e.add(set(selector(trustedLimitsID, "SkipUTF8Check"), token.ASSIGN, trueID))
+	if e.rootHasStrings() {
+		e.emitTrustedSlabInit(e.stringSlot, fullView, "string", "VerifyStringSlab", trustedLimitsID)
+	}
+	if e.rootHasBlobs() {
+		e.emitTrustedSlabInit(e.blobSlot, fullView, "blob", "VerifyBlobSlab", trustedLimitsID)
+	}
+	e.emitTrustedRecordsCheck(fullView, sectionsReference, trustedLimitsID)
+	e.add(set(e.rootDocSelect(viewID, bufferID.Name), token.ASSIGN, bufferID))
+	rootSection := &e.schema.Sections[e.root.Slot]
+	e.add(set(identifier(symbolRootMetadata), token.DEFINE, indexed(sectionsReference, identifier(e.slotConstant(rootSection)))))
+	e.add(set(identifier(symbolRootOffset), token.DEFINE, asUint64(selector(identifier(symbolRootMetadata), metaOffset))))
+	e.add(set(
+		selector(viewID, rawID.Name), token.ASSIGN,
+		invoke(
+			parenthesised(pointerTo(arrayOf(integer(e.root.Epoch0Stride), byteID))),
+			sliceOf(bufferID, identifier(symbolRootOffset), binaryExpression(identifier(symbolRootOffset), token.ADD, integer(e.root.Epoch0Stride))),
+		),
+	))
+	e.add(set(e.rootDocSelect(viewID, maxDepthID.Name), token.ASSIGN, selector(wireID, "DefaultMaxDepth")))
+	if e.schema.UsesValue {
+		e.add(evaluate(invoke(e.rootDocSelect(viewID, symbolInitValues))))
+	}
+	e.add(giveBack(viewID, nilID))
+	e.end()
+}
+
+// emitTrustedRecordsCheck runs the generated record checks in compatible mode over the
+// trusted directory, so slice, map, child record and dynamic value references are known
+// to stay inside their sections before the view is returned.
+//
+// Takes fullView (*ast.Ident) which names the returned root view type.
+// Takes sectionsReference (ast.Expr) which selects the filled section table.
+// Takes trustedLimitsID (*ast.Ident) which names the compatible-mode limits local.
+func (e *emitter) emitTrustedRecordsCheck(fullView *ast.Ident, sectionsReference ast.Expr, trustedLimitsID *ast.Ident) {
+	var modeArgument ast.Expr = falseID
+	if e.verifyRecordsTakesLimits() {
+		modeArgument = unary(token.AND, trustedLimitsID)
+	}
+	arguments := expressions(bufferID, modeArgument, unary(token.AND, sectionsReference))
+	if e.rootHasStrings() {
+		arguments = append(arguments, nilID)
+	}
+	arguments = append(arguments, nilID)
+	e.add(ifStatement(
+		set(errID, token.DEFINE, invoke(identifier(e.verifyRecordsFunctionName()), arguments...)),
+		errNotNil(), blockOf(giveBack(composite(fullView), errID)), nil,
+	))
+}
+
+// emitTrustedSlabInit checks one slab's offset table and populates the view's offsets and
+// data slices.
+//
+// Accessors and decoders read slab offsets without further checks, so the offset table
+// must be sound even when string contents are not checked for UTF-8.
+//
+// Takes slot (uint16) which selects the slab slot in sections.
+// Takes fullView (*ast.Ident) which names the returned root view type.
+// Takes prefix (string) which selects "string" or "blob".
+// Takes verifier (string) which names the wire slab check.
+// Takes trustedLimitsID (*ast.Ident) which names the compatible-mode limits local.
+func (e *emitter) emitTrustedSlabInit(slot uint16, fullView *ast.Ident, prefix, verifier string, trustedLimitsID *ast.Ident) {
+	section := &e.schema.Sections[slot]
+	metaID := identifier(prefix + "Meta")
+	offsetsID := identifier(prefix + "Offsets")
+	dataID := identifier(prefix + "Data")
+	slabOffsetID := identifier(prefix + "SlabOffset")
+	lookup := indexed(e.rootDocSelect(viewID, sectionsID.Name), identifier(e.slotConstant(section)))
+	e.begin(ifStatement(set(metaID, token.DEFINE, lookup), selector(metaID, symbolPresent), blockOf(), nil))
+	e.add(set(slabOffsetID, token.DEFINE, asUint64(selector(metaID, metaOffset))))
+	e.add(ifStatement(
+		set(errID, token.DEFINE, invoke(
+			selector(wireID, verifier),
+			sliceOf(bufferID, slabOffsetID, binaryExpression(slabOffsetID, token.ADD, asUint64(selector(metaID, metaByteLength)))),
+			selector(metaID, metaCount), selector(metaID, metaFlags), unary(token.AND, trustedLimitsID),
+		)),
+		errNotNil(), blockOf(giveBack(composite(fullView), errID)), nil,
+	))
+	offsets16Field := e.rootDocSelect(viewID, prefix+"Offsets16")
+	e.add(set(offsets16Field, token.ASSIGN, binaryExpression(binaryExpression(selector(metaID, metaFlags), token.AND, wireSectionFlagOffsets16), token.NEQ, integer(0))))
+	e.add(multiSet(
+		expressions(offsetsID, dataID, okID), token.DEFINE,
+		invoke(selector(wireID, "TrustedSlabSlices"), bufferID, metaID, offsets16Field),
+	))
+	e.add(returnIf(unary(token.NOT, okID), composite(fullView), selector(wireID, "ErrBoundsViolation")))
+	e.add(set(e.rootDocSelect(viewID, prefix+"Offsets"), token.ASSIGN, offsetsID))
+	e.add(set(e.rootDocSelect(viewID, prefix+"Data"), token.ASSIGN, dataID))
+	e.end()
 }
 
 // emitTrustedField generates accessors that read only the root record's own bytes.
@@ -94,6 +229,10 @@ func (e *emitter) emitTrustedField(field *schema.FieldDeclaration, receiver []*a
 		if e.scope.surface.accessor(AccessorReference) {
 			name := goName(field.Name) + field.ReferenceMethodSuffix()
 			e.emitSlabReferenceGetter(e.root, field, receiver, name, false)
+		}
+	case schema.TypeValue:
+		if field.Layout.HasBitmask {
+			e.emitBitmaskHasMethod(e.root, field, receiver, false)
 		}
 	case schema.TypeNamed:
 		if enum, ok := e.isEnum(field.Type.Name); ok {

@@ -113,6 +113,7 @@ func (p *parser) parseBracketType(ctx context.Context,
 		Element:     &element,
 		Key:         nil,
 		Value:       nil,
+		Qualifier:   "",
 		Name:        "",
 		Position:    position,
 		ArrayLength: uint32(lengthValue),
@@ -148,6 +149,7 @@ func (p *parser) parseSliceOrBytesType(ctx context.Context,
 			Element:     nil,
 			Key:         nil,
 			Value:       nil,
+			Qualifier:   "",
 			Name:        "",
 			Position:    position,
 			ArrayLength: 0,
@@ -170,6 +172,7 @@ func (p *parser) parseSliceOrBytesType(ctx context.Context,
 		Element:     &element,
 		Key:         nil,
 		Value:       nil,
+		Qualifier:   "",
 		Name:        "",
 		Position:    position,
 		ArrayLength: 0,
@@ -222,6 +225,7 @@ func (p *parser) parseMapType(ctx context.Context,
 		Element:     nil,
 		Key:         &keyType,
 		Value:       &valueType,
+		Qualifier:   "",
 		Name:        "",
 		Position:    position,
 		ArrayLength: 0,
@@ -243,43 +247,78 @@ func (p *parser) parseLeafType(ctx context.Context, position schema.Position, op
 	endLine := p.current.position.Line
 	p.advance(ctx)
 
-	if scalar, ok := schema.ParseScalarKind(literal); ok {
-		return schema.TypeExpression{
-			Element:     nil,
-			Key:         nil,
-			Value:       nil,
-			Name:        "",
-			Position:    position,
-			ArrayLength: 0,
-			Kind:        schema.TypeScalar,
-			Scalar:      scalar,
-			Optional:    optional,
-		}, endLine
+	if p.current.kind == tokenDot {
+		return p.parseQualifiedType(ctx, position, literal, optional)
 	}
-	if literal == keywordString {
-		return schema.TypeExpression{
-			Element:     nil,
-			Key:         nil,
-			Value:       nil,
-			Name:        "",
-			Position:    position,
-			ArrayLength: 0,
-			Kind:        schema.TypeString,
-			Scalar:      schema.ScalarNone,
-			Optional:    optional,
-		}, endLine
+	if scalar, ok := schema.ParseScalarKind(literal); ok {
+		return newLeafTypeExpression(schema.TypeScalar, scalar, "", position, optional), endLine
+	}
+	switch literal {
+	case keywordString:
+		return newLeafTypeExpression(schema.TypeString, schema.ScalarNone, "", position, optional), endLine
+	case keywordValue:
+		return newLeafTypeExpression(schema.TypeValue, schema.ScalarNone, "", position, optional), endLine
+	default:
+		return newLeafTypeExpression(schema.TypeNamed, schema.ScalarNone, literal, position, optional), endLine
+	}
+}
+
+// newLeafTypeExpression constructs a leaf TypeExpression without compound children.
+//
+// Takes kind (schema.TypeKind) which selects the leaf type kind.
+// Takes scalar (schema.ScalarKind) which supplies the scalar kind for TypeScalar.
+// Takes name (string) which supplies the type name for TypeNamed.
+// Takes position (schema.Position) which locates the type in the source.
+// Takes optional (bool) which marks an optional type when true.
+//
+// Returns schema.TypeExpression which describes the leaf type.
+func newLeafTypeExpression(
+	kind schema.TypeKind,
+	scalar schema.ScalarKind,
+	name string,
+	position schema.Position,
+	optional bool,
+) schema.TypeExpression {
+	return schema.TypeExpression{
+		Element:     nil,
+		Key:         nil,
+		Value:       nil,
+		Qualifier:   "",
+		Name:        name,
+		Position:    position,
+		ArrayLength: 0,
+		Kind:        kind,
+		Scalar:      scalar,
+		Optional:    optional,
+	}
+}
+
+// parseQualifiedType finishes parsing an alias.TypeName expression after the alias token.
+//
+// Takes position (schema.Position) which locates the start of the type expression.
+// Takes qualifier (string) which supplies the import alias.
+// Takes optional (bool) which marks an optional type when true.
+//
+// Returns schema.TypeExpression which describes the qualified named type.
+// Returns int which gives the last source line of the type.
+func (p *parser) parseQualifiedType(ctx context.Context, position schema.Position, qualifier string, optional bool) (schema.TypeExpression, int) {
+	p.advance(ctx)
+	typeName, nameLine, ok := p.expectIdentifierWithLine(ctx, "imported type name")
+	if !ok {
+		return schema.TypeExpression{}, nameLine
 	}
 	return schema.TypeExpression{
 		Element:     nil,
 		Key:         nil,
 		Value:       nil,
-		Name:        literal,
+		Qualifier:   qualifier,
+		Name:        typeName,
 		Position:    position,
 		ArrayLength: 0,
 		Kind:        schema.TypeNamed,
 		Scalar:      schema.ScalarNone,
 		Optional:    optional,
-	}, endLine
+	}, nameLine
 }
 
 // parseDefaultLiteral parses a scalar, boolean, string, or enum default literal.

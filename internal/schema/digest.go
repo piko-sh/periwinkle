@@ -84,6 +84,8 @@ func DigestNodeShape(definition *Schema, expression *TypeExpression, rawIEEE754 
 		return "string"
 	case TypeBytes:
 		return "bytes"
+	case TypeValue:
+		return "value"
 	case TypeArray:
 		if expression.Element != nil && expression.Element.Kind == TypeScalar && expression.Element.Scalar == ScalarU8 {
 			return "bytes"

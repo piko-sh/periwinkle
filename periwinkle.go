@@ -57,6 +57,10 @@ var (
 
 	// ErrNilSchema reports a nil or uninitialised schema.
 	ErrNilSchema = codegen.ErrNilSchema
+
+	// ErrInvalidGeneratorVersion reports a WithGeneratorVersion value that is not a semantic
+	// version.
+	ErrInvalidGeneratorVersion = errors.New("periwinkle: invalid generator version")
 )
 
 // Schema holds parsed declarations and their wire layout.
@@ -65,6 +69,9 @@ var (
 type Schema struct {
 	// definition points to the immutable parsed declarations and layout.
 	definition *schema.Schema
+
+	// inspect lazily caches immutable runtime JSON inspection descriptors.
+	inspect *schemaInspectState
 }
 
 // Name returns the declared schema name.
@@ -190,6 +197,16 @@ func (s *Schema) Sections() []SectionInfo {
 	return result
 }
 
+// GenerateResult holds generated Go files alongside any non-error diagnostics reported
+// during validation.
+type GenerateResult struct {
+	// Files owns the generated Go source buffers.
+	Files []GeneratedFile
+
+	// Diagnostics lists any warnings reported while validating the schema or lineage.
+	Diagnostics []Diagnostic
+}
+
 // SectionInfo describes a resolved section in a Periwinkle v1 wire directory.
 type SectionInfo struct {
 	// Name identifies the wire section.
@@ -274,7 +291,7 @@ func ParseNamedContext(ctx context.Context, filename string, source []byte, opti
 	if _, err := schema.ResolveContext(ctx, parsed); err != nil {
 		return nil, fmt.Errorf("resolve schema: %w", err)
 	}
-	return &Schema{definition: parsed}, nil
+	return &Schema{definition: parsed, inspect: newSchemaInspectState()}, nil
 }
 
 // Vet reports semantic errors and warnings for a parsed schema.
@@ -411,25 +428,61 @@ func Generate(parsedSchema *Schema, options ...GenerateOption) ([]GeneratedFile,
 // Returns error which is ErrNilSchema for a missing schema, a *VetError for semantic
 // errors or the cause of a generation failure or cancellation.
 func GenerateContext(ctx context.Context, parsedSchema *Schema, options ...GenerateOption) ([]GeneratedFile, error) {
-	if parsedSchema == nil || parsedSchema.definition == nil {
-		return nil, ErrNilSchema
-	}
-	diagnostics, err := VetContext(ctx, parsedSchema)
+	result, err := GenerateWithDiagnosticsContext(ctx, parsedSchema, options...)
 	if err != nil {
 		return nil, err
 	}
+	return result.Files, nil
+}
+
+// GenerateWithDiagnostics validates a schema once and returns generated Go files
+// alongside any non-error diagnostics such as warnings.
+//
+// Takes parsedSchema (*Schema) which supplies the parsed schema.
+// Takes options (...GenerateOption) which configure generation and output limits.
+//
+// Returns GenerateResult which holds the generated files and any warnings on success.
+// Returns error which is ErrNilSchema for a missing schema, a *VetError for semantic
+// errors or the cause of a generation failure.
+func GenerateWithDiagnostics(parsedSchema *Schema, options ...GenerateOption) (GenerateResult, error) {
+	return GenerateWithDiagnosticsContext(context.Background(), parsedSchema, options...)
+}
+
+// GenerateWithDiagnosticsContext validates a schema once and returns generated Go files
+// alongside any non-error diagnostics such as warnings.
+//
+// Takes parsedSchema (*Schema) which supplies the parsed schema.
+// Takes options (...GenerateOption) which configure generation and output limits.
+//
+// Returns GenerateResult which holds the generated files and any warnings on success.
+// Returns error which is ErrNilSchema for a missing schema, a *VetError for semantic
+// errors or the cause of a generation failure or cancellation.
+func GenerateWithDiagnosticsContext(ctx context.Context, parsedSchema *Schema, options ...GenerateOption) (GenerateResult, error) {
+	if parsedSchema == nil || parsedSchema.definition == nil {
+		return GenerateResult{Files: nil, Diagnostics: nil}, ErrNilSchema
+	}
 	generationOptions := applyGenerateOptions(options)
+	if err := checkGeneratorVersion(generationOptions.GeneratorVersion); err != nil {
+		return GenerateResult{Files: nil, Diagnostics: nil}, err
+	}
+	diagnostics, err := VetContext(ctx, parsedSchema)
+	if err != nil {
+		return GenerateResult{Files: nil, Diagnostics: nil}, err
+	}
 	if generationOptions.EmitDigest {
 		diagnostics = append(diagnostics, convertDiagnostics(compatibility.VetDigest(parsedSchema.definition))...)
 	}
 	if hasErrorDiagnostic(diagnostics) {
-		return nil, &VetError{Diagnostics: diagnostics}
+		return GenerateResult{Files: nil, Diagnostics: nil}, &VetError{Diagnostics: diagnostics}
 	}
 	internalFiles, err := codegen.GenerateContext(ctx, parsedSchema.definition, generationOptions)
 	if err != nil {
-		return nil, generationError(err)
+		return GenerateResult{Files: nil, Diagnostics: nil}, generationError(err)
 	}
-	return generatedFiles(internalFiles), nil
+	return GenerateResult{
+		Files:       generatedFiles(internalFiles),
+		Diagnostics: diagnostics,
+	}, nil
 }
 
 // parseError converts a parser failure into a *ParseError and passes other errors on.

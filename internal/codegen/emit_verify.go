@@ -233,6 +233,10 @@ func (e *emitter) emitSectionSpecs() {
 		case wire.SectionKindFixedVector:
 			fields = append(fields, keyed(identifier("Stride"), integer(section.Stride)))
 		case wire.SectionKindRecordTable:
+			if section.RecordIndex < 0 {
+				fields = append(fields, keyed(identifier("Stride"), integer(section.Stride)), keyed(identifier("Strides"), composite(uint32SliceType(), integer(section.Stride))))
+				break
+			}
 			record := &e.schema.Records[section.RecordIndex]
 			strides := make([]ast.Expr, len(record.Epochs))
 			for epochIndex := range record.Epochs {
@@ -635,7 +639,9 @@ func (e *emitter) emitVerifyRecordsCore() {
 		e.add(local(token.VAR, "sharedCursor", arrayOf(identifier(slotCount), uint64ID)))
 		e.add(set(blankID, token.ASSIGN, sharedCursorID))
 	}
+	e.emitValueVerifierInit()
 	e.emitSectionVerifierCallsInDependencyOrder()
+	e.emitValueVerifierFinish()
 	e.emitCursorCompletenessChecks(ownedMaskName, sharedMaskName)
 	e.emitCyclicComponentVerifyCalls()
 	e.add(giveBack(nilID))
@@ -827,6 +833,9 @@ func (e *emitter) emitSectionVerifierCall(section *schema.ResolvedSection) {
 	cursorArguments := e.verifyCursorArguments(true)
 	switch section.Kind {
 	case wire.SectionKindRecordTable:
+		if section.RecordIndex < 0 {
+			return
+		}
 		record := &e.schema.Records[section.RecordIndex]
 		if record.IsSCCAnchor && record.Graph == schema.GraphTree {
 			e.emitTreeExternalCountInitialisation(record, section)
@@ -887,19 +896,11 @@ func (e *emitter) emitCursorCompletenessMasks() (ownedMask, sharedMask string) {
 	for _, index := range e.scopedSections() {
 		section := &e.schema.Sections[index]
 		slot := identifier(e.slotConstant(section))
-		switch section.Kind {
-		case wire.SectionKindBlobSlab, wire.SectionKindFixedVector:
+		owned, shared := e.sectionCursorMaskFlags(section)
+		if owned {
 			ownedEntries = append(ownedEntries, keyed(slot, trueID))
-		case wire.SectionKindRecordTable:
-			record := &e.schema.Records[section.RecordIndex]
-			if record.IsRoot {
-				continue
-			}
-			if record.Graph == schema.GraphOwned && !e.isTreeIntermediate(record) {
-				ownedEntries = append(ownedEntries, keyed(slot, trueID))
-			} else if record.Graph == schema.GraphShared && !e.isDAGVertex(record) {
-				sharedEntries = append(sharedEntries, keyed(slot, trueID))
-			}
+		} else if shared {
+			sharedEntries = append(sharedEntries, keyed(slot, trueID))
 		}
 	}
 	slotCount := identifier(e.symbolSlotCount())
@@ -916,6 +917,34 @@ func (e *emitter) emitCursorCompletenessMasks() (ownedMask, sharedMask string) {
 		e.end()
 	}
 	return ownedMask, sharedMask
+}
+
+// sectionCursorMaskFlags reports whether section needs an owned or shared cursor check.
+//
+// Takes section (*schema.ResolvedSection) which describes one directory section.
+//
+// Returns owned (bool) which is true for sequentially claimed sections.
+// Returns shared (bool) which is true for non-DAG shared record tables.
+func (e *emitter) sectionCursorMaskFlags(section *schema.ResolvedSection) (owned, shared bool) {
+	switch section.Kind {
+	case wire.SectionKindBlobSlab, wire.SectionKindFixedVector:
+		return true, false
+	case wire.SectionKindRecordTable:
+		if section.RecordIndex < 0 {
+			return false, false
+		}
+		record := &e.schema.Records[section.RecordIndex]
+		if record.IsRoot {
+			return false, false
+		}
+		if record.Graph == schema.GraphOwned && !e.isTreeIntermediate(record) {
+			return true, false
+		}
+		if record.Graph == schema.GraphShared && !e.isDAGVertex(record) {
+			return false, true
+		}
+	}
+	return false, false
 }
 
 // emitCursorCompletenessChecks rejects unclaimed records, vector entries and blobs in

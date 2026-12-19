@@ -72,7 +72,7 @@ func (b *treeSpecBuilder) collectIntermediates(intermediates []*schema.RecordDec
 // Returns start (uint16) which is the first edge index in b.edges.
 // Returns count (uint16) which counts the edges appended for record.
 func (b *treeSpecBuilder) collectEdges(record *schema.RecordDeclaration) (start, count uint16) {
-	start = safeUint16(len(b.edges))
+	first := len(b.edges)
 	for fieldIndex := range record.Fields {
 		field := &record.Fields[fieldIndex]
 		if field.Deprecated || !b.emitter.fieldReachesCyclicComponent(field, b.component.ID) {
@@ -82,7 +82,7 @@ func (b *treeSpecBuilder) collectEdges(record *schema.RecordDeclaration) (start,
 			b.edges = append(b.edges, edgeExpr)
 		}
 	}
-	return start, safeUint16(len(b.edges)) - start
+	return b.emitter.specTableRange(first, len(b.edges), "tree edge")
 }
 
 // buildEdgeSpec constructs one wire.DAGEdgeSpec literal for a tree component field.
@@ -99,7 +99,7 @@ func (b *treeSpecBuilder) buildEdgeSpec(record *schema.RecordDeclaration, field 
 		return b.buildNamedEdgeSpec(field, minStride)
 	case schema.TypeSlice, schema.TypeMap:
 		return b.buildCollectionEdgeSpec(field, minStride)
-	case schema.TypeScalar, schema.TypeString, schema.TypeBytes, schema.TypeArray:
+	case schema.TypeScalar, schema.TypeString, schema.TypeBytes, schema.TypeArray, schema.TypeValue:
 	}
 	return nil, false
 }
@@ -107,7 +107,7 @@ func (b *treeSpecBuilder) buildEdgeSpec(record *schema.RecordDeclaration, field 
 // buildNamedEdgeSpec constructs a wire.DAGEdgeSpec for a named record or union field.
 //
 // Takes field (*schema.FieldDeclaration) which declares the named field.
-// Takes minStride (uint32) which gives the minimum record stride for this field.
+// Takes minStride (uint32) which gives the minimum record stride of the field.
 //
 // Returns ast.Expr which is the wire.DAGEdgeSpec composite literal.
 // Returns bool which reports whether field emits an edge descriptor.
@@ -123,7 +123,7 @@ func (b *treeSpecBuilder) buildNamedEdgeSpec(field *schema.FieldDeclaration, min
 		}), true
 	}
 	if unionDeclaration, ok := b.emitter.isUnion(field.Type.Name); ok {
-		armStart, armCount := appendDAGUnionArms(unionDeclaration, b.anchorVertexMap, b.nodeIndex, false, &b.arms)
+		armStart, armCount := b.emitter.appendDAGUnionArms(unionDeclaration, b.anchorVertexMap, b.nodeIndex, false, &b.arms)
 		if armCount == 0 {
 			return nil, false
 		}
@@ -139,7 +139,7 @@ func (b *treeSpecBuilder) buildNamedEdgeSpec(field *schema.FieldDeclaration, min
 // tree component.
 //
 // Takes field (*schema.FieldDeclaration) which declares the collection field.
-// Takes minStride (uint32) which gives the minimum record stride for this field.
+// Takes minStride (uint32) which gives the minimum record stride of the field.
 //
 // Returns ast.Expr which is the wire.DAGEdgeSpec composite literal.
 // Returns bool which reports whether field emits an edge descriptor.
@@ -159,7 +159,7 @@ func (b *treeSpecBuilder) buildCollectionEdgeSpec(field *schema.FieldDeclaration
 // record table inside the tree component.
 //
 // Takes fieldOffset (uint32) which locates the slice field in its record.
-// Takes minStride (uint32) which gives the minimum record stride for this field.
+// Takes minStride (uint32) which gives the minimum record stride of the field.
 // Takes targetSlot (string) which names the record table slot constant.
 // Takes targetSection (*schema.ResolvedSection) which describes the slice section.
 //
@@ -191,7 +191,7 @@ func (b *treeSpecBuilder) buildRecordSliceEdgeSpec(
 // targeting the tree component.
 //
 // Takes fieldOffset (uint32) which locates the slice field in its record.
-// Takes minStride (uint32) which gives the minimum record stride for this field.
+// Takes minStride (uint32) which gives the minimum record stride of the field.
 // Takes targetSlot (string) which names the union vector slot constant.
 // Takes targetSection (*schema.ResolvedSection) which describes the slice section.
 //
@@ -202,21 +202,11 @@ func (b *treeSpecBuilder) buildUnionSliceEdgeSpec(
 	targetSlot string,
 	targetSection *schema.ResolvedSection,
 ) (ast.Expr, bool) {
-	if targetSection.ElementType == nil || targetSection.ElementType.Kind != schema.TypeNamed {
-		return nil, false
-	}
-	unionDeclaration, found := b.emitter.isUnion(targetSection.ElementType.Name)
-	if !found {
-		return nil, false
-	}
-	armStart, armCount := appendDAGUnionArms(unionDeclaration, b.anchorVertexMap, b.nodeIndex, false, &b.arms)
+	armStart, armCount := b.emitter.unionSliceArms(targetSection, b.anchorVertexMap, b.nodeIndex, false, &b.arms)
 	if armCount == 0 {
 		return nil, false
 	}
-	return dagEdgeSpecExpr(dagEdgeInput{
-		fieldOffset: fieldOffset, minStride: minStride, targetSlot: targetSlot,
-		armStart: armStart, armCount: armCount, targetVertex: -1, targetNode: -1, kindName: "DAGEdgeUnionSlice",
-	}), true
+	return unionSliceEdgeSpecExpr(fieldOffset, minStride, targetSlot, armStart, armCount), true
 }
 
 // emitTreeComponentVerifier emits a static wire.TreeSpec and delegates breadth-first
@@ -240,7 +230,7 @@ func (e *emitter) emitTreeComponentVerifier(component *schema.StronglyConnectedC
 // Takes component (*schema.StronglyConnectedComponent) which identifies the tree.
 // Takes anchor (*schema.RecordDeclaration) which anchors the tree component.
 //
-// Returns *treeSpecBuilder ready to collect edges.
+// Returns *treeSpecBuilder which is ready to collect edges.
 // Returns []*schema.RecordDeclaration which lists intermediate records in declaration
 // order.
 func (e *emitter) newTreeSpecBuilder(
@@ -374,7 +364,7 @@ func (e *emitter) sortKeyKindName(keyField *schema.FieldDeclaration) string {
 		if enumDeclaration, ok := e.isEnum(keyField.Type.Name); ok {
 			return scalarSortKeyKindName(enumDeclaration.Underlying)
 		}
-	case schema.TypeBytes, schema.TypeArray, schema.TypeSlice, schema.TypeMap:
+	case schema.TypeBytes, schema.TypeArray, schema.TypeSlice, schema.TypeMap, schema.TypeValue:
 	}
 	return ""
 }

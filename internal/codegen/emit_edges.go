@@ -62,7 +62,7 @@ func (e *emitter) fieldTargetsVertex(field *schema.FieldDeclaration, vertexIndex
 			_, ok := vertexIndexByRecord[field.Type.Element.Name]
 			return ok
 		}
-	case schema.TypeScalar, schema.TypeString, schema.TypeBytes, schema.TypeArray, schema.TypeMap:
+	case schema.TypeScalar, schema.TypeString, schema.TypeBytes, schema.TypeArray, schema.TypeMap, schema.TypeValue:
 	}
 	return false
 }
@@ -131,7 +131,7 @@ func (e *emitter) fieldReachesCyclicComponent(field *schema.FieldDeclaration, co
 		}
 	case schema.TypeSlice, schema.TypeMap:
 		return e.sectionReachesCyclicComponent(field.TargetSectionID, componentID)
-	case schema.TypeScalar, schema.TypeString, schema.TypeBytes, schema.TypeArray:
+	case schema.TypeScalar, schema.TypeString, schema.TypeBytes, schema.TypeArray, schema.TypeValue:
 	}
 	return false
 }

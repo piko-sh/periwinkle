@@ -127,6 +127,10 @@ type emitSurface struct {
 
 	// omitVerifyOnEncode leaves out encoder-side verification under Limits.
 	omitVerifyOnEncode bool
+
+	// verifyOnEncodeDefault verifies encoded frames with DefaultVerifyLimits when no
+	// explicit Limits are passed.
+	verifyOnEncodeDefault bool
 }
 
 // views reports whether the emitter writes verified views and the Open entry points.
@@ -274,6 +278,7 @@ func buildEmitSurface(options Options, emitConfig *schema.EmitConfig, decodeMode
 	}
 	var hasPartial, partial, hasEncoder, encoder, hasBuilder, builder bool
 	var hasViews, views, hasIdentity, identity, hasVerify, verify bool
+	var verifyOnEncodeDefault bool
 	if emitConfig != nil {
 		hasPartial, partial = emitConfig.HasPartial, emitConfig.Partial
 		hasEncoder, encoder = emitConfig.HasEncoder, emitConfig.Encoder
@@ -281,18 +286,25 @@ func buildEmitSurface(options Options, emitConfig *schema.EmitConfig, decodeMode
 		hasViews, views = emitConfig.HasViews, emitConfig.Views
 		hasIdentity, identity = emitConfig.HasIdentity, emitConfig.Identity
 		hasVerify, verify = emitConfig.HasVerifyOnEncode, emitConfig.VerifyOnEncode
+		verifyOnEncodeDefault = emitConfig.HasVerifyOnEncodeDefault && emitConfig.VerifyOnEncodeDefault
 	}
 	omitPartial := flag(SurfacePartialViews, options.OmitPartialViews, hasPartial, partial)
+	omitEncoder := flag(SurfaceEncoder, options.OmitEncoder, hasEncoder, encoder)
+	omitVerifyOnEncode := flag(SurfaceVerifyOnEncode, options.OmitVerifyOnEncode, hasVerify, verify)
+	if options.OmitEncoder || options.OmitVerifyOnEncode {
+		verifyOnEncodeDefault = false
+	}
 	return emitSurface{
-		omitAccessors:      resolveOmitAccessors(options, emitConfig),
-		decodeMode:         decodeMode,
-		omitPartialViews:   omitPartial,
-		omitTrustedView:    resolveTrustedOmit(options, emitConfig, omitPartial),
-		omitEncoder:        flag(SurfaceEncoder, options.OmitEncoder, hasEncoder, encoder),
-		omitBuilder:        flag(SurfaceBuilder, options.OmitBuilder, hasBuilder, builder),
-		omitViews:          flag(SurfaceViews, options.OmitViews, hasViews, views),
-		omitSaltedIdentity: flag(SurfaceSaltedIdentity, options.OmitSaltedIdentity, hasIdentity, identity),
-		omitVerifyOnEncode: flag(SurfaceVerifyOnEncode, options.OmitVerifyOnEncode, hasVerify, verify),
+		omitAccessors:         resolveOmitAccessors(options, emitConfig),
+		decodeMode:            decodeMode,
+		omitPartialViews:      omitPartial,
+		omitTrustedView:       resolveTrustedOmit(options, emitConfig, omitPartial),
+		omitEncoder:           omitEncoder,
+		omitBuilder:           flag(SurfaceBuilder, options.OmitBuilder, hasBuilder, builder),
+		omitViews:             flag(SurfaceViews, options.OmitViews, hasViews, views),
+		omitSaltedIdentity:    flag(SurfaceSaltedIdentity, options.OmitSaltedIdentity, hasIdentity, identity),
+		omitVerifyOnEncode:    omitVerifyOnEncode,
+		verifyOnEncodeDefault: verifyOnEncodeDefault,
 	}
 }
 
@@ -410,6 +422,26 @@ func checkSurfaceCompatibility(surface emitSurface, options Options, lineage boo
 	if options.EmitTests && (surface.omitEncoder || !surface.builder() || !surface.decode() || !surface.saltedIdentity()) {
 		return fmt.Errorf("%w: generated tests need the encoder, the builder, the views, the decoder and salted identity", ErrIncompatibleOptions)
 	}
+	if err := checkCompanionSurfaceCompatibility(surface, options); err != nil {
+		return err
+	}
+	if surface.verifyOnEncodeDefault && !surface.verifyOnEncode() {
+		return fmt.Errorf("%w: verify_on_encode_default requires encoder and verify_on_encode", ErrIncompatibleOptions)
+	}
+	if lineage && (surface.omitEncoder || !surface.decode() || !surface.saltedIdentity()) {
+		return fmt.Errorf("%w: a lineage needs the encoder, the views, the decoder and salted identity", ErrIncompatibleOptions)
+	}
+	return nil
+}
+
+// checkCompanionSurfaceCompatibility checks surface requirements for JSON inspection and
+// digest companion files.
+//
+// Takes surface (emitSurface) which holds the resolved surface.
+// Takes options (Options) which selects optional companion files.
+//
+// Returns error which wraps ErrIncompatibleOptions when companion requirements fail.
+func checkCompanionSurfaceCompatibility(surface emitSurface, options Options) error {
 	if options.EmitJSONInspect && !surface.views() {
 		return fmt.Errorf("%w: JSON inspection needs the views", ErrIncompatibleOptions)
 	}
@@ -418,9 +450,6 @@ func checkSurfaceCompatibility(surface emitSurface, options Options, lineage boo
 	}
 	if options.EmitDigest && surface.views() && !surface.accessor(AccessorBytes) && !options.EmitJSONInspect && !options.EmitTests {
 		return fmt.Errorf("%w: digests of views need the bytes accessors", ErrIncompatibleOptions)
-	}
-	if lineage && (surface.omitEncoder || !surface.decode() || !surface.saltedIdentity()) {
-		return fmt.Errorf("%w: a lineage needs the encoder, the views, the decoder and salted identity", ErrIncompatibleOptions)
 	}
 	return nil
 }

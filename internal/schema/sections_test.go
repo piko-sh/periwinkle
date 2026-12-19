@@ -173,3 +173,55 @@ func TestSyntheticMapNameCollisionNamesBothFields(t *testing.T) {
 	require.NotEmpty(t, diagnostics)
 	require.Equal(t, `synthetic record "_Map_A_b" for map field A.b collides with an existing declaration`, diagnostics[0].Message)
 }
+
+func TestValueSectionsFollowTheEarliestValueEpoch(t *testing.T) {
+	t.Parallel()
+	valueType := schema.TypeExpression{Kind: schema.TypeValue}
+	definition := &schema.Schema{
+		Name:    "value_test",
+		Package: "value_pwk",
+		Structs: []schema.StructDeclaration{{
+			Name:     "Pair",
+			SortedBy: "B",
+			Fields: []schema.StructField{
+				{Name: "A", Type: scalarType(schema.ScalarU32)},
+				{Name: "B", Type: scalarType(schema.ScalarU32)},
+			},
+		}},
+		Unions: []schema.UnionDeclaration{{
+			Name:     "Choice",
+			Variants: []schema.UnionVariant{{Name: "Dynamic", Tag: 1, Payload: &valueType}},
+		}},
+		Records: []schema.RecordDeclaration{{
+			Name:   "Root",
+			IsRoot: true,
+			Fields: []schema.FieldDeclaration{
+				{Name: "id", Type: scalarType(schema.ScalarU32)},
+				{Name: "pairs", Type: schema.TypeExpression{Kind: schema.TypeSlice, Element: &schema.TypeExpression{Kind: schema.TypeNamed, Name: "Pair"}}},
+				{Name: "pick", Type: schema.TypeExpression{Kind: schema.TypeNamed, Name: "Choice"}, Since: 1},
+				{Name: "data", Type: valueType, Since: 2},
+			},
+		}},
+		RootRecordIndex: -1,
+	}
+
+	require.Empty(t, resolveSchema(t, definition))
+	assert.True(t, definition.UsesValue)
+	assert.True(t, definition.UsesStrings)
+	assert.True(t, definition.UsesBlobs)
+	assert.Equal(t, uint32(1), definition.ValueIntroducedEpoch)
+	assert.Equal(t, 1, definition.Structs[0].SortedByFieldIndex)
+
+	nodes, ok := definition.SectionByID(definition.ValueNodeSectionID)
+	require.True(t, ok)
+	assert.Equal(t, "_Value", nodes.Name)
+	assert.Equal(t, schema.ValueNodeStride, nodes.Stride)
+	assert.Equal(t, uint32(1), nodes.IntroducedEpoch)
+	assert.Equal(t, definition.ValueNodeSlot, nodes.Slot)
+
+	entries, ok := definition.SectionByID(definition.ValueMapSectionID)
+	require.True(t, ok)
+	assert.Equal(t, "_ValueMapEntry", entries.Name)
+	assert.Equal(t, schema.ValueMapEntryStride, entries.Stride)
+	assert.Equal(t, definition.ValueMapSlot, entries.Slot)
+}

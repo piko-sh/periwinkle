@@ -90,3 +90,66 @@ func TestFormatKeepsEveryComment(t *testing.T) {
 	}
 	require.Equal(t, len(want)+1, bytes.Count(formatted, []byte("//")), "only the string literal adds a //:\n%s", formatted)
 }
+
+func TestFormatKeepsSortedByOnStruct(t *testing.T) {
+	t.Parallel()
+	source := []byte(`package posting_pwk
+
+schema posting
+
+@sorted_by(DocID)
+type Posting struct {
+	DocID uint32
+	Freq  uint16
+}
+
+@root
+type Index record {
+	Postings []Posting
+}
+`)
+	formatted, err := FormatContext(t.Context(), source, ParseOptions{})
+	require.NoError(t, err)
+	require.Contains(t, string(formatted), "@sorted_by(DocID)\ntype Posting struct {\n")
+}
+
+func TestFormatKeepsValueFields(t *testing.T) {
+	t.Parallel()
+	source := []byte(`package dynamic_pwk
+
+schema dynamic
+
+@root
+type Envelope record {
+	ID       uint64
+	Data     value
+	Optional ?value
+	Items    []value
+	Attrs    map[string]value
+}
+`)
+	formatted, err := FormatContext(t.Context(), source, ParseOptions{})
+	require.NoError(t, err)
+	for _, line := range []string{"Data     value\n", "Optional ?value\n", "Items    []value\n", "Attrs    map[string]value\n"} {
+		require.Contains(t, string(formatted), line)
+	}
+}
+
+func TestFormatSortsImportsWithComments(t *testing.T) {
+	t.Parallel()
+	source := []byte("package p\n\nschema main\n\n// second\nimport z \"zeta.pwk\" // zeta\nimport \"alpha.pwk\"\nimport b \"alpha.pwk\"\n\ntype R record {\n\tA z.T\n}\n")
+	formatted, err := FormatContext(t.Context(), source, ParseOptions{})
+	require.NoError(t, err)
+	require.Contains(t, string(formatted), "schema main\n\nimport \"alpha.pwk\"\nimport b \"alpha.pwk\"\n// second\nimport z \"zeta.pwk\" // zeta\n\ntype R record {\n")
+	again, err := FormatContext(t.Context(), formatted, ParseOptions{})
+	require.NoError(t, err)
+	require.Equal(t, string(formatted), string(again))
+}
+
+func TestFormatKeepsDuplicateStructAttributes(t *testing.T) {
+	t.Parallel()
+	source := []byte("package p\n\nschema main\n\n@sorted_by(A)\n@sorted_by(B)\ntype Pair struct {\n\tA uint32\n\tB uint32\n}\n")
+	formatted, err := FormatContext(t.Context(), source, ParseOptions{})
+	require.NoError(t, err)
+	require.Contains(t, string(formatted), "@sorted_by(A)\n@sorted_by(B)\ntype Pair struct {\n")
+}

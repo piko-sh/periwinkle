@@ -25,16 +25,39 @@ For example, suppose `X` and `Y` both hold `[]C` and readers check `X` first.
 Adding `[]X` to `Y` makes `Y` an owner of `X`, so readers must now check `Y`
 first. The change requires a new lineage revision.
 
+Changing `@sorted_by(Field)` breaks compatibility. On a record this yields
+`P086`, and on an inline struct it yields `P082`.
+
+You can add `value` fields in a later epoch without breaking older frames.
+The hidden `_Value` and `_ValueMapEntry` sections get section IDs after
+all epoch 0 sections, so existing section IDs do not move.
+
+### Shared records inside a recursive tree
+
+A `@shared` record cannot be part of a recursive `@tree` group (`P040`).
+Mark the group `@dag` instead. A `@tree` keeps one owner for every record,
+so a tree verifies in one pass. It needs no DAG tracking, shared reference
+maps or expanded path budgets.
+
 ## Lineages
 
 For breaking changes, put consecutive revisions in one directory as `v1_init.pwk`,
 `v2_money_retype.pwk`, `v3.pwk` and so on. Standalone validation accepts a
 consecutive range starting at a later version. A comparison against a deployed
 lineage rejects a proposed directory that drops any deployed revision. Keep
-the schema and root record names the same across revisions. Use a common package
-name or set `--pkg`. `vet`, `compatibility` and `generate` all accept `--pkg` for a
-lineage, and in Go `VetLineage` and `GenerateLineage` both take `WithPackageOverride`.
-Each revision needs a distinct compatibility identifier and fingerprint.
+the schema and root record names the same across revisions. Use a common
+package name or set `--pkg`. `vet`, `compatibility` and `generate` all accept
+`--pkg` for a lineage, and in Go `VetLineage` and `GenerateLineage` both take
+`WithPackageOverride`. Each revision needs a distinct compatibility identifier and fingerprint.
+
+A lineage can declare one root or several. With several roots, the generated
+package has dispatch, match, upcast, inspect and digest functions for each
+root. A later revision cannot drop or rename a root from an earlier revision
+(`P062`). It can add roots. When a lineage moves from one root to several,
+the generated lineage API changes its prefix from the root name to the
+schema name, for example from `EventRevision` to `TelemetryRevision`. Vet
+reports this as a warning (`P067`), because code that calls the old names
+must change.
 
 The generated package exposes revision-specific types and aliases for the latest
 revision. `Detect<Root>Revision` checks the header and applies the checksum

@@ -364,7 +364,7 @@ func (e *emitter) emitPartialFieldGetter(record *schema.RecordDeclaration, parti
 		e.emitPartialNamedGetter(record, partialView, name, field)
 	case schema.TypeSlice, schema.TypeMap:
 		e.emitPartialSliceGetter(record, partialView, name, field)
-	case schema.TypeArray:
+	case schema.TypeArray, schema.TypeValue:
 	}
 }
 

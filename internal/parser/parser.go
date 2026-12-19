@@ -39,6 +39,9 @@ const (
 	// keywordSchema identifies the schema keyword.
 	keywordSchema = "schema"
 
+	// keywordImport identifies the import keyword.
+	keywordImport = "import"
+
 	// keywordType identifies the type keyword.
 	keywordType = "type"
 
@@ -62,6 +65,9 @@ const (
 
 	// keywordByte identifies the byte keyword.
 	keywordByte = "byte"
+
+	// keywordValue identifies the built-in dynamic value keyword.
+	keywordValue = "value"
 
 	// keywordTrue identifies the true keyword.
 	keywordTrue = "true"
@@ -171,6 +177,18 @@ type declarationTrivia struct {
 	kind declarationKind
 }
 
+// importTrivia preserves comments around a single import directive for formatting.
+type importTrivia struct {
+	// inline stores the comment after the import path.
+	inline string
+
+	// leading holds preceding comments in source order.
+	leading []commentTrivia
+
+	// index selects the corresponding schema.Imports entry.
+	index int
+}
+
 // parsedFile pairs the unresolved schema with comments and source order for formatting.
 type parsedFile struct {
 	// schema stores the parsed declarations.
@@ -190,6 +208,9 @@ type parsedFile struct {
 
 	// schemaLeading holds comments before the schema directive.
 	schemaLeading []commentTrivia
+
+	// imports preserves import comment trivia for canonical formatting.
+	imports []importTrivia
 
 	// eofComments holds comments following the last declaration.
 	eofComments []commentTrivia
@@ -268,6 +289,7 @@ func (p *parser) parseFile(ctx context.Context) *parsedFile {
 		schemaInline:   "",
 		packageLeading: nil,
 		schemaLeading:  nil,
+		imports:        nil,
 		eofComments:    nil,
 		declarations:   nil,
 	}
@@ -315,6 +337,8 @@ func (p *parser) parseHeader(ctx context.Context, file *parsedFile) {
 		}
 	}
 
+	p.parseImports(ctx, file)
+
 	if p.current.kind == tokenIdentifier && p.current.literal == keywordEmit {
 		p.parseEmitBlock(ctx, file)
 	}
@@ -328,17 +352,7 @@ func (p *parser) parseDeclaration(ctx context.Context, file *parsedFile) {
 	startPosition := p.current.position
 
 	if p.current.kind != tokenAttribute && (p.current.kind != tokenIdentifier || p.current.literal != keywordType) {
-		if p.current.kind == tokenIdentifier && p.current.literal == keywordEmit {
-			if file.schema.Emit != nil {
-				p.addSyntaxError(p.current.position, "duplicate emit block")
-			} else {
-				p.addSyntaxError(p.current.position, "emit block must appear before type declarations")
-			}
-			p.skipEmitBlock(ctx)
-			return
-		}
-		p.addSyntaxError(p.current.position, fmt.Sprintf("expected declaration, got %s", describeToken(p.current)))
-		p.skipToDeclaration(ctx)
+		p.handleUnexpectedDeclarationToken(ctx, file)
 		return
 	}
 
@@ -503,7 +517,20 @@ func (p *parser) parseStructDeclaration(
 	attributes []parsedDeclarationAttribute,
 ) {
 	p.advance(ctx)
-	p.rejectDeclarationAttributes(keywordStruct, attributes)
+
+	declaration := schema.StructDeclaration{
+		Fields:              nil,
+		Pads:                nil,
+		DuplicateAttributes: nil,
+		Name:                name,
+		Comment:             joinComments(leading),
+		SortedBy:            "",
+		Position:            startPosition,
+		SortedByFieldIndex:  -1,
+		Size:                0,
+		Alignment:           0,
+	}
+	rawAttributes := p.applyStructAttributes(&declaration, attributes)
 
 	p.hoistLeading(&leading)
 	openLine, ok := p.expectToken(ctx, tokenLeftBrace)
@@ -516,15 +543,8 @@ func (p *parser) parseStructDeclaration(
 	fields, items, trailing := p.parseBlockItems(ctx, p.parseStructField)
 	closeInline := p.consumeClosingBrace(ctx)
 
-	declaration := schema.StructDeclaration{
-		Fields:    fields,
-		Pads:      nil,
-		Name:      name,
-		Comment:   joinComments(leading),
-		Position:  startPosition,
-		Size:      0,
-		Alignment: 0,
-	}
+	declaration.Fields = fields
+	declaration.Comment = joinComments(leading)
 	index := len(file.schema.Structs)
 	file.schema.Structs = append(file.schema.Structs, declaration)
 	file.declarations = append(file.declarations, declarationTrivia{
@@ -533,7 +553,7 @@ func (p *parser) parseStructDeclaration(
 		leading:       leading,
 		items:         items,
 		trailing:      trailing,
-		rawAttributes: nil,
+		rawAttributes: rawAttributes,
 		index:         index,
 		kind:          declarationStruct,
 	})
@@ -1322,8 +1342,12 @@ func Parse(filename string, source []byte) (*schema.Schema, error) {
 // Returns *schema.Schema which holds the parsed schema before layout resolution.
 // Returns error which reports invalid input, exceeded limits or cancellation.
 func ParseContext(ctx context.Context, filename string, source []byte, options ParseOptions) (*schema.Schema, error) {
-	file, err := parseInternal(ctx, filename, source, options.normalised())
+	configuration := options.normalised()
+	file, err := parseInternal(ctx, filename, source, configuration)
 	if err != nil {
+		return nil, err
+	}
+	if err := resolveSchemaImports(ctx, filename, file.schema, len(source), configuration); err != nil {
 		return nil, err
 	}
 	return file.schema, nil
@@ -1395,38 +1419,6 @@ func parseInternal(ctx context.Context, filename string, source []byte, configur
 	file.schema.MaxDiagnostics = configuration.MaxDiagnostics
 	file.schema.Limits = configuration.workLimits()
 	return file, nil
-}
-
-// newEmptySchema allocates an empty Schema with RootRecordIndex initialised to -1.
-//
-// Returns *schema.Schema which contains no declarations and has no selected root.
-func newEmptySchema() *schema.Schema {
-	return &schema.Schema{ResolutionDiagnostics: nil, Resolved: false, MaxDiagnostics: 0, Limits: schema.WorkLimits{},
-		Emit:                   nil,
-		Enums:                  nil,
-		Structs:                nil,
-		Unions:                 nil,
-		Records:                nil,
-		Sections:               nil,
-		SCCs:                   nil,
-		TopologicalVerifyOrder: nil,
-		TopologicalRecordOrder: nil,
-		CanonicalASTBytes:      nil,
-		LineageASTBytes:        nil,
-		Name:                   "",
-		Package:                "",
-		FileComment:            "",
-		Position:               schema.Position{},
-		RootRecordIndex:        -1,
-		RootRecordIndices:      nil,
-		CompatibilityID:        0,
-		Fingerprint:            [schema.FingerprintBytes]byte{},
-		RootSectionID:          0,
-		UsesStrings:            false,
-		UsesBlobs:              false,
-		Epoch0UsesStrings:      false,
-		Epoch0UsesBlobs:        false,
-	}
 }
 
 // newRecordDeclaration creates a record with unresolved indices.

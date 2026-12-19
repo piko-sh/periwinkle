@@ -28,6 +28,9 @@ import (
 )
 
 const (
+	// builtinValueTypeName is the schema keyword for the built-in dynamic value type.
+	builtinValueTypeName = "value"
+
 	// reusableScopeSize bounds the table cleared between generated types.
 	reusableScopeSize = 128
 
@@ -191,7 +194,7 @@ func hasPartialGetter(state *vetState, field *schema.FieldDeclaration) bool {
 		_, enum := state.enums[field.Type.Name]
 		_, record := state.recordNames[field.Type.Name]
 		return enum || record
-	case schema.TypeSlice, schema.TypeMap, schema.TypeArray:
+	case schema.TypeSlice, schema.TypeMap, schema.TypeArray, schema.TypeValue:
 		return false
 	}
 	return false
@@ -278,7 +281,7 @@ func checkAccessorNames(state *vetState, table *symbolTable, field *schema.Field
 			table.declare(name+"Range", field.Name, field.Position)
 		}
 		checkCollectionNames(state, table, field, name)
-	case schema.TypeScalar, schema.TypeArray:
+	case schema.TypeScalar, schema.TypeArray, schema.TypeValue:
 	}
 }
 

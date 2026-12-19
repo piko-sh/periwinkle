@@ -547,16 +547,14 @@ func readAndParseLineageRevisions(ctx context.Context,
 	discovered []discoveredRevision,
 	options lineageOptions,
 ) ([]periwinkle.LineageRevision, error) {
-	parseOptions := schemaParseOptions(options.maxBytes)
 	revisions := make([]periwinkle.LineageRevision, 0, len(discovered))
-	var totalBytes int64
+	remaining := options.maxTotalBytes
 
 	for index := range discovered {
 		if err := context.Cause(ctx); err != nil {
 			return nil, err
 		}
 		item := discovered[index]
-		remaining := options.maxTotalBytes - totalBytes
 		if remaining <= 0 {
 			return nil, fmt.Errorf("%w (%d total bytes)", errInputTooLarge, options.maxTotalBytes)
 		}
@@ -565,8 +563,9 @@ func readAndParseLineageRevisions(ctx context.Context,
 		if readErr != nil {
 			return nil, fmt.Errorf("read %s: %w", item.name, readErr)
 		}
-		totalBytes += int64(len(source))
+		remaining -= int64(len(source))
 		displayPath := filepath.Join(directory, item.name)
+		parseOptions := schemaParseOptionsWithImports(options.rootDirectory, directory, options.maxBytes, int64(len(source)), &remaining)
 		parsed, parseErr := periwinkle.ParseNamedContext(ctx, displayPath, source, parseOptions...)
 		if parseErr != nil {
 			return nil, fmt.Errorf("%w: %w", errLineageParse, parseErr)
@@ -685,16 +684,17 @@ func runGenerateLineage(ctx context.Context,
 		return classifyLineageError(err)
 	}
 	generateOptions := configuration.generateOptions(configuration.maxGeneratedTotalBytes)
-	if code := reportLineageDiagnostics(ctx, lineage, stderr, generateOptions...); code != exitSuccess {
-		return code
-	}
-
-	generated, generationErr := periwinkle.GenerateLineageContext(ctx, lineage, generateOptions...)
+	result, generationErr := periwinkle.GenerateLineageWithDiagnosticsContext(ctx, lineage, generateOptions...)
 	if generationErr != nil {
+		if vetErr, ok := errors.AsType[*periwinkle.VetError](generationErr); ok {
+			printDiagnostics(ctx, vetErr.Diagnostics, stderr)
+			return exitFailure
+		}
 		fmt.Fprintf(stderr, "periwinkle generate: %s: %v\n", directory, generationErr)
 		return configuration.classifyGenerationError(generationErr)
 	}
-	return publishGeneratedFiles(ctx, configuration, generated, stdout, stderr)
+	printDiagnostics(ctx, result.Diagnostics, stderr)
+	return publishGeneratedFiles(ctx, configuration, result.Files, stdout, stderr)
 }
 
 // runCompatibilityLineageSingle validates all lineage invariants for one directory.

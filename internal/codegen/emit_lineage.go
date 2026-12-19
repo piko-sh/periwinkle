@@ -26,7 +26,6 @@ import (
 	"go/ast"
 	"go/token"
 	"slices"
-	"strings"
 
 	"piko.sh/periwinkle/internal/schema"
 )
@@ -91,6 +90,12 @@ const (
 
 	// lineagePartialViewSymbol ends the generated lazily checked view type.
 	lineagePartialViewSymbol = "PartialView"
+
+	// lineageNewPrefix prefixes generated constructor functions.
+	lineageNewPrefix = "New"
+
+	// lineageWithLimitsSuffix ends generated limit-configured constructor functions.
+	lineageWithLimitsSuffix = "WithLimits"
 )
 
 var (
@@ -106,8 +111,11 @@ var (
 
 // lineagePlan holds validated inputs for multi-revision lineage codegen.
 type lineagePlan struct {
-	// rootName names the generated root type.
+	// rootName names the generated root type in single-root lineages.
 	rootName string
+
+	// schemaSymbol names the exported schema symbol in multi-root lineages.
+	schemaSymbol string
 
 	// packageName names the Go package.
 	packageName string
@@ -117,6 +125,9 @@ type lineagePlan struct {
 
 	// revisions lists the revisions in ascending order.
 	revisions []schema.LineageRevision
+
+	// multiRoot reports whether at least one revision declares multiple roots.
+	multiRoot bool
 }
 
 // lineageEmitter emits the <prefix>_lineage_pwk.go coordinator file.
@@ -126,8 +137,11 @@ type lineageEmitter struct {
 	// packageName names the Go package.
 	packageName string
 
-	// rootName names the generated root type.
+	// rootName names the generated root type in single-root lineages.
 	rootName string
+
+	// schemaSymbol names the exported schema symbol in multi-root lineages.
+	schemaSymbol string
 
 	// sharedPrefix qualifies helpers shared across revisions.
 	sharedPrefix string
@@ -137,6 +151,9 @@ type lineageEmitter struct {
 
 	// emitters holds one generator per revision in the same order.
 	emitters []*emitter
+
+	// multiRoot reports whether at least one revision declares multiple roots.
+	multiRoot bool
 
 	// anyHasString enables shared string helpers for the lineage.
 	anyHasString bool
@@ -167,56 +184,16 @@ func newLineageCoordinator(plan lineagePlan, revisionEmitters []*emitter, output
 		emitters:           revisionEmitters,
 		packageName:        plan.packageName,
 		rootName:           plan.rootName,
+		schemaSymbol:       plan.schemaSymbol,
 		sharedPrefix:       sharedPrefix,
 		syntax:             newSyntax(output, emitRocqDirectives),
+		multiRoot:          plan.multiRoot,
 		anyHasString:       false,
 		anyHasBlob:         false,
 		anyHasDAG:          false,
 		emitRocqDirectives: emitRocqDirectives,
 	}
 	return coordinator
-}
-
-// emitDecodeWithUpcaster decodes the latest payload or upgrades an earlier revision.
-//
-// Takes root (string) which names the root Go type.
-// Takes latestSuffix (string) which distinguishes the latest revision.
-// Takes activeSaltFunction (string) which selects the active fingerprint salt.
-func (l *lineageEmitter) emitDecodeWithUpcaster(root string, latestSuffix string, activeSaltFunction string) {
-	l.beginFunction(
-		symbolDecode+root+"WithUpcaster", nil,
-		signature(parameters(parameterBuffer(), parameterLimits(), parameter(identifier(l.upcasterType()), upcasterID.Name), parameterSalt()),
-			parameters(parameter(identifier(root)), parameter(errorID))),
-	)
-	l.begin(when(binaryExpression(upcasterID, token.EQL, nilID)))
-	l.add(giveBack(composite(identifier(root)), selector(wireID, "ErrNilUpcaster")))
-	l.end()
-	fallbackLimits := identifier(symbolFallbackLimits)
-	activeLimits := identifier(symbolActiveLimits)
-	l.add(local(token.VAR, fallbackLimits.Name, wireVerifyLimits))
-	l.add(set(activeLimits, token.DEFINE, invoke(wireResolveVerifyLimits, limitsID, unary(token.AND, fallbackLimits))))
-	l.add(local(token.VAR, headerID.Name, wireHeader))
-	l.add(set(errID, token.DEFINE, invoke(wireOpenHeaderNormalisedAndVerifyChecksumInto, bufferID, activeLimits, unary(token.AND, headerID))))
-	l.begin(when(errNotNil()))
-	l.add(giveBack(composite(identifier(root)), errID))
-	l.end()
-	l.add(set(activeSaltID, token.DEFINE, invoke(identifier(activeSaltFunction), saltID)))
-	l.begin(when(binaryExpression(
-		binaryExpression(
-			binaryExpression(lengthOf(activeSaltID), token.EQL, integer(0)), token.LAND,
-			binaryExpression(selector(headerID, symbolSchemaFingerprint), token.EQL, identifier(expectedFingerprintVariable(root+latestSuffix))),
-		),
-		token.LAND,
-		binaryExpression(selector(headerID, symbolSchemaCompatibilityID), token.EQL, identifier(expectedCompatibilityConstant(root+latestSuffix))),
-	)))
-	l.add(multiSet(expressions(viewID, openErrID), token.DEFINE, invoke(identifier(l.latestEmitter().openBodyFunctionName()), bufferID, unary(token.AND, headerID), activeLimits)))
-	l.begin(when(binaryExpression(openErrID, token.NEQ, nilID)))
-	l.add(giveBack(composite(identifier(root)), openErrID))
-	l.end()
-	l.add(giveBack(invoke(selector(viewID, symbolDecode)), nilID))
-	l.end()
-	l.add(giveBack(invoke(identifier(l.sharedSymbol("DecodeHistorical")), bufferID, unary(token.AND, headerID), activeLimits, activeSaltID, upcasterID)))
-	l.end()
 }
 
 // sharedSymbol returns a lineage-shared unexported identifier.
@@ -253,9 +230,9 @@ func (l *lineageEmitter) revisionSuffix(index int) string {
 
 // revisionType names the generated revision enum type.
 //
-// Returns string which is the root name followed by Revision.
+// Returns string which is the coordinator prefix followed by Revision.
 func (l *lineageEmitter) revisionType() string {
-	return l.rootName + lineageRevisionSymbol
+	return l.coordinatorPrefix() + lineageRevisionSymbol
 }
 
 // revisionConstant names the revision enum member with the given suffix.
@@ -274,13 +251,6 @@ func (l *lineageEmitter) unknownRevision() string {
 	return l.revisionConstant(lineageRevisionUnknown)
 }
 
-// upcasterType names the generated interface that upgrades earlier revisions.
-//
-// Returns string which names the generated interface.
-func (l *lineageEmitter) upcasterType() string {
-	return l.rootName + lineageUpcasterSymbol
-}
-
 // detectFunctionName names the exported revision detector.
 //
 // Returns string which names the generated function.
@@ -288,23 +258,13 @@ func (l *lineageEmitter) detectFunctionName() string {
 	return lineageAPIDetect + l.revisionType()
 }
 
-// stepFunctionName names the helper that upcasts one revision to the next.
-//
-// Takes fromSuffix (string) which distinguishes the source revision.
-// Takes toSuffix (string) which distinguishes the target revision.
-//
-// Returns string which names the generated helper.
-func (l *lineageEmitter) stepFunctionName(fromSuffix, toSuffix string) string {
-	return l.sharedSymbol(lineageUpcastStep + fromSuffix + lineageUpcastHop + toSuffix)
-}
-
-// revisionInternalPrefix returns "pwk<Root>V<K>_" for revision index.
+// revisionInternalPrefix returns "pwk<Coordinator>V<K>_" for revision index.
 //
 // Takes index (int) which selects the revision in ascending version order.
 //
 // Returns string which qualifies unexported helpers for this revision.
 func (l *lineageEmitter) revisionInternalPrefix(index int) string {
-	return "pwk" + l.rootName + l.revisionSuffix(index) + "_"
+	return "pwk" + l.coordinatorPrefix() + l.revisionSuffix(index) + "_"
 }
 
 // emitFile builds and formats the lineage coordinator.
@@ -313,14 +273,19 @@ func (l *lineageEmitter) revisionInternalPrefix(index int) string {
 // Returns error which reports a generation failure or an exhausted output budget.
 func (l *lineageEmitter) emitFile() ([]byte, error) {
 	l.emitVersionLock()
-	l.emitConstants()
-	l.emitVariables()
-	l.emitTypesAndMethods()
-	l.emitLatestWrappers()
-	l.emitDispatchEntryPoints()
-	if len(l.revisions) >= minimumUpcastRevisions {
-		l.emitUpcasterEntryPoints()
+	if l.multiRoot {
+		l.emitMultiRootConstants()
+		l.emitMultiRootVariables()
+	} else {
+		l.emitConstants()
+		l.emitVariables()
 	}
+	l.emitTypesAndMethods()
+	for _, target := range l.rootTargets() {
+		l.emitRootLatestWrappers(target.name)
+	}
+	l.emitDispatchEntryPoints()
+	l.emitUpcasterEntryPoints()
 	l.emitRevisionMatcher()
 	l.emitSharedHelpers()
 
@@ -374,15 +339,20 @@ func (l *lineageEmitter) emitVariables() {
 	l.end()
 }
 
-// emitTypesAndMethods emits revision enum, latest aliases, Matcher, Upcaster, and
-// helpers.
+// emitTypesAndMethods emits the revision enum, latest aliases, and the Matcher and
+// Upcaster types of every root.
 func (l *lineageEmitter) emitTypesAndMethods() {
-	root := l.rootName
-	l.emitRevisionTypeAndMethods(root)
-	l.emitLatestTypeAliases(root)
-	l.emitMatcherType(root)
-	if len(l.revisions) >= minimumUpcastRevisions {
-		l.emitUpcasterInterface(root)
+	l.emitRevisionTypeAndMethods(l.coordinatorPrefix())
+	if l.multiRoot {
+		l.emitMultiRootLatestAliases()
+	} else {
+		l.emitLatestTypeAliases(l.rootName)
+	}
+	for _, target := range l.rootTargets() {
+		l.emitRootMatcherType(target)
+		if len(target.revisionIndices) >= minimumUpcastRevisions {
+			l.emitRootUpcasterInterface(target)
+		}
 	}
 	l.emitSharedStructTypes()
 }
@@ -480,87 +450,9 @@ func (l *lineageEmitter) emitLatestTypeAliases(root string) {
 	}
 }
 
-// emitMatcherType emits <Root>Matcher for zero-copy multi-revision view dispatch.
-//
-// Takes root (string) which names the root Go type.
-func (l *lineageEmitter) emitMatcherType(root string) {
-	l.beginType(root+"Matcher", structOf(nil), false)
-	for index := range l.revisions {
-		suffix := l.revisionSuffix(index)
-		l.member(parameter(signature(parameters(parameter(identifier(root+suffix+viewSuffix), "view")), parameters(parameter(errorID))), "On"+suffix))
-	}
-	l.end()
-}
-
-// emitUpcasterInterface emits the compile-time chained <Root>Upcaster interface.
-//
-// Takes root (string) which names the root Go type.
-func (l *lineageEmitter) emitUpcasterInterface(root string) {
-	l.beginType(l.upcasterType(), interfaceOf(nil), false)
-	for index := range len(l.revisions) - 1 {
-		previousSuffix := l.revisionSuffix(index)
-		nextSuffix := l.revisionSuffix(index + 1)
-		l.member(parameter(
-			signature(parameters(parameter(identifier(root+previousSuffix), "previous")), parameters(parameter(identifier(root+nextSuffix)), parameter(errorID))),
-			lineageUpcastMethod(previousSuffix, nextSuffix),
-		))
-	}
-	l.end()
-}
-
 // emitSharedStructTypes emits shared unexported structs once for the whole lineage.
 func (l *lineageEmitter) emitSharedStructTypes() {
 	l.typeSpecification(l.sharedSymbol(symbolSectionMetadata), selector(wireID, "SectionMeta"), true)
-}
-
-// emitLatestWrappers generates convenience functions for the latest revision.
-func (l *lineageEmitter) emitLatestWrappers() {
-	root := l.rootName
-	latestSuffix := l.revisionSuffix(len(l.revisions) - 1)
-
-	if l.emitRocqDirectives {
-		l.rocqLine("inline claim=P-CODEGEN-PERF")
-		l.rocqLine("borrows root claim=P-CODEGEN-PERF")
-		l.rocqLine("ensures root == nil ==> result.1 != nil claim=P-CODEGEN-PERF")
-	}
-	l.beginFunction(
-		lineageAPIEncode+root+"WithOptions", nil,
-		signature(
-			parameters(parameterDestination(), parameter(pointerTo(identifier(root)), "root"), parameter(wireEncodeOptions, "options")),
-			parameters(parameter(byteSliceType()), parameter(errorID)),
-		),
-	)
-	l.add(local(token.VAR, encoderID.Name, identifier(root+lineageEncoderSymbol)))
-	encodeMethod := "EncodeWithOptions"
-	if !l.latestEmitter().fixedRoot() {
-		encodeMethod = "pwkEncodeOnce"
-	}
-	l.add(giveBack(invoke(selector(encoderID, encodeMethod), destinationID, rootID, optionsID)))
-	l.end()
-
-	l.beginFunction(
-		lineageAPIEncode+root, nil,
-		signature(
-			parameters(parameterDestination(), parameter(pointerTo(identifier(root)), "root"), parameter(variadic(selector(wireID, "EncodeOption")), "options")),
-			parameters(parameter(byteSliceType()), parameter(errorID)),
-		),
-	)
-	l.add(local(token.VAR, encoderID.Name, identifier(root+lineageEncoderSymbol)))
-	l.add(giveBack(spreadCall(selector(encoderID, lineageAPIEncode), destinationID, rootID, optionsID)))
-	l.end()
-
-	l.emitLatestForwardPair(
-		lineageAPIOpen+root+"Latest", lineageAPIOpen+root+latestSuffix, root,
-		parameters(parameter(identifier(root+viewSuffix)), parameter(errorID)),
-	)
-	l.emitLatestForwardPair(
-		lineageAPIOpen+root+"LatestClone", lineageAPIOpen+root+latestSuffix+symbolClone, root,
-		parameters(parameter(identifier(root+viewSuffix)), parameter(errorID)),
-	)
-	l.emitLatestForwardPair(
-		lineageAPIVerify+root+"Latest", lineageAPIVerify+root+latestSuffix, root,
-		parameters(parameter(errorID)),
-	)
 }
 
 // emitLatestForwardPair generates default and WithIdentity wrappers for the latest
@@ -581,421 +473,6 @@ func (l *lineageEmitter) emitLatestForwardPair(name, target, root string, result
 	)
 	l.add(giveBack(invoke(identifier(target+symbolWithIdentity), bufferID, limitsID, identityID)))
 	l.end()
-}
-
-// emitDispatchEntryPoints emits DetectRevision, Verify, VerifyDetailed, and Match.
-func (l *lineageEmitter) emitDispatchEntryPoints() {
-	root := l.rootName
-	activeSaltFunction := l.sharedSymbol("ActiveSalt")
-	matchRevisionFunction := l.sharedSymbol("MatchRevision")
-	fallbackLimits := identifier(symbolFallbackLimits)
-	activeLimits := identifier(symbolActiveLimits)
-
-	l.beginFunction(
-		l.detectFunctionName(), nil,
-		signature(parameters(parameterBuffer(), parameterLimits(), parameterSalt()), parameters(parameter(identifier(l.revisionType())), parameter(wireHeader), parameter(errorID))),
-	)
-	l.add(local(token.VAR, fallbackLimits.Name, wireVerifyLimits))
-	l.add(set(activeLimits, token.DEFINE, invoke(wireResolveVerifyLimits, limitsID, unary(token.AND, fallbackLimits))))
-	l.add(local(token.VAR, headerID.Name, wireHeader))
-	l.add(set(errID, token.DEFINE, invoke(wireOpenHeaderNormalisedAndVerifyChecksumInto, bufferID, activeLimits, unary(token.AND, headerID))))
-	l.begin(when(errNotNil()))
-	l.add(giveBack(identifier(l.unknownRevision()), composite(wireHeader), errID))
-	l.end()
-	l.add(set(revisionID, token.DEFINE, invoke(identifier(matchRevisionFunction), unary(token.AND, headerID), activeLimits, invoke(identifier(activeSaltFunction), saltID))))
-	l.begin(when(binaryExpression(revisionID, token.EQL, identifier(l.unknownRevision()))))
-	l.add(giveBack(identifier(l.unknownRevision()), headerID, wireErrSchemaMismatch))
-	l.end()
-	l.add(giveBack(revisionID, headerID, nilID))
-	l.end()
-
-	l.emitVerifyLineageFunctions(root, activeSaltFunction, matchRevisionFunction)
-	l.emitMatchFunction(root, activeSaltFunction, matchRevisionFunction)
-}
-
-// emitVerifyLineageFunctions emits Verify<Root>, Verify<Root>Detailed, and per-revision
-// shims.
-//
-// Takes root (string) which names the root Go type.
-// Takes activeSaltFunction (string) which selects the active fingerprint salt.
-// Takes matchRevisionFunction (string) which identifies the revision selector.
-func (l *lineageEmitter) emitVerifyLineageFunctions(root, activeSaltFunction, matchRevisionFunction string) {
-	fallbackLimits := identifier(symbolFallbackLimits)
-	activeLimits := identifier(symbolActiveLimits)
-
-	l.beginFunction(lineageAPIVerify+root, nil, signature(parameters(parameterBuffer(), parameterLimits(), parameterSalt()), parameters(parameter(errorID))))
-	l.add(local(token.VAR, fallbackLimits.Name, wireVerifyLimits))
-	l.add(set(activeLimits, token.DEFINE, invoke(wireResolveVerifyLimits, limitsID, unary(token.AND, fallbackLimits))))
-	l.add(local(token.VAR, headerID.Name, wireHeader))
-	l.add(set(errID, token.DEFINE, invoke(wireOpenHeaderNormalisedAndVerifyChecksumInto, bufferID, activeLimits, unary(token.AND, headerID))))
-	l.begin(when(errNotNil()))
-	l.add(giveBack(errID))
-	l.end()
-	l.add(set(activeSaltID, token.DEFINE, invoke(identifier(activeSaltFunction), saltID)))
-	l.add(giveBack(invoke(identifier(l.sharedSymbol("VerifyDispatched")), bufferID, unary(token.AND, headerID), activeLimits, activeSaltID, nilID)))
-	l.end()
-
-	l.beginFunction(
-		lineageAPIVerify+root+"Detailed", nil,
-		signature(parameters(parameterBuffer(), parameterLimits(), parameterSalt()), parameters(parameter(wireVerifyDiagnostic), parameter(errorID))),
-	)
-	l.add(local(token.VAR, "diagnostic", wireVerifyDiagnostic))
-	l.add(local(token.VAR, fallbackLimits.Name, wireVerifyLimits))
-	l.add(set(activeLimits, token.DEFINE, invoke(wireResolveVerifyLimits, limitsID, unary(token.AND, fallbackLimits))))
-	l.add(local(token.VAR, headerID.Name, wireHeader))
-	l.add(set(errID, token.DEFINE, invoke(wireOpenHeaderNormalisedAndVerifyChecksumInto, bufferID, activeLimits, unary(token.AND, headerID))))
-	l.begin(when(errNotNil()))
-	l.begin(when(invoke(selector(identifier("errors"), "Is"), errID, selector(wireID, "ErrChecksumMismatch"))))
-	l.add(giveBack(
-		diagnosticID,
-		invoke(
-			selector(wireID, "FailVerify"), unary(token.AND, diagnosticID), selector(wireID, "PhaseChecksum"), integer(0), integer(headerChecksumOffset), integer(0),
-			quoted("checksum validation failed"), errID,
-		),
-	))
-	l.end()
-	l.add(giveBack(
-		diagnosticID,
-		invoke(selector(wireID, "FailVerify"), unary(token.AND, diagnosticID), wirePhaseHeader, integer(0), integer(0), integer(0), quoted("header validation failed"), errID),
-	))
-	l.end()
-	l.add(set(activeSaltID, token.DEFINE, invoke(identifier(activeSaltFunction), saltID)))
-	l.add(set(
-		errID, token.ASSIGN,
-		invoke(identifier(l.sharedSymbol("VerifyDispatched")), bufferID, unary(token.AND, headerID), activeLimits, activeSaltID, unary(token.AND, diagnosticID)),
-	))
-	l.add(giveBack(diagnosticID, errID))
-	l.end()
-
-	l.emitVerifyDispatchFunctions(matchRevisionFunction)
-}
-
-// emitVerifyDispatchFunctions emits the shared revision dispatcher and the per-revision
-// verify shims it calls.
-//
-// Takes matchRevisionFunction (string) which identifies the revision selector.
-func (l *lineageEmitter) emitVerifyDispatchFunctions(matchRevisionFunction string) {
-	l.beginFunction(
-		l.sharedSymbol("VerifyDispatched"), nil,
-		signature(parameters(parameterBuffer(), parameterHeader(), parameterLimitsPointer(), parameter(byteSliceType(), activeSaltID.Name), parameterDiagnostic()), parameters(parameter(errorID))),
-	)
-	l.begin(switchOn(nil, invoke(identifier(matchRevisionFunction), headerID, limitsID, activeSaltID)))
-	for index := range l.revisions {
-		suffix := l.revisionSuffix(index)
-		l.cases(l.expression(l.revisionConstant(suffix)))
-		l.add(giveBack(invoke(identifier(l.sharedSymbol("VerifyOne"+suffix)), bufferID, headerID, limitsID, diagnosticID)))
-	}
-	l.cases()
-	l.add(giveBack(verificationFailure(
-		wirePhaseHeader, integer(0), integer(verifyHeaderCompatibilityOffset), integer(0), quoted("schema compatibility ID mismatch"),
-		wireErrSchemaMismatch,
-	)))
-	l.end()
-	l.end()
-
-	for index := range l.revisions {
-		suffix := l.revisionSuffix(index)
-		prefix := l.revisionInternalPrefix(index)
-		l.beginFunction(l.sharedSymbol("VerifyOne"+suffix), nil,
-			signature(parameters(parameterBuffer(), parameterHeader(), parameterLimitsPointer(), parameterDiagnostic()), parameters(parameter(errorID))))
-		l.add(local(token.VAR, sectionsID.Name, arrayOf(identifier(prefix+symbolSlotCount), identifier(l.sharedSymbol(symbolSectionMetadata)))))
-		l.add(giveBack(invoke(identifier(l.emitters[index].verifyBodyFunctionName()), bufferID, headerID, limitsID, unary(token.AND, sectionsID), diagnosticID)))
-		l.end()
-	}
-}
-
-// emitMatchFunction emits Match<Root> for zero-copy multi-revision view dispatch.
-//
-// Takes root (string) which names the root Go type.
-// Takes activeSaltFunction (string) which selects the active fingerprint salt.
-// Takes matchRevisionFunction (string) which identifies the revision selector.
-func (l *lineageEmitter) emitMatchFunction(root, activeSaltFunction, matchRevisionFunction string) {
-	fallbackLimits := identifier(symbolFallbackLimits)
-	activeLimits := identifier(symbolActiveLimits)
-	l.beginFunction(
-		lineageAPIMatch+root, nil,
-		signature(parameters(parameterBuffer(), parameterLimits(), parameter(identifier(root+"Matcher"), "matcher"), parameterSalt()), parameters(parameter(errorID))),
-	)
-	l.add(local(token.VAR, fallbackLimits.Name, wireVerifyLimits))
-	l.add(set(activeLimits, token.DEFINE, invoke(wireResolveVerifyLimits, limitsID, unary(token.AND, fallbackLimits))))
-	l.add(local(token.VAR, headerID.Name, wireHeader))
-	l.add(set(errID, token.DEFINE, invoke(wireOpenHeaderNormalisedAndVerifyChecksumInto, bufferID, activeLimits, unary(token.AND, headerID))))
-	l.begin(when(errNotNil()))
-	l.add(giveBack(errID))
-	l.end()
-	l.add(set(activeSaltID, token.DEFINE, invoke(identifier(activeSaltFunction), saltID)))
-	l.begin(switchOn(nil, invoke(identifier(matchRevisionFunction), unary(token.AND, headerID), activeLimits, activeSaltID)))
-	for index := range l.revisions {
-		suffix := l.revisionSuffix(index)
-		l.cases(l.expression(l.revisionConstant(suffix)))
-		l.begin(when(binaryExpression(selector(identifier("matcher"), "On"+suffix), token.EQL, nilID)))
-		l.add(giveBack(selector(wireID, "ErrUnhandledRevision")))
-		l.end()
-		l.add(multiSet(expressions(viewID, openErrID), token.DEFINE, invoke(identifier(l.emitters[index].openBodyFunctionName()), bufferID, unary(token.AND, headerID), activeLimits)))
-		l.begin(when(binaryExpression(openErrID, token.NEQ, nilID)))
-		l.add(giveBack(openErrID))
-		l.end()
-		l.add(giveBack(invoke(selector(identifier("matcher"), "On"+suffix), viewID)))
-	}
-	l.cases()
-	l.add(giveBack(wireErrSchemaMismatch))
-	l.end()
-	l.end()
-}
-
-// emitUpcasterEntryPoints generates openers and decoders that upgrade older revisions.
-func (l *lineageEmitter) emitUpcasterEntryPoints() {
-	root := l.rootName
-	latestIndex := len(l.revisions) - 1
-	latestSuffix := l.revisionSuffix(latestIndex)
-	activeSaltFunction := l.sharedSymbol("ActiveSalt")
-
-	l.emitDecodeWithUpcaster(root, latestSuffix, activeSaltFunction)
-
-	if l.emitRocqDirectives {
-		viaHelpers := append([]string{l.sharedSymbol("OpenHistorical")}, l.latestEmitter().verifyBodyColdHelpers()...)
-		exceptClause := "except=indirect"
-		if len(l.latestEmitter().verifyDAGColdHelpers()) > 0 {
-			exceptClause = "except=growth,indirect"
-		}
-		l.rocqLine("allocates 0 %s via=%s claim=P-CODEGEN-PERF", exceptClause, strings.Join(viaHelpers, ","))
-		l.rocqLine("no-narrowing claim=P-CODEGEN-PERF")
-		l.rocqLine("borrows result.0 from=buffer claim=P-CODEGEN-PERF")
-		l.rocqLine("ensures upcaster == nil ==> result.1 != nil claim=P-LINEAGE-DISPATCH")
-	}
-	l.beginFunction(
-		lineageAPIOpen+root+"WithUpcaster", nil,
-		signature(
-			parameters(parameterBuffer(), parameterLimits(), parameter(identifier(l.upcasterType()), upcasterID.Name), parameterSalt()),
-			parameters(parameter(identifier(root+viewSuffix)), parameter(errorID)),
-		),
-	)
-	l.begin(when(binaryExpression(upcasterID, token.EQL, nilID)))
-	l.add(giveBack(composite(identifier(root+viewSuffix)), selector(wireID, "ErrNilUpcaster")))
-	l.end()
-	fallbackLimits := identifier(symbolFallbackLimits)
-	activeLimits := identifier(symbolActiveLimits)
-	l.add(local(token.VAR, fallbackLimits.Name, wireVerifyLimits))
-	l.add(set(activeLimits, token.DEFINE, invoke(wireResolveVerifyLimits, limitsID, unary(token.AND, fallbackLimits))))
-	l.add(local(token.VAR, headerID.Name, wireHeader))
-	l.add(set(errID, token.DEFINE, invoke(wireOpenHeaderNormalisedAndVerifyChecksumInto, bufferID, activeLimits, unary(token.AND, headerID))))
-	l.begin(when(errNotNil()))
-	l.add(giveBack(composite(identifier(root+viewSuffix)), errID))
-	l.end()
-	l.add(set(activeSaltID, token.DEFINE, invoke(identifier(activeSaltFunction), saltID)))
-	l.begin(when(binaryExpression(
-		binaryExpression(
-			binaryExpression(lengthOf(activeSaltID), token.EQL, integer(0)), token.LAND,
-			binaryExpression(selector(headerID, symbolSchemaFingerprint), token.EQL, identifier(expectedFingerprintVariable(root+latestSuffix))),
-		),
-		token.LAND,
-		binaryExpression(selector(headerID, symbolSchemaCompatibilityID), token.EQL, identifier(expectedCompatibilityConstant(root+latestSuffix))),
-	)))
-	l.add(giveBack(invoke(identifier(l.latestEmitter().openBodyFunctionName()), bufferID, unary(token.AND, headerID), activeLimits)))
-	l.end()
-	l.add(giveBack(invoke(identifier(l.sharedSymbol("OpenHistorical")), bufferID, unary(token.AND, headerID), activeLimits, activeSaltID, upcasterID)))
-	l.end()
-
-	l.emitHistoricalUpcastHelpers(root, latestIndex, latestSuffix)
-}
-
-// emitHistoricalUpcastHelpers generates helpers for reading and promoting older
-// revisions.
-//
-// Takes root (string) which names the root Go type.
-// Takes latestIndex (int) which selects the newest revision.
-// Takes latestSuffix (string) which distinguishes the latest revision.
-func (l *lineageEmitter) emitHistoricalUpcastHelpers(root string, latestIndex int, latestSuffix string) {
-	matchRevisionFunction := l.sharedSymbol("MatchRevision")
-
-	l.directive(noInlineDirective)
-	l.beginFunction(
-		l.sharedSymbol("DecodeHistorical"), nil,
-		signature(
-			parameters(parameterBuffer(), parameterHeader(), parameterLimitsPointer(), parameter(byteSliceType(), activeSaltID.Name), parameter(identifier(l.upcasterType()), upcasterID.Name)),
-			parameters(parameter(identifier(root)), parameter(errorID)),
-		),
-	)
-	l.add(set(revisionID, token.DEFINE, invoke(identifier(matchRevisionFunction), headerID, limitsID, activeSaltID)))
-	l.add(giveBack(invoke(identifier(l.sharedSymbol("DecodeRevision")), revisionID, bufferID, headerID, limitsID, upcasterID)))
-	l.end()
-
-	l.directive(noInlineDirective)
-	l.beginFunction(
-		l.sharedSymbol("OpenHistorical"), nil,
-		signature(
-			parameters(parameterBuffer(), parameterHeader(), parameterLimitsPointer(), parameter(byteSliceType(), activeSaltID.Name), parameter(identifier(l.upcasterType()), upcasterID.Name)),
-			parameters(parameter(identifier(root+viewSuffix)), parameter(errorID)),
-		),
-	)
-	l.add(set(revisionID, token.DEFINE, invoke(identifier(matchRevisionFunction), headerID, limitsID, activeSaltID)))
-	l.begin(when(binaryExpression(revisionID, token.EQL, identifier(l.revisionConstant(latestSuffix)))))
-	l.add(giveBack(invoke(identifier(l.latestEmitter().openBodyFunctionName()), bufferID, headerID, limitsID)))
-	l.end()
-	l.add(multiSet(expressions(identifier("latest"), errID), token.DEFINE, invoke(identifier(l.sharedSymbol("DecodeRevision")), revisionID, bufferID, headerID, limitsID, upcasterID)))
-	l.begin(when(errNotNil()))
-	l.add(giveBack(composite(identifier(root+viewSuffix)), errID))
-	l.end()
-	l.begin(multiSet(
-		expressions(identifier("encoded"), errID), token.DEFINE,
-		invoke(identifier(lineageAPIEncode+root+latestSuffix+"WithOptions"), nilID, unary(token.AND, identifier("latest")), composite(wireEncodeOptions)),
-	))
-	l.element(keyed(identifier("FingerprintSalt"), activeSaltID))
-	l.element(keyed(identifier("Checksum"), binaryExpression(binaryExpression(selector(headerID, "Flags"), token.AND, selector(wireID, "FlagHasChecksum")), token.NEQ, integer(0))))
-	l.end()
-	l.begin(when(errNotNil()))
-	l.add(giveBack(composite(identifier(root+viewSuffix)), errID))
-	l.end()
-	l.begin(when(binaryExpression(lengthOf(activeSaltID), token.GTR, integer(0))))
-	l.add(giveBack(invoke(
-		identifier(lineageAPIOpen+root+latestSuffix+symbolWithIdentity), identifier("encoded"), limitsID,
-		invoke(identifier(symbolNewPrefix+root+latestSuffix+lineageIdentitySymbol), activeSaltID),
-	)))
-	l.end()
-	l.add(giveBack(invoke(identifier(lineageAPIOpen+root+latestSuffix), identifier("encoded"), limitsID)))
-	l.end()
-
-	l.emitDecodeRevisionSwitch(root, latestIndex, latestSuffix)
-	l.emitIsolatedUpcastSteps(root, latestIndex)
-}
-
-// emitDecodeRevisionSwitch dispatches each matched revision into its isolated upcast
-// chain.
-//
-// Takes root (string) which names the root Go type.
-// Takes latestIndex (int) which selects the newest revision.
-// Takes latestSuffix (string) which distinguishes the latest revision.
-func (l *lineageEmitter) emitDecodeRevisionSwitch(root string, latestIndex int, latestSuffix string) {
-	l.beginFunction(
-		l.sharedSymbol("DecodeRevision"), nil,
-		signature(
-			parameters(parameter(identifier(l.revisionType()), "revision"), parameterBuffer(), parameterHeader(), parameterLimitsPointer(), parameter(identifier(l.upcasterType()), upcasterID.Name)),
-			parameters(parameter(identifier(root)), parameter(errorID)),
-		),
-	)
-	l.begin(switchOn(nil, revisionID))
-	l.cases(l.expression(l.revisionConstant(latestSuffix)))
-	l.add(multiSet(expressions(viewID, errID), token.DEFINE, invoke(identifier(l.latestEmitter().openBodyFunctionName()), bufferID, headerID, limitsID)))
-	l.begin(when(errNotNil()))
-	l.add(giveBack(composite(identifier(root)), errID))
-	l.end()
-	l.add(giveBack(invoke(selector(viewID, symbolDecode)), nilID))
-	for index := latestIndex - 1; index >= 0; index-- {
-		suffix := l.revisionSuffix(index)
-		l.cases(l.expression(l.revisionConstant(suffix)))
-		l.add(giveBack(invoke(identifier(l.sharedSymbol("ChainFrom"+suffix)), bufferID, headerID, limitsID, upcasterID)))
-	}
-	l.cases()
-	l.add(giveBack(composite(identifier(root)), wireErrSchemaMismatch))
-	l.end()
-	l.end()
-}
-
-// emitIsolatedUpcastSteps emits lexically isolated decode and hop helpers for GC release.
-//
-// Takes root (string) which names the root Go type.
-// Takes latestIndex (int) which selects the newest revision.
-func (l *lineageEmitter) emitIsolatedUpcastSteps(root string, latestIndex int) {
-	l.emitUpcastDecodeAndSteps(root, latestIndex)
-	l.emitUpcastChains(root, latestIndex)
-}
-
-// emitUpcastDecodeAndSteps emits isolated DecodeV<K> and StepV<K>ToV<K+1> helpers.
-//
-// Takes root (string) which names the root Go type.
-// Takes latestIndex (int) which selects the newest revision.
-func (l *lineageEmitter) emitUpcastDecodeAndSteps(root string, latestIndex int) {
-	for index := range latestIndex {
-		previousSuffix := l.revisionSuffix(index)
-		nextSuffix := l.revisionSuffix(index + 1)
-		previousVersion := l.revisions[index].Version
-		nextVersion := l.revisions[index+1].Version
-
-		l.beginFunction(
-			l.sharedSymbol(symbolDecode+previousSuffix), nil,
-			signature(parameters(parameterBuffer(), parameterHeader(), parameterLimitsPointer()), parameters(parameter(identifier(root+previousSuffix)), parameter(errorID))),
-		)
-		l.add(multiSet(expressions(viewID, errID), token.DEFINE, invoke(identifier(l.emitters[index].openBodyFunctionName()), bufferID, headerID, limitsID)))
-		l.begin(when(errNotNil()))
-		l.add(giveBack(composite(identifier(root+previousSuffix)), errID))
-		l.end()
-		l.add(giveBack(invoke(selector(viewID, symbolDecode)), nilID))
-		l.end()
-
-		l.beginFunction(
-			l.stepFunctionName(previousSuffix, nextSuffix), nil,
-			signature(
-				parameters(parameter(identifier(root+previousSuffix), "previous"), parameter(identifier(l.upcasterType()), upcasterID.Name)),
-				parameters(parameter(identifier(root+nextSuffix)), parameter(errorID)),
-			),
-		)
-		l.add(multiSet(expressions(nextID, errID), token.DEFINE, invoke(selector(upcasterID, lineageUpcastMethod(previousSuffix, nextSuffix)), identifier("previous"))))
-		l.begin(when(errNotNil()))
-		l.add(giveBack(
-			composite(identifier(root+nextSuffix)),
-			invoke(selector(identifier("fmt"), "Errorf"), quoted("upcast V"+fmt.Sprint(previousVersion)+" to V"+fmt.Sprint(nextVersion)+": %w"), errID),
-		))
-		l.end()
-		l.add(giveBack(nextID, nilID))
-		l.end()
-	}
-}
-
-// emitUpcastChains emits isolated ChainFromV<K> and PromoteFromV<K> tail-chain helpers.
-//
-// Takes root (string) which names the root Go type.
-// Takes latestIndex (int) which selects the newest revision.
-func (l *lineageEmitter) emitUpcastChains(root string, latestIndex int) {
-	for index := latestIndex - 1; index >= 0; index-- {
-		startSuffix := l.revisionSuffix(index)
-		nextSuffix := l.revisionSuffix(index + 1)
-		l.beginFunction(
-			l.sharedSymbol("ChainFrom"+startSuffix), nil,
-			signature(
-				parameters(parameterBuffer(), parameterHeader(), parameterLimitsPointer(), parameter(identifier(l.upcasterType()), upcasterID.Name)),
-				parameters(parameter(identifier(root)), parameter(errorID)),
-			),
-		)
-		l.add(multiSet(expressions(identifier(lineageUpcastCurrent+startSuffix), errID), token.DEFINE, invoke(identifier(l.sharedSymbol(symbolDecode+startSuffix)), bufferID, headerID, limitsID)))
-		l.begin(when(errNotNil()))
-		l.add(giveBack(composite(identifier(root)), errID))
-		l.end()
-		if index+1 == latestIndex {
-			l.add(giveBack(invoke(identifier(l.stepFunctionName(startSuffix, nextSuffix)), identifier(lineageUpcastCurrent+startSuffix), upcasterID)))
-		} else {
-			l.add(multiSet(
-				expressions(identifier(lineageUpcastCurrent+nextSuffix), errID), token.DEFINE,
-				invoke(identifier(l.stepFunctionName(startSuffix, nextSuffix)), identifier(lineageUpcastCurrent+startSuffix), upcasterID),
-			))
-			l.begin(when(errNotNil()))
-			l.add(giveBack(composite(identifier(root)), errID))
-			l.end()
-			l.add(giveBack(invoke(identifier(l.sharedSymbol("PromoteFrom"+nextSuffix)), identifier(lineageUpcastCurrent+nextSuffix), upcasterID)))
-		}
-		l.end()
-	}
-
-	for index := latestIndex - 1; index >= 1; index-- {
-		currentSuffix := l.revisionSuffix(index)
-		nextSuffix := l.revisionSuffix(index + 1)
-		l.beginFunction(
-			l.sharedSymbol("PromoteFrom"+currentSuffix), nil,
-			signature(
-				parameters(parameter(identifier(root+currentSuffix), lineageUpcastCurrent), parameter(identifier(l.upcasterType()), upcasterID.Name)),
-				parameters(parameter(identifier(root)), parameter(errorID)),
-			),
-		)
-		if index+1 == latestIndex {
-			l.add(giveBack(invoke(identifier(l.stepFunctionName(currentSuffix, nextSuffix)), identifier(lineageUpcastCurrent), upcasterID)))
-		} else {
-			l.add(multiSet(expressions(nextID, errID), token.DEFINE, invoke(identifier(l.stepFunctionName(currentSuffix, nextSuffix)), identifier(lineageUpcastCurrent), upcasterID)))
-			l.begin(when(errNotNil()))
-			l.add(giveBack(composite(identifier(root)), errID))
-			l.end()
-			l.add(giveBack(invoke(identifier(l.sharedSymbol("PromoteFrom"+nextSuffix)), nextID, upcasterID)))
-		}
-		l.end()
-	}
 }
 
 // emitSharedHelpers emits the shared unexported helper functions once under sharedPrefix.
@@ -1121,7 +598,7 @@ func lineageFiles(ctx context.Context, plan lineagePlan, options Options) ([]Gen
 // Returns *lineageEmitter which coordinates the revision-specific generators.
 // Returns error which reports invalid input, cancellation or a generation failure.
 func emitLineageRevisionFiles(ctx context.Context, plan lineagePlan, options Options) ([]GeneratedFile, *lineageEmitter, error) {
-	sharedPrefix := "pwk" + plan.rootName + "_"
+	sharedPrefix := "pwk" + plan.coordinatorPrefix() + "_"
 	emitRocqDirectives := options.EmitRocqDirectives
 	surface, err := resolveSurface(plan.revisions[len(plan.revisions)-1].Schema, options, true)
 	if err != nil {
@@ -1146,7 +623,7 @@ func emitLineageRevisionFiles(ctx context.Context, plan lineagePlan, options Opt
 		suffix := schema.RevisionSuffix(revision.Version)
 		scope := emitScope{
 			typeSuffix:         suffix,
-			internalPrefix:     "pwk" + plan.rootName + suffix + "_",
+			internalPrefix:     "pwk" + plan.coordinatorPrefix() + suffix + "_",
 			sharedPrefix:       sharedPrefix,
 			emitSharedHelpers:  false,
 			emitRocqDirectives: emitRocqDirectives,
@@ -1249,55 +726,105 @@ func prepareLineageInputs(ctx context.Context, revisions []schema.LineageRevisio
 		return cmp.Compare(left.Version, right.Version)
 	})
 
-	rootName, err := validateSortedRevisions(ctx, sorted)
+	rootName, multiRoot, err := validateSortedRevisions(ctx, sorted)
 	if err != nil {
 		return lineagePlan{}, err
 	}
-	packageName, prefix, err := resolveOutputNames(sorted[len(sorted)-1].Schema, options)
+	latestSchema := sorted[len(sorted)-1].Schema
+	packageName, prefix, err := resolveOutputNames(latestSchema, options)
 	if err != nil {
 		return lineagePlan{}, err
 	}
 	return lineagePlan{
-		revisions:   sorted,
-		rootName:    rootName,
-		packageName: packageName,
-		prefix:      prefix,
+		revisions:    sorted,
+		rootName:     rootName,
+		schemaSymbol: schema.ExportGoName(latestSchema.Name),
+		packageName:  packageName,
+		prefix:       prefix,
+		multiRoot:    multiRoot,
 	}, nil
 }
 
 // validateSortedRevisions resolves each revision and verifies versions and root names.
 //
-// Every revision must declare exactly one root, because lineage dispatch names one root
-// per revision.
+// Single-root lineages require a matching root name across all revisions. Multi-root
+// lineages dispatch each root by (revision, header.RootSectionID) and require every root
+// of an earlier revision to remain in the latest revision.
 //
 // Takes sorted ([]schema.LineageRevision) which lists the revisions in ascending order.
 //
-// Returns string which names the common root record.
+// Returns string which names the root record of the first revision.
+// Returns bool which is true when at least one revision declares multiple roots.
 // Returns error which reports an invalid revision or a failure to resolve its schema.
-func validateSortedRevisions(ctx context.Context, sorted []schema.LineageRevision) (string, error) {
-	rootName := ""
+func validateSortedRevisions(ctx context.Context, sorted []schema.LineageRevision) (string, bool, error) {
+	multiRoot := false
+	primaryRoots := make([]*schema.RecordDeclaration, len(sorted))
 	for index := range sorted {
-		revision := sorted[index]
-		if revision.Version == 0 || revision.Schema == nil {
-			return "", fmt.Errorf("%w: revision index %d has version %d", errInvalidRevision, index, revision.Version)
-		}
-		if index > 0 && revision.Version == sorted[index-1].Version {
-			return "", fmt.Errorf("%w: duplicate version V%d", errInvalidRevision, revision.Version)
-		}
-		root, err := revisionRoot(ctx, revision)
+		root, err := validateSortedRevision(ctx, sorted, index)
 		if err != nil {
-			return "", err
+			return "", false, err
 		}
-		if roots := revision.Schema.RootRecords(); len(roots) > 1 {
-			return "", fmt.Errorf("%w: V%d declares %d root records", errInvalidRevision, revision.Version, len(roots))
-		}
-		if index == 0 {
-			rootName = root.Name
-		} else if root.Name != rootName {
-			return "", fmt.Errorf("%w: V%d root %q does not match %q", errInvalidRevision, revision.Version, root.Name, rootName)
+		primaryRoots[index] = root
+		if len(sorted[index].Schema.RootRecords()) > 1 {
+			multiRoot = true
 		}
 	}
-	return rootName, nil
+	firstRootName := primaryRoots[0].Name
+	if multiRoot {
+		if err := checkLineageRootsKept(sorted); err != nil {
+			return "", false, err
+		}
+		return firstRootName, true, nil
+	}
+	for index := 1; index < len(sorted); index++ {
+		if primaryRoots[index].Name != firstRootName {
+			return "", false, fmt.Errorf("%w: V%d root %q does not match %q", errInvalidRevision, sorted[index].Version, primaryRoots[index].Name, firstRootName)
+		}
+	}
+	return firstRootName, false, nil
+}
+
+// validateSortedRevision checks the version of one revision and resolves its primary
+// root.
+//
+// Takes sorted ([]schema.LineageRevision) which lists the revisions in ascending order.
+// Takes index (int) which selects the revision to check.
+//
+// Returns *schema.RecordDeclaration which is the primary root of the revision.
+// Returns error which reports an invalid version or a failure to resolve the schema.
+func validateSortedRevision(ctx context.Context, sorted []schema.LineageRevision, index int) (*schema.RecordDeclaration, error) {
+	revision := sorted[index]
+	if revision.Version == 0 || revision.Schema == nil {
+		return nil, fmt.Errorf("%w: revision index %d has version %d", errInvalidRevision, index, revision.Version)
+	}
+	if index > 0 && revision.Version == sorted[index-1].Version {
+		return nil, fmt.Errorf("%w: duplicate version V%d", errInvalidRevision, revision.Version)
+	}
+	return revisionRoot(ctx, revision)
+}
+
+// checkLineageRootsKept requires every root of an earlier revision to appear in the
+// latest revision.
+//
+// The lineage file only emits dispatchers for latest roots, so frames of a dropped root
+// could not be read through the lineage API.
+//
+// Takes sorted ([]schema.LineageRevision) which lists the revisions in ascending order.
+//
+// Returns error which wraps errInvalidRevision and names the first missing root.
+func checkLineageRootsKept(sorted []schema.LineageRevision) error {
+	if len(sorted) == 0 {
+		return nil
+	}
+	earlier, latest := sorted[:len(sorted)-1], sorted[len(sorted)-1]
+	for _, revision := range earlier {
+		for _, root := range revision.Schema.RootRecords() {
+			if _, found := findSchemaRootByName(latest.Schema, root.Name); !found {
+				return fmt.Errorf("%w: V%d root %q is missing from latest revision V%d", errInvalidRevision, revision.Version, root.Name, latest.Version)
+			}
+		}
+	}
+	return nil
 }
 
 // schemaHasCyclicDAG reports whether a recursive component uses @dag.

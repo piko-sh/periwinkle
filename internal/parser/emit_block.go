@@ -56,6 +56,10 @@ const (
 	// emitKeyVerifyOnEncode names the encoder verification toggle in an emit block.
 	emitKeyVerifyOnEncode = "verify_on_encode"
 
+	// emitKeyVerifyOnEncodeDefault names the default encode verification toggle in an emit
+	// block.
+	emitKeyVerifyOnEncodeDefault = "verify_on_encode_default"
+
 	// emitWordAll selects every accessor family.
 	emitWordAll = "all"
 
@@ -131,24 +135,26 @@ func (p *parser) parseEmitBlock(ctx context.Context, file *parsedFile) {
 	openInline := p.takeInlineComment(openLine)
 
 	config := &schema.EmitConfig{
-		Position:          startPosition,
-		Decode:            schema.EmitDecodeDefault,
-		Accessors:         0,
-		Encoder:           false,
-		HasEncoder:        false,
-		Builder:           false,
-		HasBuilder:        false,
-		Views:             false,
-		HasViews:          false,
-		Partial:           false,
-		HasPartial:        false,
-		Trusted:           false,
-		HasTrusted:        false,
-		HasAccessors:      false,
-		Identity:          false,
-		HasIdentity:       false,
-		VerifyOnEncode:    false,
-		HasVerifyOnEncode: false,
+		Position:                 startPosition,
+		Decode:                   schema.EmitDecodeDefault,
+		Accessors:                0,
+		Encoder:                  false,
+		HasEncoder:               false,
+		Builder:                  false,
+		HasBuilder:               false,
+		Views:                    false,
+		HasViews:                 false,
+		Partial:                  false,
+		HasPartial:               false,
+		Trusted:                  false,
+		HasTrusted:               false,
+		HasAccessors:             false,
+		Identity:                 false,
+		HasIdentity:              false,
+		VerifyOnEncode:           false,
+		HasVerifyOnEncode:        false,
+		VerifyOnEncodeDefault:    false,
+		HasVerifyOnEncodeDefault: false,
 	}
 
 	entries, items, trailing := p.parseBlockItems(ctx, func(callCtx context.Context, itemLeading *[]commentTrivia) (emitBlockItem, string, bool) {
@@ -229,6 +235,8 @@ func (p *parser) parseEmitValue(
 		return p.parseEmitBoolOption(ctx, key, keyPosition, &config.Identity, &config.HasIdentity)
 	case emitKeyVerifyOnEncode:
 		return p.parseEmitBoolOption(ctx, key, keyPosition, &config.VerifyOnEncode, &config.HasVerifyOnEncode)
+	case emitKeyVerifyOnEncodeDefault:
+		return p.parseEmitBoolOption(ctx, key, keyPosition, &config.VerifyOnEncodeDefault, &config.HasVerifyOnEncodeDefault)
 	case emitKeyDecode:
 		return p.parseEmitDecodeOption(ctx, keyPosition, config)
 	case emitKeyAccessors:

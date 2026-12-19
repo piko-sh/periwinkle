@@ -235,7 +235,7 @@ func (e *emitter) emitPlanUnionValue(
 // Returns known (bool) which is false when a record payload names no record.
 func (e *emitter) unionPlanCollects(source *schema.RecordDeclaration, variant *schema.UnionVariant, arms unionPlanArms) (collect, known bool) {
 	switch variant.PayloadKind {
-	case schema.UnionPayloadString, schema.UnionPayloadBytes:
+	case schema.UnionPayloadString, schema.UnionPayloadBytes, schema.UnionPayloadValue:
 		return arms != unionPlanDAGRootArms, true
 	case schema.UnionPayloadRecord:
 		target, ok := e.isRecord(variant.Payload.Name)
@@ -273,6 +273,8 @@ func (e *emitter) emitPlanUnionVariant(source *schema.RecordDeclaration, variant
 			),
 			nil,
 		))
+	case schema.UnionPayloadValue:
+		e.emitCollectValueCall(selector(unionValueID, valueFieldName.Name))
 	case schema.UnionPayloadRecord:
 		target, ok := e.isRecord(variant.Payload.Name)
 		if !ok {
@@ -342,6 +344,10 @@ func (e *emitter) emitPlanSliceField(record *schema.RecordDeclaration, field *sc
 		))
 		return
 	}
+	if element.Kind == schema.TypeValue {
+		e.emitPlanValueSlice(valueExpression)
+		return
+	}
 	if element.Kind != schema.TypeNamed {
 		return
 	}
@@ -350,6 +356,15 @@ func (e *emitter) emitPlanSliceField(record *schema.RecordDeclaration, field *sc
 		return
 	}
 	e.emitPlanRecordSlice(element, record, valueExpression)
+}
+
+// emitPlanValueSlice collects dynamic value elements in a []value field during pass 1.
+//
+// Takes valueExpression (string) which names the slice expression to encode.
+func (e *emitter) emitPlanValueSlice(valueExpression string) {
+	e.begin(rangeLoop(blankID, identifier("dynamicValue"), e.expression(valueExpression), blockOf()))
+	e.emitCollectValueCall(identifier("dynamicValue"))
+	e.end()
 }
 
 // emitPlanUnionSlice queues the values of a []Union field for pwkPlanVector_<S> and pass
@@ -443,7 +458,7 @@ func (e *emitter) unionVectorNeedsPlanStep(section *schema.ResolvedSection) bool
 	for index := range unionDeclaration.Variants {
 		variant := &unionDeclaration.Variants[index]
 		switch variant.PayloadKind {
-		case schema.UnionPayloadString, schema.UnionPayloadBytes:
+		case schema.UnionPayloadString, schema.UnionPayloadBytes, schema.UnionPayloadValue:
 			return true
 		case schema.UnionPayloadRecord:
 			if target, found := e.isRecord(variant.Payload.Name); found && !e.isDAGRootEdge(owner, target) {
@@ -538,7 +553,7 @@ func (e *emitter) emitOrderedMapEntries(record *schema.RecordDeclaration, source
 func unionNeedsPlanStep(unionDeclaration *schema.UnionDeclaration) bool {
 	for index := range unionDeclaration.Variants {
 		kind := unionDeclaration.Variants[index].PayloadKind
-		if kind == schema.UnionPayloadString || kind == schema.UnionPayloadBytes || kind == schema.UnionPayloadRecord {
+		if kind == schema.UnionPayloadString || kind == schema.UnionPayloadBytes || kind == schema.UnionPayloadRecord || kind == schema.UnionPayloadValue {
 			return true
 		}
 	}

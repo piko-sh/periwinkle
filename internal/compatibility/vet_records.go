@@ -162,7 +162,7 @@ func checkRecordFieldType(state *vetState, record *schema.RecordDeclaration, fie
 		if field.Type.Scalar == schema.ScalarNone {
 			state.add(schema.CodeUnknownType, field.Position, fmt.Sprintf("field %s.%s has unknown scalar type", record.Name, field.Name))
 		}
-	case schema.TypeString, schema.TypeBytes:
+	case schema.TypeString, schema.TypeBytes, schema.TypeValue:
 	case schema.TypeNamed:
 		if !state.hasUserDeclaration(field.Type.Name) {
 			state.add(
@@ -228,7 +228,7 @@ func checkSliceFieldType(state *vetState, recordName string, field *schema.Field
 		if element.Scalar == schema.ScalarNone {
 			state.add(schema.CodeUnknownType, field.Position, fmt.Sprintf("slice field %s.%s has unknown scalar element", recordName, field.Name))
 		}
-	case schema.TypeString, schema.TypeBytes:
+	case schema.TypeString, schema.TypeBytes, schema.TypeValue:
 	default:
 		state.add(schema.CodeUnknownType, field.Position, fmt.Sprintf("slice field %s.%s has unsupported element kind", recordName, field.Name))
 	}
@@ -278,7 +278,7 @@ func checkMapFieldType(state *vetState, recordName string, field *schema.FieldDe
 		if value.Scalar == schema.ScalarNone {
 			state.add(schema.CodeUnknownType, field.Position, fmt.Sprintf("map field %s.%s has unknown scalar value type", recordName, field.Name))
 		}
-	case schema.TypeString, schema.TypeBytes:
+	case schema.TypeString, schema.TypeBytes, schema.TypeValue:
 	default:
 		state.add(schema.CodeUnknownType, field.Position, fmt.Sprintf("map field %s.%s has unsupported value kind", recordName, field.Name))
 	}
@@ -386,7 +386,7 @@ func checkArrayElement(state *vetState, element *schema.TypeExpression, position
 			return
 		}
 		state.add(schema.CodeUnknownType, position, fmt.Sprintf("fixed array references unknown type %q", element.Name))
-	case schema.TypeString, schema.TypeBytes, schema.TypeSlice, schema.TypeMap:
+	case schema.TypeString, schema.TypeBytes, schema.TypeSlice, schema.TypeMap, schema.TypeValue:
 		state.add(schema.CodeInvalidArray, position, fmt.Sprintf("fixed array element type %s is not inlineable", schema.QuotedPreview(element.String())))
 	default:
 		state.add(schema.CodeInvalidArray, position, "fixed array has unsupported element type")
@@ -519,7 +519,7 @@ func checkRecordFieldDefault(state *vetState, recordName string, field *schema.F
 		}
 	case schema.TypeNamed:
 		checkNamedFieldDefault(state, recordName, field)
-	case schema.TypeString, schema.TypeBytes, schema.TypeArray, schema.TypeSlice, schema.TypeMap:
+	case schema.TypeString, schema.TypeBytes, schema.TypeArray, schema.TypeSlice, schema.TypeMap, schema.TypeValue:
 		state.add(
 			schema.CodeInvalidDefault,
 			field.Position,

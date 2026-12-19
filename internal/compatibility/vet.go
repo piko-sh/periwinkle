@@ -270,10 +270,8 @@ func (v *vetState) indexAndCheckTopLevelDeclarations() {
 func (v *vetState) registerTopLevelName(name string, position schema.Position) {
 	if !isValidIdentifier(name) {
 		v.add(schema.CodeInvalidIdentifier, position, fmt.Sprintf("invalid declaration identifier %q", name))
-	} else if isGoKeyword(name) {
-		v.add(schema.CodeNameCollision, position, fmt.Sprintf("declaration name %q is a Go keyword", name))
-	} else if isReservedDeclaration(name) {
-		v.add(schema.CodeNameCollision, position, fmt.Sprintf("declaration name %q is reserved by generated Go code", name))
+	} else if reason, reserved := reservedDeclarationReason(name); reserved {
+		v.add(schema.CodeNameCollision, position, fmt.Sprintf("declaration name %q %s", name, reason))
 	}
 	if strings.HasPrefix(name, schema.SyntheticMapRecordPrefix) ||
 		strings.HasPrefix(name, schema.SyntheticVectorSectionPrefix) {
@@ -459,7 +457,43 @@ func (v *vetState) checkOneStruct(declaration *schema.StructDeclaration) {
 			)
 		}
 	}
+	for _, attribute := range declaration.DuplicateAttributes {
+		v.add(
+			schema.CodeDuplicateAttribute,
+			declaration.Position,
+			fmt.Sprintf("duplicate attribute %q on struct %q", attribute, declaration.Name),
+		)
+	}
+	v.checkStructSortedBy(declaration)
 	v.checkStructPadding(declaration)
+}
+
+// checkStructSortedBy enforces P032 on a struct's @sorted_by(Field) annotation.
+//
+// Takes declaration (*schema.StructDeclaration) which supplies the struct declaration.
+func (v *vetState) checkStructSortedBy(declaration *schema.StructDeclaration) {
+	if declaration.SortedBy == "" {
+		return
+	}
+	targetIndex := slices.IndexFunc(declaration.Fields, func(field schema.StructField) bool {
+		return field.Name == declaration.SortedBy
+	})
+	if targetIndex < 0 {
+		v.add(
+			schema.CodeInvalidSortedBy,
+			declaration.Position,
+			fmt.Sprintf("struct %q @sorted_by(%s) references unknown field", declaration.Name, declaration.SortedBy),
+		)
+		return
+	}
+	target := &declaration.Fields[targetIndex]
+	if !isOrderableSortedByType(v, &target.Type) {
+		v.add(
+			schema.CodeInvalidSortedBy,
+			target.Position,
+			fmt.Sprintf("struct %q @sorted_by(%s) field type %s is not orderable in v1", declaration.Name, declaration.SortedBy, schema.QuotedPreview(target.Type.String())),
+		)
+	}
 }
 
 // checkStructPadding emits P050 when reordering struct fields reduces wire size.
@@ -538,7 +572,7 @@ func (v *vetState) checkStructFieldType(structName string, field *schema.StructF
 		v.checkStructNamedField(structName, field)
 	case schema.TypeArray:
 		checkArrayType(v, &field.Type, field.Position, 0)
-	case schema.TypeString, schema.TypeBytes, schema.TypeSlice, schema.TypeMap:
+	case schema.TypeString, schema.TypeBytes, schema.TypeSlice, schema.TypeMap, schema.TypeValue:
 		v.add(
 			schema.CodeInvalidStructField,
 			field.Position,
@@ -735,7 +769,7 @@ func (v *vetState) checkUnionVariantPayload(
 				fmt.Sprintf("union variant %s.%s scalar %q exceeds 4-byte inline payload limit", unionName, variant.Name, payload.Scalar.String()),
 			)
 		}
-	case schema.TypeString, schema.TypeBytes:
+	case schema.TypeString, schema.TypeBytes, schema.TypeValue:
 	case schema.TypeNamed:
 		v.checkNamedUnionPayload(unionName, variant, payload.Name, ownedTargets)
 	case schema.TypeArray, schema.TypeSlice, schema.TypeMap:
@@ -1059,4 +1093,23 @@ func optimalStructWireSize(fields []schema.StructField) uint32 {
 		return 0
 	}
 	return uint32(total)
+}
+
+// reservedDeclarationReason explains why a valid identifier cannot name a declaration.
+//
+// Takes name (string) which is a valid schema identifier.
+//
+// Returns string which completes the sentence after the quoted name.
+// Returns bool which is true when the name is reserved.
+func reservedDeclarationReason(name string) (string, bool) {
+	switch {
+	case isGoKeyword(name):
+		return "is a Go keyword", true
+	case name == builtinValueTypeName:
+		return "is the built-in dynamic value type", true
+	case isReservedDeclaration(name):
+		return "is reserved by generated Go code", true
+	default:
+		return "", false
+	}
 }

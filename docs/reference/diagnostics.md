@@ -28,7 +28,7 @@ or empty lineage as `P060`. They report any other failure that stops the check a
 | `P010` | Two records with the same `@id` |
 | `P011` | An invalid package name or identifier |
 | `P012` | A name that uses or collides with the `_Map_` or `_Vector_` prefix, or produces a Go name that starts with `pwk` |
-| `P013` | A Go keyword, or a name that collides with generated code |
+| `P013` | A Go keyword, the reserved name `value`, or a name that collides with generated code |
 | `P014` | An attribute repeated on one declaration |
 | `P015` | Text that does not follow the grammar |
 | `P016` | Text that is not valid UTF-8 |
@@ -64,18 +64,23 @@ or empty lineage as `P060`. They report any other failure that stops the check a
 | `P050` | A struct whose padding shrinks if its fields are reordered (warning) |
 | `P060` | A nil or empty lineage, a revision number of 0, or too many revisions |
 | `P061` | Repeated, unsorted or non-consecutive revisions |
-| `P062` | Revisions with different schema, package or root names |
+| `P062` | Revisions with different schema, package or root names, or a later revision that drops or renames a root |
 | `P063` | Two revisions with the same wire identity |
 | `P064` | A revision that could use `@since` instead (warning) |
 | `P065` | Go names that collide across revision files |
-| `P066` | A lineage revision with more than one root |
+| `P067` | A lineage that moves from one root to several, which renames the generated lineage API from `<Root>` to `<Schema>` prefixes (warning) |
+| `P070` | A cyclic schema import |
+| `P071` | An invalid or escaped import path, or a missing import loader |
+| `P072` | A missing imported schema file, an unknown qualified type, or a bare type name that no visible schema declares |
+| `P073` | A colliding imported name or alias, or a bare type name that two imported schemas declare at the same distance |
+| `P074` | An `emit` block inside an imported schema |
 | `P080` | A changed package or root record name |
 | `P081` | A changed compatibility identifier |
-| `P082` | A removed or changed struct layout |
+| `P082` | A removed or changed struct layout, or a changed struct `@sorted_by` key |
 | `P083` | A breaking change to an enum |
 | `P084` | A removed, added or changed union variant |
 | `P085` | A removed record or a changed section ID |
-| `P086` | A changed graph attribute or `@sorted_by` key |
+| `P086` | A changed graph attribute or record `@sorted_by` key |
 | `P087` | A deleted field |
 | `P088` | A field whose layout or meaning changed |
 | `P089` | A new field in an epoch that was already published |

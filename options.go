@@ -19,12 +19,17 @@
 package periwinkle
 
 import (
+	"fmt"
+
 	"piko.sh/periwinkle/internal/codegen"
 	"piko.sh/periwinkle/internal/parser"
 	"piko.sh/periwinkle/internal/schema"
 )
 
 const (
+	// maxGeneratorVersionBytes bounds a WithGeneratorVersion value.
+	maxGeneratorVersionBytes = 128
+
 	// DefaultMaxGeneratedFileBytes caps each generated file at 64 MiB.
 	DefaultMaxGeneratedFileBytes = codegen.DefaultMaxFileBytes
 
@@ -71,6 +76,22 @@ const (
 
 	// DefaultMaxGraphPathDepth allows up to 12 records and unions between graph vertices.
 	DefaultMaxGraphPathDepth = schema.DefaultMaxGraphPathDepth
+
+	// DefaultMaxImportDepth caps nested schema imports at 16 levels.
+	DefaultMaxImportDepth = parser.DefaultMaxImportDepth
+
+	// MaximumImportDepth caps the configured import nesting limit at 64 levels.
+	MaximumImportDepth = parser.MaximumImportDepth
+
+	// DefaultMaxImportedFiles caps distinct imported schema files at 64 per parse.
+	DefaultMaxImportedFiles = parser.DefaultMaxImportedFiles
+
+	// MaximumImportedFiles caps the configured imported file limit at 1,024 per parse.
+	MaximumImportedFiles = parser.MaximumImportedFiles
+
+	// DefaultMaxTotalSchemaBytes caps combined bytes across root and imported schemas at 16
+	// MiB.
+	DefaultMaxTotalSchemaBytes = parser.DefaultMaxTotalSchemaBytes
 )
 
 // ParseOption configures resource limits enforced by Parse, ParseNamed, and Format.
@@ -129,6 +150,55 @@ type parseConfig parser.ParseOptions
 
 // generateConfig holds the generator settings exposed through GenerateOption.
 type generateConfig codegen.Options
+
+// WithImportLoader configures the loader used to resolve schema import directives.
+//
+// Takes loader (SchemaLoader) which reads imported schema files by clean relative path.
+//
+// Returns ParseOption which applies the setting.
+func WithImportLoader(loader SchemaLoader) ParseOption {
+	return func(configuration *parseConfig) {
+		configuration.ImportLoader = loader
+	}
+}
+
+// WithMaxImportDepth limits nested schema import depth.
+//
+// Values above MaximumImportDepth are clamped to MaximumImportDepth.
+//
+// Takes limit (int) which uses DefaultMaxImportDepth when non-positive.
+//
+// Returns ParseOption which applies the setting.
+func WithMaxImportDepth(limit int) ParseOption {
+	return func(configuration *parseConfig) {
+		configuration.MaxImportDepth = limit
+	}
+}
+
+// WithMaxImportedFiles limits the total number of distinct imported schema files.
+//
+// Values above MaximumImportedFiles are clamped to MaximumImportedFiles.
+//
+// Takes limit (int) which uses DefaultMaxImportedFiles when non-positive.
+//
+// Returns ParseOption which applies the setting.
+func WithMaxImportedFiles(limit int) ParseOption {
+	return func(configuration *parseConfig) {
+		configuration.MaxImportedFiles = limit
+	}
+}
+
+// WithMaxTotalSchemaBytes limits cumulative source bytes across root and imported
+// schemas.
+//
+// Takes limit (int) which uses DefaultMaxTotalSchemaBytes when non-positive.
+//
+// Returns ParseOption which applies the setting.
+func WithMaxTotalSchemaBytes(limit int) ParseOption {
+	return func(configuration *parseConfig) {
+		configuration.MaxTotalSchemaBytes = limit
+	}
+}
 
 // WithMaxSchemaBytes limits source bytes per schema.
 //
@@ -310,6 +380,23 @@ func WithPackageOverride(packageName string) GenerateOption {
 func WithFilePrefix(prefix string) GenerateOption {
 	return func(configuration *generateConfig) {
 		configuration.FilePrefix = prefix
+	}
+}
+
+// WithGeneratorVersion overrides the version recorded in generated file headers.
+//
+// An empty version keeps automatic module version resolution. Any other value must start
+// with a digit (after an optional "v"), use only the characters 0-9, A-Z, a-z, ".", "+"
+// and "-", and be at most 128 bytes long. Otherwise generation fails with
+// ErrInvalidGeneratorVersion.
+//
+// Takes version (string) which supplies the semantic version with or without a leading
+// "v".
+//
+// Returns GenerateOption which applies the setting.
+func WithGeneratorVersion(version string) GenerateOption {
+	return func(configuration *generateConfig) {
+		configuration.GeneratorVersion = version
 	}
 }
 
@@ -548,4 +635,52 @@ func applyGenerateOptions(options []GenerateOption) codegen.Options {
 		}
 	}
 	return codegen.Options(configuration)
+}
+
+// checkGeneratorVersion rejects a non-empty WithGeneratorVersion value that is not a
+// plain semantic version.
+//
+// Takes version (string) which holds the requested version, or is empty for automatic
+// resolution.
+//
+// Returns error which wraps ErrInvalidGeneratorVersion for a rejected value.
+func checkGeneratorVersion(version string) error {
+	if version == "" {
+		return nil
+	}
+	if !validGeneratorVersion(version) {
+		return fmt.Errorf("%w: %q", ErrInvalidGeneratorVersion, version)
+	}
+	return nil
+}
+
+// validGeneratorVersion reports whether version looks like a semantic version.
+//
+// Takes version (string) which holds the candidate version.
+//
+// Returns bool which is true when version starts with a digit after an optional "v" and
+// holds only semantic version characters.
+func validGeneratorVersion(version string) bool {
+	if len(version) > maxGeneratorVersionBytes {
+		return false
+	}
+	trimmed := version
+	if trimmed != "" && trimmed[0] == 'v' {
+		trimmed = trimmed[1:]
+	}
+	if trimmed == "" || trimmed[0] < '0' || trimmed[0] > '9' {
+		return false
+	}
+	for index := range len(trimmed) {
+		character := trimmed[index]
+		switch {
+		case character >= '0' && character <= '9',
+			character >= 'A' && character <= 'Z',
+			character >= 'a' && character <= 'z',
+			character == '.', character == '+', character == '-':
+		default:
+			return false
+		}
+	}
+	return true
 }

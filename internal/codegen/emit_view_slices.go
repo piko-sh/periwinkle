@@ -35,6 +35,9 @@ const (
 
 	// symbolElementAt suffixes the field name in the indexed accessor of a slice.
 	symbolElementAt = "At"
+
+	// rocqSliceAllocatesZero annotates zero-allocation slice accessors and searches.
+	rocqSliceAllocatesZero = "allocates 0 claim=P-CODEGEN-PERF"
 )
 
 var (
@@ -74,7 +77,7 @@ func (e *emitter) emitSliceFieldGetters(
 	element := field.Type.Element
 
 	e.rocqInlineWithCallers(name + symbolLength)
-	e.rocqLine("allocates 0 claim=P-CODEGEN-PERF")
+	e.rocqLine(rocqSliceAllocatesZero)
 	if field.Since == 0 {
 		e.rocqLine("codegen boundschecks == 0 claim=P-CODEGEN-PERF")
 	}
@@ -115,11 +118,15 @@ func (e *emitter) emitSliceElementAccessors(
 		e.emitBytesSliceAccessors(name, bounds, slot, receiver, document)
 		return
 	}
+	if element.Kind == schema.TypeValue {
+		e.emitValueSliceAccessors(name, bounds, slot, receiver, document)
+		return
+	}
 
 	viewType := e.viewElementType(element)
 	if _, isRecord := e.isRecord(element.Name); element.Kind == schema.TypeNamed && isRecord && !section.IsReferenceVector {
 		e.rocqInlineWithCallers(name + symbolElementAt)
-		e.rocqLine("allocates 0 claim=P-CODEGEN-PERF")
+		e.rocqLine(rocqSliceAllocatesZero)
 	}
 	e.beginFunction(name+symbolElementAt, receiver, signature(parameters(parameterIntIndex()), parameters(parameter(e.expression(viewType)))))
 	e.emitIndexCheck(bounds.length)
@@ -131,6 +138,9 @@ func (e *emitter) emitSliceElementAccessors(
 	if element.Kind == schema.TypeNamed {
 		if targetRecord, ok := e.isRecord(element.Name); ok && targetRecord.SortedBy != "" && targetRecord.SortedByFieldIndex >= 0 {
 			e.emitSortedSliceSearchMethods(name, bounds.start, section, targetRecord, receiver, document)
+		} else if targetStruct, ok := e.isStruct(element.Name); ok && targetStruct.SortedBy != "" && targetStruct.SortedByFieldIndex >= 0 {
+			keyField := &targetStruct.Fields[targetStruct.SortedByFieldIndex]
+			e.emitScalarSortedSliceSearchMethods(name, goName(keyField.Name), e.scopedType(targetStruct.Name)+viewSuffix, &keyField.Type, receiver)
 		}
 	}
 }
@@ -253,7 +263,7 @@ func (e *emitter) emitSliceAtBody(startExpression ast.Expr, element *schema.Type
 		e.emitReadArray(element, section.Stride, selector(document, bufferID.Name), offsetID, arrayType, false)
 	case schema.TypeNamed:
 		e.emitNamedSliceAtBody(startExpression, element, section, slot, document)
-	case schema.TypeString, schema.TypeBytes, schema.TypeSlice, schema.TypeMap:
+	case schema.TypeString, schema.TypeBytes, schema.TypeSlice, schema.TypeMap, schema.TypeValue:
 	}
 }
 
@@ -388,7 +398,24 @@ func (e *emitter) emitSortedSliceSearchMethods(
 		return
 	}
 
-	keyType := e.expression(e.viewElementType(&keyField.Type))
+	e.emitScalarSortedSliceSearchMethods(name, keyName, targetView, &keyField.Type, receiver)
+}
+
+// emitScalarSortedSliceSearchMethods generates zero-allocation binary search methods for
+// a sorted slice keyed by an integer scalar or enum field.
+//
+// Takes name (string) which supplies the exported field name.
+// Takes keyName (string) which supplies the exported key getter name.
+// Takes targetView (string) which names the element view type.
+// Takes keyTypeExpression (*schema.TypeExpression) which describes the key type.
+// Takes receiver ([]*ast.Field) which declares the view receiver.
+func (e *emitter) emitScalarSortedSliceSearchMethods(
+	name, keyName, targetView string,
+	keyTypeExpression *schema.TypeExpression,
+	receiver []*ast.Field,
+) {
+	keyType := e.expression(e.viewElementType(keyTypeExpression))
+	e.rocqLine(rocqSliceAllocatesZero)
 	e.beginFunction(
 		"Find"+name, receiver,
 		signature(parameters(parameter(keyType, keyID.Name)), parameters(parameter(identifier(targetView)), parameter(boolID))),
@@ -401,8 +428,9 @@ func (e *emitter) emitSortedSliceSearchMethods(
 	e.end()
 	e.add(giveBack(composite(identifier(targetView)), falseID))
 	e.end()
+	e.rocqLine(rocqSliceAllocatesZero)
 	e.emitLowerBound(
-		"LowerBound"+name, name, receiver, parameter(e.expression(e.viewElementType(&keyField.Type)), keyID.Name),
+		"LowerBound"+name, name, receiver, parameter(e.expression(e.viewElementType(keyTypeExpression)), keyID.Name),
 		binaryExpression(invoke(selector(elementCall(name, middleID), keyName)), token.LSS, keyID),
 	)
 }

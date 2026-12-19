@@ -19,9 +19,11 @@
 package main
 
 import (
+	"bytes"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -369,4 +371,112 @@ func TestAbsoluteDirectory(t *testing.T) {
 	absolute, err := absoluteDirectory(filepath.Join("a", "..", "b"))
 	require.NoError(t, err)
 	assert.Equal(t, filepath.Join(workingDirectory, "b"), absolute)
+}
+
+func TestCLIImportsResolveAgainstImportRoot(t *testing.T) {
+	t.Parallel()
+
+	rootDirectory := filepath.Join(t.TempDir(), "schemas")
+	outputDirectory := filepath.Join(rootDirectory, "out")
+	require.NoError(t, os.MkdirAll(filepath.Join(rootDirectory, "common"), 0o750))
+	require.NoError(t, os.MkdirAll(outputDirectory, 0o750))
+	writeSchemaFile(t, filepath.Join(rootDirectory, "common", "diag.pwk"), "package common\n\nschema diag\n\nimport \"common/types.pwk\"\n\ntype Diag record {\n\tMessage string\n\tCode    Code\n}\n")
+	writeSchemaFile(t, filepath.Join(rootDirectory, "common", "types.pwk"), "package common\n\nschema types\n\ntype Code struct {\n\tValue uint32\n}\n")
+	mainFile := filepath.Join(rootDirectory, "app.pwk")
+	writeSchemaFile(t, mainFile, "package app\n\nschema app\n\nimport \"common/diag.pwk\"\n\n@root\ntype Report record {\n\tDiags []Diag\n}\n")
+
+	t.Run("vet resolves nested imports from the root", func(t *testing.T) {
+		t.Parallel()
+		var stdout, stderr bytes.Buffer
+		code := run([]string{"vet", "--root", rootDirectory, mainFile}, bytes.NewReader(nil), &stdout, &stderr)
+		assert.Equal(t, exitSuccess, code, "stderr: %s", stderr.String())
+	})
+
+	t.Run("generate emits imported declarations", func(t *testing.T) {
+		t.Parallel()
+		var stdout, stderr bytes.Buffer
+		code := run([]string{"generate", "--root", rootDirectory, "--out", outputDirectory, mainFile}, bytes.NewReader(nil), &stdout, &stderr)
+		require.Equal(t, exitSuccess, code, "stderr: %s", stderr.String())
+		generated, err := os.ReadFile(filepath.Join(outputDirectory, "app_pwk.go"))
+		require.NoError(t, err)
+		assert.Contains(t, string(generated), "type Diag struct")
+	})
+
+	t.Run("paths relative to the importing file are not found", func(t *testing.T) {
+		t.Parallel()
+		nested := filepath.Join(rootDirectory, "nested.pwk")
+		writeSchemaFile(t, filepath.Join(rootDirectory, "common", "relative.pwk"), "package common\n\nschema relative\n\nimport \"types.pwk\"\n\ntype Rel struct {\n\tC Code\n}\n")
+		writeSchemaFile(t, nested, "package app\n\nschema nested\n\nimport \"common/relative.pwk\"\n\n@root\ntype Root record {\n\tR Rel\n}\n")
+		var stdout, stderr bytes.Buffer
+		code := run([]string{"vet", "--root", rootDirectory, nested}, bytes.NewReader(nil), &stdout, &stderr)
+		assert.Equal(t, exitFailure, code)
+		assert.Contains(t, stderr.String(), "P072")
+	})
+}
+
+func TestCLIImportSizeLimits(t *testing.T) {
+	t.Parallel()
+
+	directory := t.TempDir()
+	writeSchemaFile(t, filepath.Join(directory, "big.pwk"), "package p\n\nschema big\n\n// "+strings.Repeat("x", 4096)+"\ntype Big struct {\n\tX uint32\n}\n")
+	mainFile := filepath.Join(directory, "main.pwk")
+	writeSchemaFile(t, mainFile, "package p\n\nschema main\n\nimport \"big.pwk\"\n\n@root\ntype Root record {\n\tB Big\n}\n")
+
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"vet", "--root", directory, "--max-bytes", "1024", mainFile}, bytes.NewReader(nil), &stdout, &stderr)
+	assert.Equal(t, exitFailure, code)
+	assert.Contains(t, stderr.String(), "P000")
+	assert.NotContains(t, stderr.String(), "P072")
+}
+
+func TestSafediskImportLoaderLimits(t *testing.T) {
+	t.Parallel()
+
+	directory := t.TempDir()
+	writeSchemaFile(t, filepath.Join(directory, "a.pwk"), strings.Repeat("x", 100))
+
+	t.Run("per-file limit", func(t *testing.T) {
+		t.Parallel()
+		loader := &safediskImportLoader{remaining: nil, rootDirectory: directory, importRoot: directory, maxFileBytes: 50}
+		_, err := loader.LoadSchema(t.Context(), "a.pwk")
+		require.ErrorIs(t, err, periwinkle.ErrSchemaLimit)
+		assert.Contains(t, err.Error(), "per-file limit of 50 bytes")
+	})
+
+	t.Run("parser budget", func(t *testing.T) {
+		t.Parallel()
+		loader := &safediskImportLoader{remaining: nil, rootDirectory: directory, importRoot: directory, maxFileBytes: 1000}
+		_, err := loader.LoadSchemaWithLimit(t.Context(), "a.pwk", 40)
+		require.ErrorIs(t, err, periwinkle.ErrSchemaLimit)
+		data, err := loader.LoadSchemaWithLimit(t.Context(), "a.pwk", 0)
+		require.NoError(t, err)
+		assert.Len(t, data, 100)
+	})
+
+	t.Run("remaining total budget", func(t *testing.T) {
+		t.Parallel()
+		remaining := int64(60)
+		loader := &safediskImportLoader{remaining: &remaining, rootDirectory: directory, importRoot: directory, maxFileBytes: 1000}
+		_, err := loader.LoadSchema(t.Context(), "a.pwk")
+		require.ErrorIs(t, err, periwinkle.ErrSchemaLimit)
+		assert.Contains(t, err.Error(), "remaining total input budget of 60 bytes")
+	})
+
+	t.Run("budget used up and budget charged", func(t *testing.T) {
+		t.Parallel()
+		remaining := int64(150)
+		loader := &safediskImportLoader{remaining: &remaining, rootDirectory: directory, importRoot: directory, maxFileBytes: 1000}
+		_, err := loader.LoadSchema(t.Context(), "a.pwk")
+		require.NoError(t, err)
+		assert.Equal(t, int64(50), remaining)
+		remaining = 0
+		_, err = loader.LoadSchema(t.Context(), "a.pwk")
+		require.ErrorIs(t, err, periwinkle.ErrSchemaLimit)
+		assert.Contains(t, err.Error(), "used up")
+	})
+}
+
+func writeSchemaFile(t *testing.T, path, content string) {
+	t.Helper()
+	require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
 }

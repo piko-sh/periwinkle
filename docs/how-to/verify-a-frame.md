@@ -24,9 +24,19 @@ view, err := event.OpenEvent(buffer, &limits)
 ```
 
 Check for `wire.ErrLimitExceeded` with `errors.Is` if your service reports
-limit failures separately. To enforce the same limits at the writer, pass
-`wire.WithEncodeLimits(limits)` to `event.EncodeEvent` with
-verify-on-encode support generated.
+limit failures separately. To apply the same limits when writing, pass
+`wire.WithEncodeLimits(limits)` or `event.EventEncodeOptions(limits)` to
+`event.EncodeEvent`. To set them once on a reusable encoder, call
+`encoder.SetLimits(&limits)` or `event.NewEventEncoderWithLimits(&limits)`.
+The encoder returns an error and no frame when a limit is broken.
+
+Some bytes are already trusted, such as a bundle embedded at build time or a
+frame that your program wrote itself and did not change.
+`event.OpenEventTrustedFull(buffer)` returns a full `event.EventView` for
+them. It checks the header, directory, slab tables and record references, so
+a damaged frame returns an error. It skips the checksum, UTF-8 and strict
+canonical checks. Do not pass bytes from outside your program to
+`OpenEventTrustedFull` unless `OpenEvent` has already accepted them.
 
 ## Match the reader's policy to the writer
 

@@ -89,6 +89,8 @@ func (e *emitter) emitOneRecordFieldGetter(
 		e.emitStringFieldGetters(record, field, receiver, document, isRoot)
 	case schema.TypeBytes:
 		e.emitBytesFieldGetters(record, field, receiver, document, isRoot)
+	case schema.TypeValue:
+		e.emitValueFieldGetters(record, field, receiver, document, isRoot)
 	case schema.TypeArray:
 		e.emitArrayFieldGetter(record, field, receiver, isRoot)
 	case schema.TypeNamed:
@@ -389,6 +391,7 @@ func (e *emitter) emitArrayFieldGetter(record *schema.RecordDeclaration, field *
 		Element:     field.Type.Element,
 		Key:         nil,
 		Value:       nil,
+		Qualifier:   "",
 		Name:        "",
 		Position:    schema.Position{},
 		ArrayLength: field.Type.ArrayLength,

@@ -84,7 +84,7 @@ type kind enum uint8 {
 	b = 1
 }
 
-type value struct {
+type point struct {
 	x uint32
 	y kind
 }
@@ -101,9 +101,9 @@ type entry record {
 
 @root
 type record record {
-	v value
+	v point
 	k kind = b
-	vs []value
+	vs []point
 	en []entry
 	s string
 	p payload

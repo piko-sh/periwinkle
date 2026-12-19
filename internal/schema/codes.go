@@ -182,9 +182,28 @@ const (
 	// CodeLineageSymbolCollision reports Go name collisions across lineage files.
 	CodeLineageSymbolCollision = "P065"
 
-	// CodeLineageMultipleRoots reports a lineage revision that declares more than one root
-	// record.
-	CodeLineageMultipleRoots = "P066"
+	// CodeLineageRootsAdded warns that a lineage moves from one root to several, which
+	// renames the generated lineage API.
+	CodeLineageRootsAdded = "P067"
+
+	// CodeImportCycle reports a cyclic schema import graph.
+	CodeImportCycle = "P070"
+
+	// CodeInvalidImportPath reports an invalid or escaped import path, or a missing import
+	// loader.
+	CodeInvalidImportPath = "P071"
+
+	// CodeUnresolvedImport reports a missing imported schema file, an unknown qualified type
+	// or a bare type name that no visible schema declares.
+	CodeUnresolvedImport = "P072"
+
+	// CodeImportNameCollision reports a colliding imported symbol name or alias, or a bare
+	// type name that more than one imported schema declares at the same distance.
+	CodeImportNameCollision = "P073"
+
+	// CodeImportedEmitBlock reports an emit block inside an imported schema. Only the entry
+	// schema may configure generation.
+	CodeImportedEmitBlock = "P074"
 
 	// CodeIdentityChanged reports a changed package name or root record name.
 	CodeIdentityChanged = "P080"

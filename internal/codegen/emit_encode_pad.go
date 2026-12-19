@@ -55,7 +55,7 @@ func (e *emitter) recordSupportsPadOnlyZeroing(record *schema.RecordDeclaration)
 // Returns bool which reports whether the field needs no clearing.
 func (e *emitter) fieldSupportsPadOnlyZeroing(expression *schema.TypeExpression) bool {
 	switch expression.Kind {
-	case schema.TypeScalar, schema.TypeString, schema.TypeBytes, schema.TypeSlice, schema.TypeMap:
+	case schema.TypeScalar, schema.TypeString, schema.TypeBytes, schema.TypeSlice, schema.TypeMap, schema.TypeValue:
 		return true
 	case schema.TypeNamed, schema.TypeArray:
 		return e.inlineTypeHasNoPads(expression)
@@ -122,7 +122,7 @@ func (e *emitter) vectorSupportsPadOnlyZeroing(section *schema.ResolvedSection) 
 		return false
 	}
 	switch section.ElementType.Kind {
-	case schema.TypeScalar, schema.TypeString, schema.TypeBytes:
+	case schema.TypeScalar, schema.TypeString, schema.TypeBytes, schema.TypeValue:
 		return true
 	case schema.TypeNamed, schema.TypeArray:
 		return e.inlineTypeHasNoPads(section.ElementType)

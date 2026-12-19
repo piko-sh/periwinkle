@@ -23,6 +23,11 @@ import (
 	"slices"
 )
 
+const (
+	// trustedLowByteMask keeps the low byte of the header flags before they become a byte.
+	trustedLowByteMask = 0xff
+)
+
 // TrustedRootRecord borrows the first root record without verifying the frame.
 //
 // Use bytes known to match the expected schema and root. Keep the buffer unchanged while
@@ -118,4 +123,354 @@ func trustedRootRecordScan(buffer, directory []byte, count int, sectionID uint16
 func validCompactRoot(flags byte, stride, headerSize uint64, minimumStride uint32) bool {
 	return flags&byte(FlagCompactRoot) != 0 && stride&recordStrideAlignmentMask == 0 &&
 		stride-1 < MaxWireBytesV1-headerSize && stride >= uint64(minimumStride)
+}
+
+// OpenTrustedDirectory fills in section metadata for a frame that was verified before.
+//
+// It does not check the checksum, schema identity, UTF-8, padding or the record graph. It
+// only checks what keeps reads inside buffer: the header length and TotalByteLength, the
+// directory size, that each known section lies inside buffer, that count times stride
+// does not overflow, and that the root section matches rootSectionID and has at least one
+// record of the minimum stride.
+//
+// Takes buffer ([]byte) which contains the trusted frame.
+// Takes specs ([]SectionSpec) which lists the schema's section slots in ascending ID
+// order.
+// Takes rootSectionID (uint16) which identifies the expected root section.
+// Takes sections ([]SectionMeta) which receives populated section metadata by slot.
+//
+// Returns Header which holds the parsed header fields.
+// Returns error which is ErrTruncated, ErrInvalidDirectory or ErrBoundsViolation on
+// structural failure. A TotalByteLength that differs from len(buffer) is
+// ErrBoundsViolation.
+//
+//rocq:allocates 0 claim=P-PERF-ZEROALLOC
+//rocq:nopanic claim=P-WIRE-DIR
+func OpenTrustedDirectory(buffer []byte, specs []SectionSpec, rootSectionID uint16, sections []SectionMeta) (Header, error) {
+	if len(sections) < len(specs) {
+		return Header{}, ErrBoundsViolation
+	}
+	clear(sections)
+	header, headerSize, err := parseTrustedHeader(buffer, rootSectionID)
+	if err != nil {
+		return Header{}, err
+	}
+	rootSlot := findSectionSpecSlot(specs, rootSectionID)
+	if rootSlot < 0 || specs[rootSlot].Kind != SectionKindRecordTable {
+		return Header{}, ErrInvalidDirectory
+	}
+	if header.SectionCount == 0 {
+		if err := populateTrustedCompactRoot(buffer, header, headerSize, &specs[rootSlot], &sections[rootSlot]); err != nil {
+			return Header{}, err
+		}
+		return header, nil
+	}
+	if err := scanTrustedDirectory(buffer, header.SectionCount, headerSize, specs, sections); err != nil {
+		return Header{}, err
+	}
+	if !sections[rootSlot].Present || sections[rootSlot].Count == 0 {
+		return Header{}, ErrInvalidDirectory
+	}
+	return header, nil
+}
+
+// TrustedSlabSlices slices a string or blob slab into its offset table and payload data
+// after checking bounds against buffer.
+//
+// Takes buffer ([]byte) which holds the trusted frame.
+// Takes meta (SectionMeta) which locates the slab section.
+// Takes offsets16 (bool) which selects 2-byte offsets when true and 4-byte offsets
+// otherwise. It must match the SectionFlagOffsets16 bit of meta.Flags.
+//
+// Returns offsets ([]byte) which borrows the offset table bytes.
+// Returns data ([]byte) which borrows the slab payload bytes.
+// Returns ok (bool) which is false when meta is absent or out of bounds.
+//
+//rocq:inline claim=P-PERF-INLINE
+//rocq:allocates 0 claim=P-PERF-ZEROALLOC
+//rocq:nopanic claim=P-WIRE-SLAB
+func TrustedSlabSlices(buffer []byte, meta SectionMeta, offsets16 bool) (offsets, data []byte, ok bool) {
+	start := uint64(meta.Offset)
+	end := start + uint64(meta.ByteLength)
+	if !meta.Present || end > uint64(len(buffer)) {
+		return nil, nil, false
+	}
+	step := slabEntrySize
+	if offsets16 {
+		step = slabEntrySize16
+	}
+	offsetsBytes := (uint64(meta.Count) + 1) * step
+	if offsetsBytes > uint64(meta.ByteLength) {
+		return nil, nil, false
+	}
+	split := start + offsetsBytes
+	return buffer[start:split], buffer[split:end], true
+}
+
+// parseTrustedHeader reads header fields and checks only the lengths and rootSectionID.
+//
+// Takes buffer ([]byte) which holds the trusted frame.
+// Takes rootSectionID (uint16) which identifies the expected root section.
+//
+// Returns Header which holds the decoded header fields.
+// Returns uint64 which gives the header byte length (ShortHeaderSize or HeaderSize).
+// Returns error which is ErrTruncated, ErrInvalidDirectory or ErrBoundsViolation on
+// failure.
+//
+//rocq:allocates 0 claim=P-PERF-ZEROALLOC
+//rocq:nopanic claim=P-WIRE-DIR
+func parseTrustedHeader(buffer []byte, rootSectionID uint16) (Header, uint64, error) {
+	if len(buffer) < ShortHeaderSize {
+		return Header{}, 0, ErrTruncated
+	}
+	_ = buffer[ShortHeaderSize-1]
+	flags := binary.LittleEndian.Uint16(buffer[headerFlagsOffset:])
+	headerSize := uint64(HeaderSize)
+	if flags&FlagShortHeader != 0 {
+		headerSize = ShortHeaderSize
+	} else if len(buffer) < HeaderSize {
+		return Header{}, 0, ErrTruncated
+	}
+	gotRoot := binary.LittleEndian.Uint16(buffer[headerRootSectionOffset:])
+	if gotRoot != rootSectionID {
+		return Header{}, 0, ErrInvalidDirectory
+	}
+	totalByteLength := binary.LittleEndian.Uint32(buffer[headerTotalLengthOffset:])
+	if uint64(totalByteLength) != uint64(len(buffer)) {
+		return Header{}, 0, ErrBoundsViolation
+	}
+	header := Header{
+		SchemaCompatibilityID: binary.LittleEndian.Uint64(buffer[headerCompatibilityIDOffset:]),
+		TotalByteLength:       totalByteLength,
+		PayloadCRC32C:         0,
+		FormatVersion:         binary.LittleEndian.Uint16(buffer[headerVersionOffset:]),
+		Flags:                 flags,
+		SectionCount:          binary.LittleEndian.Uint16(buffer[headerSectionCountOffset:]),
+		RootSectionID:         gotRoot,
+		SchemaFingerprint:     [fingerprintSize]byte{},
+	}
+	if headerSize == HeaderSize {
+		_ = buffer[HeaderSize-1]
+		header.PayloadCRC32C = binary.LittleEndian.Uint32(buffer[headerChecksumOffset:])
+		copy(header.SchemaFingerprint[:], buffer[headerFingerprintOffset:HeaderSize])
+	}
+	return header, headerSize, nil
+}
+
+// populateTrustedCompactRoot checks a compact root layout and fills rootMeta.
+//
+// Takes buffer ([]byte) which holds the trusted frame.
+// Takes header (Header) which supplies the frame flags.
+// Takes headerSize (uint64) which gives the header byte length.
+// Takes rootSpec (*SectionSpec) which supplies the minimum root stride.
+// Takes rootMeta (*SectionMeta) which receives the root section metadata.
+//
+// Returns error which is ErrInvalidDirectory when the compact root shape is invalid.
+//
+//rocq:allocates 0 claim=P-PERF-ZEROALLOC
+//rocq:nopanic claim=P-WIRE-DIR
+func populateTrustedCompactRoot(buffer []byte, header Header, headerSize uint64, rootSpec *SectionSpec, rootMeta *SectionMeta) error {
+	stride := uint64(len(buffer)) - headerSize
+	minimumStride := trustedSpecMinStride(rootSpec)
+	if !validCompactRoot(byte(header.Flags&trustedLowByteMask), stride, headerSize, minimumStride) || stride > MaxWireBytesV1 {
+		return ErrInvalidDirectory
+	}
+	*rootMeta = SectionMeta{
+		Offset:     uint32(headerSize), //nolint:gosec // G115: headerSize is 24 or 48
+		ByteLength: uint32(stride),
+		Count:      1,
+		Stride:     uint32(stride),
+		Present:    true,
+		Flags:      0,
+	}
+	return nil
+}
+
+// scanTrustedDirectory validates structural bounds of every directory entry and records
+// matching slots in sections.
+//
+// Takes buffer ([]byte) which holds the trusted frame.
+// Takes sectionCount (uint16) which counts explicit directory descriptors.
+// Takes headerSize (uint64) which locates the start of the directory.
+// Takes specs ([]SectionSpec) which lists known schema slots in ascending ID order.
+// Takes sections ([]SectionMeta) which receives matched slot metadata.
+//
+// Returns error which is ErrTruncated, ErrInvalidDirectory or ErrBoundsViolation on
+// failure.
+//
+//rocq:allocates 0 claim=P-PERF-ZEROALLOC
+//rocq:nopanic claim=P-WIRE-DIR
+func scanTrustedDirectory(buffer []byte, sectionCount uint16, headerSize uint64, specs []SectionSpec, sections []SectionMeta) error {
+	totalLength := uint64(len(buffer))
+	directorySize := uint64(sectionCount) * uint64(SectionDescriptorSize)
+	if directorySize > totalLength-headerSize {
+		return ErrTruncated
+	}
+	directory := buffer[headerSize : headerSize+directorySize]
+	specCursor := 0
+	specLen := len(specs)
+	for len(directory) >= SectionDescriptorSize {
+		raw := (*[SectionDescriptorSize]byte)(directory)
+		id := binary.LittleEndian.Uint16(raw[descriptorIDOffset:descriptorByteOffsetOffset])
+		var slot int
+		if specCursor < specLen && specs[specCursor].ID == id {
+			slot = specCursor
+			specCursor++
+		} else {
+			slot = matchTrustedSpecSlot(specs, id, &specCursor, specLen)
+		}
+		if slot >= 0 {
+			if err := applyTrustedDescriptorSlot(raw, totalLength, &specs[slot], &sections[slot]); err != nil {
+				return err
+			}
+		}
+		directory = directory[SectionDescriptorSize:]
+	}
+	return nil
+}
+
+// matchTrustedSpecSlot resolves non-adjacent or out-of-order directory section IDs.
+//
+// Takes specs ([]SectionSpec) which lists known schema slots in ascending ID order.
+// Takes id (uint16) which identifies the directory entry section ID.
+// Takes cursor (*int) which tracks the next expected slot in specs.
+// Takes specLen (int) which holds len(specs).
+//
+// Returns int which gives the matched slot index or -1 when id is unknown.
+//
+//rocq:allocates 0 claim=P-PERF-ZEROALLOC
+//rocq:nopanic claim=P-WIRE-DIR
+func matchTrustedSpecSlot(specs []SectionSpec, id uint16, cursor *int, specLen int) int {
+	position := *cursor
+	if position < specLen && specs[position].ID < id {
+		position++
+		for position < specLen && specs[position].ID < id {
+			position++
+		}
+		if position < specLen && specs[position].ID == id {
+			*cursor = position + 1
+			return position
+		}
+		*cursor = position
+		return -1
+	}
+	return findSectionSpecSlot(specs, id)
+}
+
+// applyTrustedDescriptorSlot checks bounds of one matched descriptor and stores its meta.
+//
+// Takes raw (*[SectionDescriptorSize]byte) which holds one encoded descriptor.
+// Takes totalLength (uint64) which holds len(buffer).
+// Takes spec (*SectionSpec) which describes the matched schema slot.
+// Takes dest (*SectionMeta) which receives the validated section metadata.
+//
+// Returns error which is ErrInvalidDirectory or ErrBoundsViolation on structural error.
+//
+//rocq:allocates 0 claim=P-PERF-ZEROALLOC
+//rocq:nopanic claim=P-WIRE-DIR
+func applyTrustedDescriptorSlot(raw *[SectionDescriptorSize]byte, totalLength uint64, spec *SectionSpec, dest *SectionMeta) error {
+	if dest.Present || raw[descriptorKindOffset] != spec.Kind {
+		return ErrInvalidDirectory
+	}
+	flags := raw[descriptorFlagsOffset]
+	offset := uint64(binary.LittleEndian.Uint32(raw[descriptorByteOffsetOffset:descriptorRecordCountOffset]))
+	count := binary.LittleEndian.Uint32(raw[descriptorRecordCountOffset:descriptorLengthOrStrideOffset])
+	lengthOrStride := binary.LittleEndian.Uint32(raw[descriptorLengthOrStrideOffset:SectionDescriptorSize])
+	stride, byteLength, err := trustedDescriptorExtent(spec, spec.Kind, flags, count, lengthOrStride)
+	if err != nil {
+		return err
+	}
+	if offset > totalLength || byteLength > totalLength-offset || byteLength > MaxWireBytesV1 {
+		return ErrBoundsViolation
+	}
+	*dest = SectionMeta{
+		Offset:     uint32(offset), //nolint:gosec // G115: originally read as uint32
+		ByteLength: uint32(byteLength),
+		Count:      count,
+		Stride:     stride,
+		Present:    true,
+		Flags:      flags,
+	}
+	return nil
+}
+
+// trustedDescriptorExtent validates the stride and byte length of one matched descriptor.
+//
+// Takes spec (*SectionSpec) which defines the expected slot shape.
+// Takes kind (uint8) which gives the section kind.
+// Takes flags (uint8) which gives the section flags.
+// Takes count (uint32) which gives the record or slab entry count.
+// Takes lengthOrStride (uint32) which holds stride for tables/vectors or length for
+// slabs.
+//
+// Returns stride (uint32) which gives the verified stride or zero for slabs.
+// Returns byteLength (uint64) which gives the verified byte extent.
+// Returns err (error) which is ErrInvalidDirectory or ErrBoundsViolation on mismatch.
+//
+//rocq:allocates 0 claim=P-PERF-ZEROALLOC
+//rocq:nopanic claim=P-WIRE-DIR
+func trustedDescriptorExtent(spec *SectionSpec, kind, flags uint8, count, lengthOrStride uint32) (stride uint32, byteLength uint64, err error) {
+	switch kind {
+	case SectionKindRecordTable:
+		minimumStride := trustedSpecMinStride(spec)
+		if lengthOrStride == 0 || lengthOrStride < minimumStride || lengthOrStride&recordStrideAlignmentMask != 0 {
+			return 0, 0, ErrInvalidDirectory
+		}
+		return lengthOrStride, uint64(count) * uint64(lengthOrStride), nil
+	case SectionKindFixedVector:
+		if lengthOrStride == 0 || lengthOrStride != spec.Stride {
+			return 0, 0, ErrInvalidDirectory
+		}
+		return lengthOrStride, uint64(count) * uint64(lengthOrStride), nil
+	case SectionKindStringSlab, SectionKindBlobSlab:
+		entryWidth := uint64(slabOffsetStep(flags&SectionFlagOffsets16 != 0)) //nolint:gosec // G115: slabOffsetStep returns 2 or 4
+		if (uint64(count)+1)*entryWidth > uint64(lengthOrStride) {
+			return 0, 0, ErrBoundsViolation
+		}
+		return 0, uint64(lengthOrStride), nil
+	default:
+		return 0, 0, ErrInvalidDirectory
+	}
+}
+
+// trustedSpecMinStride returns the epoch-0 minimum record stride for spec.
+//
+// Takes spec (*SectionSpec) which describes a record table slot.
+//
+// Returns uint32 which holds spec.Strides[0] when present or spec.Stride otherwise.
+//
+//rocq:inline claim=P-PERF-INLINE
+//rocq:allocates 0 claim=P-PERF-ZEROALLOC
+//rocq:nopanic claim=P-WIRE-DIR
+func trustedSpecMinStride(spec *SectionSpec) uint32 {
+	if len(spec.Strides) > 0 {
+		return spec.Strides[0]
+	}
+	return spec.Stride
+}
+
+// findSectionSpecSlot binary-searches sorted specs for sectionID.
+//
+// Takes specs ([]SectionSpec) which is sorted by ascending ID.
+// Takes sectionID (uint16) which identifies the section to find.
+//
+// Returns int which indexes specs or is -1 when sectionID is absent.
+//
+//rocq:inline claim=P-PERF-INLINE
+//rocq:allocates 0 claim=P-PERF-ZEROALLOC
+//rocq:nopanic claim=P-WIRE-DIR
+func findSectionSpecSlot(specs []SectionSpec, sectionID uint16) int {
+	low, high := 0, len(specs)
+	for low < high {
+		middle := low + (high-low)/2
+		if specs[middle].ID < sectionID {
+			low = middle + 1
+		} else {
+			high = middle
+		}
+	}
+	if low < len(specs) && specs[low].ID == sectionID {
+		return low
+	}
+	return -1
 }

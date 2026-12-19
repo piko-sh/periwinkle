@@ -97,6 +97,9 @@ const (
 	// tokenMinus marks a negative number.
 	tokenMinus
 
+	// tokenDot separates an import alias from an imported type name.
+	tokenDot
+
 	// tokenIllegal marks invalid input after a lexical diagnostic.
 	tokenIllegal
 )
@@ -136,6 +139,7 @@ var (
 		tokenEqual:            "'='",
 		tokenQuestion:         "'?'",
 		tokenMinus:            "'-'",
+		tokenDot:              "'.'",
 		tokenIllegal:          "illegal token",
 	}
 )
@@ -755,6 +759,8 @@ func singleCharacterToken(character byte) (tokenKind, bool) {
 		return tokenQuestion, true
 	case '-':
 		return tokenMinus, true
+	case '.':
+		return tokenDot, true
 	default:
 		return tokenIllegal, false
 	}

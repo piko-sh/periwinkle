@@ -453,12 +453,19 @@ func TestGenerateNewShadowing(t *testing.T) {
 	require.True(t, slices.ContainsFunc(compatibility.Vet(plain), func(diagnostic schema.Diagnostic) bool {
 		return diagnostic.Code == schema.CodeNameCollision
 	}), "vet reserves the name of every predeclared identifier")
-	files, err := GenerateContext(t.Context(), plain, Options{})
-	require.NoError(t, err)
-	require.Len(t, files, 1)
 	optional := parseInline(t, source+"?uint16 }\n")
-	files, err = GenerateContext(t.Context(), optional, Options{})
-	require.ErrorIs(t, err, errNameCollision)
-	require.ErrorContains(t, err, "new")
-	require.Nil(t, files)
+	for _, parsed := range []*schema.Schema{plain, optional} {
+		files, err := GenerateContext(t.Context(), parsed, Options{})
+		require.ErrorIs(t, err, errNameCollision, "generated code calls the predeclared new")
+		require.ErrorContains(t, err, "new")
+		require.Nil(t, files)
+	}
+}
+
+func TestRenderHeaderUsesResolvedVersionWithoutOutput(t *testing.T) {
+	t.Parallel()
+	tree := newSyntax(nil, false)
+	output, err := tree.render("sample", false, false)
+	require.NoError(t, err)
+	require.True(t, strings.HasPrefix(string(output), generatedNotePrefix+resolveGeneratorVersion("")+generatedNoteSuffix))
 }

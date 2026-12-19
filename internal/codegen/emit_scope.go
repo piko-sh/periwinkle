@@ -219,6 +219,9 @@ func (e *emitter) indexReachSections(reach *rootReach) {
 func (e *emitter) sectionOwner(section *schema.ResolvedSection) (int, bool) {
 	switch section.Kind {
 	case wire.SectionKindRecordTable:
+		if section.RecordIndex < 0 {
+			return -1, false
+		}
 		return section.RecordIndex, true
 	case wire.SectionKindFixedVector:
 		if record, ok := e.isRecord(section.OwnerRecord); ok {
@@ -312,6 +315,9 @@ func (e *emitter) markReachedType(reach *rootReach, expression *schema.TypeExpre
 	case schema.TypeString:
 		reach.hasStrings = true
 	case schema.TypeBytes:
+		reach.hasBlobs = true
+	case schema.TypeValue:
+		reach.hasStrings = true
 		reach.hasBlobs = true
 	case schema.TypeScalar:
 	}

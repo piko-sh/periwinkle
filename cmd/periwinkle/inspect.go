@@ -122,8 +122,14 @@ type inspectFlags struct {
 	// maxSchemaBytes limits the optional schema in bytes.
 	maxSchemaBytes int64
 
+	// maxJSONBytes limits JSON inspection output bytes when --json is enabled.
+	maxJSONBytes int
+
 	// strict enables strict wire verification.
 	strict bool
+
+	// jsonOutput emits the JSON inspection envelope instead of the text summary.
+	jsonOutput bool
 }
 
 // rawHeader retains the fields of a full or short PWK1 header for display even when the
@@ -187,7 +193,9 @@ type rawSectionDescriptor struct {
 
 // runInspect reports frame structure and applies any requested schema and strict checks.
 //
-// Success covers framing and slabs only. The command does not decode records.
+// Without --json, success covers framing and slabs only and records are not decoded. With
+// --json, the frame must also pass the structure checks, and periwinkle.InspectJSON then
+// checks every stored value before it renders the root payload.
 //
 // Takes arguments ([]string) which lists the command arguments.
 // Takes stdout (io.Writer) which receives command output.
@@ -229,6 +237,13 @@ func runInspect(ctx context.Context, arguments []string, stdout, stderr io.Write
 	if ctx.Err() != nil {
 		return exitInternal
 	}
+	if configuration.jsonOutput {
+		if verifyErr != nil {
+			printVerifyDiagnostic(stderr, diagnostic, verifyErr)
+			return exitFailure
+		}
+		return writeInspectJSON(parsedSchema, buffer, &limits, configuration.maxJSONBytes, stdout, stderr)
+	}
 	dumpHeader(stdout, buffer, header, verifyErr == nil)
 	dumpDirectory(ctx, stdout, buffer, header, schemaMap)
 	if err := context.Cause(ctx); err != nil {
@@ -241,6 +256,35 @@ func runInspect(ctx context.Context, arguments []string, stdout, stderr io.Write
 	}
 
 	fmt.Fprintln(stdout, structureOKLine)
+	return exitSuccess
+}
+
+// writeInspectJSON renders a structurally verified frame as a JSON envelope.
+//
+// Takes parsedSchema (*periwinkle.Schema) which describes the frame.
+// Takes buffer ([]byte) which holds the frame.
+// Takes limits (*wire.VerifyLimits) which selects the verification policy.
+// Takes maxJSONBytes (int) which caps the JSON output.
+// Takes stdout (io.Writer) which receives the JSON.
+// Takes stderr (io.Writer) which receives diagnostics.
+//
+// Returns int which gives the command exit status.
+func writeInspectJSON(
+	parsedSchema *periwinkle.Schema,
+	buffer []byte,
+	limits *wire.VerifyLimits,
+	maxJSONBytes int,
+	stdout, stderr io.Writer,
+) int {
+	encoded, err := periwinkle.InspectJSON(parsedSchema, buffer, limits, maxJSONBytes)
+	if err != nil {
+		fmt.Fprintf(stderr, "periwinkle inspect: %v\n", err)
+		return exitFailure
+	}
+	if _, err := fmt.Fprintf(stdout, "%s\n", encoded); err != nil {
+		fmt.Fprintf(stderr, "periwinkle inspect: write output: %v\n", err)
+		return exitInternal
+	}
 	return exitSuccess
 }
 
@@ -290,10 +334,20 @@ func parseInspectFlags(arguments []string, stderr io.Writer) (inspectFlags, stri
 	flagSet.StringVar(&configuration.schemaPath, "schema", "", "optional .pwk schema for verification")
 	flagSet.Int64Var(&configuration.maxBytes, "max-bytes", int64(wire.DefaultMaxBytes), "maximum bytes in the binary frame")
 	flagSet.Int64Var(&configuration.maxSchemaBytes, "max-schema-bytes", defaultSchemaMaxBytes, "maximum bytes in the --schema file")
+	flagSet.IntVar(&configuration.maxJSONBytes, "max-json-bytes", wire.DefaultMaxJSONBytes, "maximum bytes in --json output")
 	flagSet.BoolVar(&configuration.strict, "strict", false, "enforce strict canonical verification")
+	flagSet.BoolVar(&configuration.jsonOutput, "json", false, "emit the verified payload as JSON (requires --schema)")
 
 	if code, proceed := parseCommandFlags(flagSet, arguments); !proceed {
 		return configuration, "", code, false
+	}
+	if configuration.jsonOutput && configuration.schemaPath == "" {
+		fmt.Fprintln(stderr, "periwinkle inspect: --json requires --schema")
+		return configuration, "", exitUsage, false
+	}
+	if configuration.maxJSONBytes <= 0 {
+		fmt.Fprintln(stderr, "periwinkle inspect: --max-json-bytes must be positive")
+		return configuration, "", exitUsage, false
 	}
 	if configuration.maxBytes <= 0 || configuration.maxBytes > int64(wire.MaxWireBytesV1) {
 		fmt.Fprintf(

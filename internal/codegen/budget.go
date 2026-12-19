@@ -59,6 +59,9 @@ type packageOutput struct {
 	// methods tracks the methods declared on each generated type.
 	methods map[methodName]struct{}
 
+	// generatorVersion holds the semantic version written into each file header.
+	generatorVersion string
+
 	// perFile caps the size of each output file in bytes.
 	perFile int
 
@@ -211,11 +214,12 @@ func fitsOutput(used, extra, limit int) bool {
 // Returns *packageOutput which tracks names, cancellation and remaining bytes.
 func outputFor(ctx context.Context, options Options) *packageOutput {
 	return &packageOutput{
-		done:      ctx.Done(),
-		names:     make(map[string]token.Token),
-		methods:   make(map[methodName]struct{}),
-		perFile:   outputLimit(options.MaxFileBytes, DefaultMaxFileBytes),
-		remaining: outputLimit(options.MaxTotalBytes, DefaultMaxTotalBytes),
+		done:             ctx.Done(),
+		names:            make(map[string]token.Token),
+		methods:          make(map[methodName]struct{}),
+		generatorVersion: resolveGeneratorVersion(options.GeneratorVersion),
+		perFile:          outputLimit(options.MaxFileBytes, DefaultMaxFileBytes),
+		remaining:        outputLimit(options.MaxTotalBytes, DefaultMaxTotalBytes),
 	}
 }
 

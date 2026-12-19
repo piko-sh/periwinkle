@@ -64,11 +64,19 @@ counterparts. Non-positive limits restore the defaults, which the package export
 | `WithMaxIdentifierBytes` | 4,096 bytes |
 | `WithMaxDiagnostics` | 64 findings including any omission notice |
 | `WithMaxFormattedBytes` | 64 MiB |
+| `WithMaxImportDepth` | 16 nested imports, with a hard limit of 64 (`MaximumImportDepth`) |
+| `WithMaxImportedFiles` | 64 distinct imported files, with a hard limit of 1,024 (`MaximumImportedFiles`) |
+| `WithMaxTotalSchemaBytes` | 16 MiB across the root schema and all imported files |
 
 `WithMaxTypeDepth` counts both the nesting inside one type expression and structs
 stored inside structs. Parsing, layout, vetting, compatibility checks and fingerprints
 all use the same limit. Only the file size and token count bound a single string
 literal or comment.
+
+`WithMaxSchemaBytes` applies to each imported file as well as the entry
+schema. A loader that has a `LoadSchemaWithLimit` method gets the smaller of
+that limit and the bytes left in `WithMaxTotalSchemaBytes`. A file that is
+too large fails with an error that wraps `ErrSchemaLimit`.
 
 Raise these layout and validation budgets when a large schema needs more work.
 
@@ -115,11 +123,11 @@ shape of the whole frame.
 | Option | Default |
 | --- | --- |
 | `WithMaxSections` | 256 sections |
-| `WithMaxRecordsTotal` | 4,000,000 records and vector elements |
+| `WithMaxRecordsTotal` | 4,000,000 records, vector elements and dynamic `value` nodes and map entries |
 | `WithMaxStrings` | 1,000,000 strings |
 | `WithMaxBlobs` | 1,000,000 blobs |
 | `WithMaxRecordStride` | 65,536 bytes per record |
-| `WithMaxDepth` | 256 nodes on the longest tree or DAG path |
+| `WithMaxDepth` | 256 nodes on the longest tree, DAG or dynamic `value` path |
 | `WithMaxDAGNodes` | 65,536 nodes in each DAG |
 | `WithMaxDAGExpandedPaths` | 1,000,000 expanded paths from each DAG node |
 

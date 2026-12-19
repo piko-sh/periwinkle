@@ -98,6 +98,17 @@ var (
 
 	// ErrJSONDepthExceeded wraps ErrLimitExceeded for JSON deeper than MaxJSONDepth.
 	ErrJSONDepthExceeded = fmt.Errorf("%w: JSON nesting deeper than MaxJSONDepth", ErrLimitExceeded)
+
+	// errValueStringNotCollected wraps ErrInvalidValue for a dynamic string or map key that
+	// CollectValue did not intern before ValueWriter wrote it.
+	errValueStringNotCollected = fmt.Errorf("%w: dynamic value string was not collected", ErrInvalidValue)
+
+	// errJSONSlabReference wraps ErrBoundsViolation for a string or blob reference past the
+	// end of its slab.
+	errJSONSlabReference = fmt.Errorf("%w: string or blob reference outside its slab", ErrBoundsViolation)
+
+	// errJSONUnionTag wraps ErrInvalidValue for a union tag that the schema does not define.
+	errJSONUnionTag = fmt.Errorf("%w: unknown union tag", ErrInvalidValue)
 )
 
 // String returns the human-readable name of the verification phase.

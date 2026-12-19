@@ -122,6 +122,10 @@ func (c *buildArenaCollector) visit(expression *schema.TypeExpression, nullable 
 		}
 	case schema.TypeBytes:
 		c.add("byte", "Byte", false, true)
+	case schema.TypeValue:
+		if expression.Optional {
+			c.add("wire.Value", "DynamicValue", true, false)
+		}
 	case schema.TypeArray:
 		if expression.Optional {
 			arrayType, _, _, _ := e.dtoTypeForArray(expression)
@@ -230,6 +234,8 @@ func (e *emitter) buildElementName(expression *schema.TypeExpression) string {
 		return "String"
 	case schema.TypeBytes:
 		return "ByteSlice"
+	case schema.TypeValue:
+		return "DynamicValue"
 	case schema.TypeArray:
 		return e.buildElementName(expression.Element) + "Array"
 	case schema.TypeSlice:
@@ -326,6 +332,31 @@ func (e *emitter) emitBuilder() {
 	for _, arena := range arenas {
 		e.add(evaluate(invoke(e.expression("b.arena" + arena.name + ".Reset"))))
 	}
+	e.end()
+
+	if e.scope.surface.verifyOnEncode() {
+		e.emitBuilderLimits(builderName, receiver)
+	}
+}
+
+// emitBuilderLimits emits SetLimits and New<Root>BuilderWithLimits on a generated
+// builder.
+//
+// Takes builderName (string) which names the generated builder struct.
+// Takes receiver ([]*ast.Field) which declares the builder receiver.
+func (e *emitter) emitBuilderLimits(builderName string, receiver []*ast.Field) {
+	e.beginFunction("SetLimits", receiver, signature(parameters(parameterLimits()), nil))
+	e.add(evaluate(invoke(e.expression("b.encoder.SetLimits"), limitsID)))
+	e.end()
+
+	builderVar := identifier("builder")
+	e.beginFunction(
+		"New"+builderName+"WithLimits", nil,
+		signature(parameters(parameterLimits()), parameters(parameter(pointerTo(identifier(builderName))))),
+	)
+	e.add(set(builderVar, token.DEFINE, unary(token.AND, composite(identifier(builderName)))))
+	e.add(evaluate(invoke(selector(builderVar, "SetLimits"), limitsID)))
+	e.add(giveBack(builderVar))
 	e.end()
 }
 

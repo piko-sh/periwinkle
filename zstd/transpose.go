@@ -363,6 +363,7 @@ func transposeFour(output, input []byte, columns int) {
 //
 // Returns eight uint64 column words holding the transposed byte matrix.
 //
+//nolint:revive // 8x8 word-matrix transpose takes and returns eight 64-bit row words
 //rocq:allocates 0 claim=P-ZSTD-SIMD
 //rocq:nopanic claim=P-ZSTD-SIMD
 //rocq:ensures result.0 == (a&255)|((b&255)<<8)|((c&255)<<16)|((d&255)<<24)|((e&255)<<32)|((f&255)<<40)|((g&255)<<48)|((h&255)<<56) claim=P-ZSTD-SIMD
@@ -374,7 +375,6 @@ func transposeFour(output, input []byte, columns int) {
 //rocq:ensures result.6 == ((a>>48)&255)|(((b>>48)&255)<<8)|(((c>>48)&255)<<16)|(((d>>48)&255)<<24)|(((e>>48)&255)<<32)|(((f>>48)&255)<<40)|(((g>>48)&255)<<48)|(((h>>48)&255)<<56) claim=P-ZSTD-SIMD
 //rocq:ensures result.7 == ((a>>56)&255)|(((b>>56)&255)<<8)|(((c>>56)&255)<<16)|(((d>>56)&255)<<24)|(((e>>56)&255)<<32)|(((f>>56)&255)<<40)|(((g>>56)&255)<<48)|(((h>>56)&255)<<56) claim=P-ZSTD-SIMD
 //rocq:proof rocq/proofs/transpose8x8Words.v#transpose8x8Words_contract
-//nolint:revive // 8x8 word-matrix transpose takes and returns eight 64-bit row words
 func transpose8x8Words(a, b, c, d, e, f, g, h uint64) (uint64, uint64, uint64, uint64, uint64, uint64, uint64, uint64) {
 	r0, r1 := swapGroups(a, b, byteShift, byteMask)
 	r2, r3 := swapGroups(c, d, byteShift, byteMask)

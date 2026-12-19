@@ -72,6 +72,10 @@ type Lineage struct {
 	// packageName stores the package name from the latest revision.
 	packageName string
 
+	// inspect shares one lazy JSON inspection cache per revision schema across the handles
+	// returned by Latest and Revisions.
+	inspect map[*schema.Schema]*schemaInspectState
+
 	// revisions holds the immutable schemas in ascending version order.
 	revisions []schema.LineageRevision
 
@@ -103,6 +107,7 @@ func NewLineage(revisions []LineageRevision, options ...LineageOption) (*Lineage
 	}
 
 	ordered := make([]schema.LineageRevision, len(revisions))
+	inspect := make(map[*schema.Schema]*schemaInspectState, len(revisions))
 	for index, revision := range revisions {
 		if revision.Schema == nil || revision.Schema.definition == nil {
 			return nil, fmt.Errorf("%w: revision index %d", ErrNilSchema, index)
@@ -111,6 +116,11 @@ func NewLineage(revisions []LineageRevision, options ...LineageOption) (*Lineage
 			return nil, fmt.Errorf("%w: revision index %d has version 0", ErrInvalidRevisionVersion, index)
 		}
 		ordered[index] = schema.LineageRevision{Version: revision.Version, Schema: revision.Schema.definition}
+		state := revision.Schema.inspect
+		if state == nil {
+			state = newSchemaInspectState()
+		}
+		inspect[revision.Schema.definition] = state
 	}
 
 	slices.SortFunc(ordered, func(left, right schema.LineageRevision) int {
@@ -135,6 +145,7 @@ func NewLineage(revisions []LineageRevision, options ...LineageOption) (*Lineage
 
 	latest := ordered[len(ordered)-1].Schema
 	return &Lineage{
+		inspect:      inspect,
 		revisions:    ordered,
 		name:         latest.Name,
 		packageName:  latest.Package,
@@ -172,7 +183,7 @@ func (l *Lineage) Latest() (LineageRevision, bool) {
 		return LineageRevision{}, false
 	}
 	revision := l.revisions[len(l.revisions)-1]
-	return LineageRevision{Schema: &Schema{definition: revision.Schema}, Version: revision.Version}, true
+	return LineageRevision{Schema: l.schemaHandle(revision.Schema), Version: revision.Version}, true
 }
 
 // Revisions copies the revisions and their schema handles in ascending version order.
@@ -185,9 +196,23 @@ func (l *Lineage) Revisions() []LineageRevision {
 	}
 	result := make([]LineageRevision, len(l.revisions))
 	for index, revision := range l.revisions {
-		result[index] = LineageRevision{Schema: &Schema{definition: revision.Schema}, Version: revision.Version}
+		result[index] = LineageRevision{Schema: l.schemaHandle(revision.Schema), Version: revision.Version}
 	}
 	return result
+}
+
+// schemaHandle wraps a stored revision schema in a new handle that shares the revision's
+// immutable JSON inspection cache.
+//
+// Takes definition (*schema.Schema) which is one of the stored revision schemas.
+//
+// Returns *Schema which is a new handle for definition.
+func (l *Lineage) schemaHandle(definition *schema.Schema) *Schema {
+	state := l.inspect[definition]
+	if state == nil {
+		state = newSchemaInspectState()
+	}
+	return &Schema{definition: definition, inspect: state}
 }
 
 // LineageOption configures resource limits enforced by NewLineage.
@@ -271,23 +296,60 @@ func GenerateLineage(lineage *Lineage, options ...GenerateOption) ([]GeneratedFi
 // lineage or a *VetError when a revision fails validation, or reports generation failure
 // or cancellation.
 func GenerateLineageContext(ctx context.Context, lineage *Lineage, options ...GenerateOption) ([]GeneratedFile, error) {
-	if err := checkLineage(lineage); err != nil {
+	result, err := GenerateLineageWithDiagnosticsContext(ctx, lineage, options...)
+	if err != nil {
 		return nil, err
 	}
+	return result.Files, nil
+}
+
+// GenerateLineageWithDiagnostics validates a lineage once and returns generated Go files
+// alongside any non-error diagnostics such as warnings.
+//
+// Takes lineage (*Lineage) which supplies the ordered revisions.
+// Takes options (...GenerateOption) which configure generation and output limits.
+//
+// Returns GenerateResult which holds the generated files and any warnings on success.
+// Returns error which is ErrNilLineage for a nil lineage, ErrEmptyLineage for an empty
+// lineage, a *VetError when validation fails or reports generation failure.
+func GenerateLineageWithDiagnostics(lineage *Lineage, options ...GenerateOption) (GenerateResult, error) {
+	return GenerateLineageWithDiagnosticsContext(context.Background(), lineage, options...)
+}
+
+// GenerateLineageWithDiagnosticsContext validates a lineage once and returns generated Go
+// files alongside any non-error diagnostics such as warnings.
+//
+// Takes lineage (*Lineage) which supplies the ordered revisions.
+// Takes options (...GenerateOption) which configure generation and output limits.
+//
+// Returns GenerateResult which holds the generated files and any warnings on success.
+// Returns error which is ErrNilLineage for a nil lineage, ErrEmptyLineage for an empty
+// lineage, a *VetError when validation fails or reports generation failure or
+// cancellation.
+func GenerateLineageWithDiagnosticsContext(ctx context.Context, lineage *Lineage, options ...GenerateOption) (GenerateResult, error) {
+	if err := checkLineage(lineage); err != nil {
+		return GenerateResult{Files: nil, Diagnostics: nil}, err
+	}
 	generationOptions := applyGenerateOptions(options)
+	if err := checkGeneratorVersion(generationOptions.GeneratorVersion); err != nil {
+		return GenerateResult{Files: nil, Diagnostics: nil}, err
+	}
 	generationOptions.MaxRevisions = lineage.maxRevisions
 	diagnostics, err := vetLineageWithOptions(ctx, lineage, generationOptions.PackageOverride, generationOptions.EmitJSONInspect, generationOptions.EmitDigest)
 	if err != nil {
-		return nil, err
+		return GenerateResult{Files: nil, Diagnostics: nil}, err
 	}
 	if hasErrorDiagnostic(diagnostics) {
-		return nil, &VetError{Diagnostics: diagnostics}
+		return GenerateResult{Files: nil, Diagnostics: nil}, &VetError{Diagnostics: diagnostics}
 	}
 	internalFiles, err := codegen.GenerateLineageContext(ctx, lineage.revisions, generationOptions)
 	if err != nil {
-		return nil, generationError(err)
+		return GenerateResult{Files: nil, Diagnostics: nil}, generationError(err)
 	}
-	return generatedFiles(internalFiles), nil
+	return GenerateResult{
+		Files:       generatedFiles(internalFiles),
+		Diagnostics: diagnostics,
+	}, nil
 }
 
 // checkLineage rejects nil and empty lineages.
