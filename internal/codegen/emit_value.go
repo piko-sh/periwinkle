@@ -224,6 +224,10 @@ func (e *emitter) emitValueVerifierInit() {
 	e.add(multiSet(expressions(stringOffsetsID, stringDataID, blankID), token.ASSIGN, invoke(selector(wireID, "TrustedSlabSlices"), bufferID, stringMetaID, stringOffsets16ID)))
 	e.end()
 
+	var seenArgument ast.Expr = nilID
+	if e.rootHasStrings() {
+		seenArgument = seenID
+	}
 	tableID := identifier("pwkValueTable")
 	e.add(set(tableID, token.DEFINE, composite(
 		wireValueTableType,
@@ -239,7 +243,7 @@ func (e *emitter) emitValueVerifierInit() {
 		keyed(identifier("StringOffsets16"), stringOffsets16ID),
 	)))
 	e.add(ifStatement(
-		set(errID, token.DEFINE, invoke(selector(valueVerifierID, "Init"), unary(token.AND, tableID), limitsID, seenID)),
+		set(errID, token.DEFINE, invoke(selector(valueVerifierID, "Init"), unary(token.AND, tableID), limitsID, seenArgument)),
 		errNotNil(),
 		blockOf(giveBack(verificationFailure(wirePhaseRecords, integer(e.schema.ValueNodeSectionID), integer(0), integer(0), quoted("dynamic value section invalid"), errID))),
 		nil,

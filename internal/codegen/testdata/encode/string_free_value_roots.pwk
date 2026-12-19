@@ -1,0 +1,19 @@
+package string_free_value_roots
+
+schema string_free_value_roots
+
+emit {
+	verify_on_encode_default true
+}
+
+@root
+type TaskConfig record {
+	TimeoutNanos int64
+	MaxRetries   int64
+	Enabled      bool
+}
+
+@root
+type TaskData record {
+	Data ?value
+}

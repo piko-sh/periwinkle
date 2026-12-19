@@ -172,6 +172,11 @@ func TestGeneratedEncoderRejectsCyclicValues(t *testing.T) {
 	runEncodeProbeFixture(t, "cyclic_values")
 }
 
+func TestGeneratedStringFreeRootBesideValueRoot(t *testing.T) {
+	t.Parallel()
+	runEncodeProbeFixture(t, "string_free_value_roots")
+}
+
 func TestDirectRecordSliceAllocations(t *testing.T) {
 	t.Parallel()
 	runEncodeProbeFixture(t, "readings")

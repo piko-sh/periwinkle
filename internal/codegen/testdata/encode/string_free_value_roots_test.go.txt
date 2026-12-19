@@ -1,0 +1,76 @@
+package string_free_value_roots
+
+import (
+	"reflect"
+	"testing"
+
+	"piko.sh/periwinkle/wire"
+)
+
+func verifyModes() map[string]wire.VerifyLimits {
+	return map[string]wire.VerifyLimits{
+		"compatible": wire.DefaultVerifyLimits(),
+		"strict":     wire.DefaultVerifyLimits(wire.WithStrictCanonical()),
+	}
+}
+
+func TestStringFreeRootRoundTrip(t *testing.T) {
+	want := TaskConfig{TimeoutNanos: 30_000_000_000, MaxRetries: 3, Enabled: true}
+	for name, limits := range verifyModes() {
+		frame, err := EncodeTaskConfig(nil, &want, wire.WithEncodeLimits(limits))
+		if err != nil {
+			t.Fatalf("%s: encode: %v", name, err)
+		}
+		if err := VerifyTaskConfig(frame, &limits); err != nil {
+			t.Fatalf("%s: verify: %v", name, err)
+		}
+		view, err := OpenTaskConfig(frame, &limits)
+		if err != nil {
+			t.Fatalf("%s: open: %v", name, err)
+		}
+		if got := view.Decode(); got != want {
+			t.Fatalf("%s: decoded %+v, want %+v", name, got, want)
+		}
+	}
+}
+
+func TestValueRootRoundTrip(t *testing.T) {
+	data := wire.MapValue(map[string]wire.Value{
+		"name":  wire.StringValue("task"),
+		"tries": wire.IntValue(3),
+		"tags":  wire.ListValue(wire.StringValue("a"), wire.StringValue("b")),
+	})
+	for _, want := range []TaskData{{}, {Data: &data}} {
+		for name, limits := range verifyModes() {
+			frame, err := EncodeTaskData(nil, &want, wire.WithEncodeLimits(limits))
+			if err != nil {
+				t.Fatalf("%s: encode: %v", name, err)
+			}
+			if err := VerifyTaskData(frame, &limits); err != nil {
+				t.Fatalf("%s: verify: %v", name, err)
+			}
+			view, err := OpenTaskData(frame, &limits)
+			if err != nil {
+				t.Fatalf("%s: open: %v", name, err)
+			}
+			got := view.Decode()
+			if (got.Data == nil) != (want.Data == nil) {
+				t.Fatalf("%s: decoded presence %v, want %v", name, got.Data != nil, want.Data != nil)
+			}
+			if want.Data == nil {
+				continue
+			}
+			gotAny, err := got.Data.ToAny()
+			if err != nil {
+				t.Fatalf("%s: decoded value: %v", name, err)
+			}
+			wantAny, err := want.Data.ToAny()
+			if err != nil {
+				t.Fatalf("%s: wanted value: %v", name, err)
+			}
+			if !reflect.DeepEqual(gotAny, wantAny) {
+				t.Fatalf("%s: decoded %#v, want %#v", name, gotAny, wantAny)
+			}
+		}
+	}
+}
