@@ -23,6 +23,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -412,6 +413,76 @@ func TestCLIImportsResolveAgainstImportRoot(t *testing.T) {
 		assert.Equal(t, exitFailure, code)
 		assert.Contains(t, stderr.String(), "P072")
 	})
+}
+
+func TestCLIRootIsResolvedOnce(t *testing.T) {
+	const kindSchema = "package widget_pwk\n\nschema kind\n\n@open\ntype Kind enum uint8 {\n\tDefault = 0\n\tSpecial = 1\n}\n"
+	entrySchema := strings.Replace(testSchemaV0, "@open\ntype Kind enum uint8 {\n\tDefault = 0\n\tSpecial = 1\n}\n", "import \"common/kind.pwk\"\n", 1)
+	require.NotEqual(t, testSchemaV0, entrySchema)
+
+	workspace := t.TempDir()
+	rootDirectory := filepath.Join(workspace, "repo")
+	require.NoError(t, os.MkdirAll(filepath.Join(rootDirectory, "common"), 0o750))
+	writeSchemaFile(t, filepath.Join(rootDirectory, "common", "kind.pwk"), kindSchema)
+	writeSchemaFile(t, filepath.Join(rootDirectory, "widget.pwk"), entrySchema)
+	loader, err := periwinkle.NewMapLoader(map[string][]byte{"common/kind.pwk": []byte(kindSchema)})
+	require.NoError(t, err)
+	definition, err := periwinkle.ParseNamed("widget.pwk", []byte(entrySchema), periwinkle.WithImportLoader(loader))
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(rootDirectory, "widget.pwkbin"), buildValidWireForSchema(t, definition, false), 0o600))
+	t.Chdir(workspace)
+
+	roots := []struct {
+		name string
+		root string
+	}{
+		{name: "relative", root: "repo"},
+		{name: "relative with trailing slash", root: "repo/"},
+		{name: "relative with dot prefix", root: "./repo"},
+		{name: "absolute", root: rootDirectory},
+		{name: "absolute with trailing slash", root: rootDirectory + string(filepath.Separator)},
+	}
+	for index, rootCase := range roots {
+		output := "gen" + strconv.Itoa(index)
+		commands := []struct {
+			name       string
+			wantOutput string
+			arguments  []string
+			wantCode   int
+		}{
+			{name: "vet", arguments: []string{"vet", "--root", rootCase.root, "widget.pwk"}, wantCode: exitSuccess},
+			{name: "compatibility", arguments: []string{"compatibility", "--root", rootCase.root, "widget.pwk", "widget.pwk"}, wantCode: exitSuccess},
+			{name: "generate check before writing", arguments: []string{"generate", "--root", rootCase.root, "--out", output, "--check", "widget.pwk"}, wantCode: exitFailure},
+			{name: "generate diff before writing", arguments: []string{"generate", "--root", rootCase.root, "--out", output, "--diff", "widget.pwk"}, wantCode: exitFailure},
+			{name: "generate", arguments: []string{"generate", "--root", rootCase.root, "--out", output, "widget.pwk"}, wantCode: exitSuccess},
+			{name: "generate check after writing", arguments: []string{"generate", "--root", rootCase.root, "--out", output, "--check", "widget.pwk"}, wantCode: exitSuccess},
+			{name: "generate diff after writing", arguments: []string{"generate", "--root", rootCase.root, "--out", output, "--diff", "widget.pwk"}, wantCode: exitSuccess},
+			{name: "generate rejects an escaping output", arguments: []string{"generate", "--root", rootCase.root, "--out", "../outside", "widget.pwk"}, wantCode: exitFailure},
+			{
+				name:       "inspect with schema",
+				arguments:  []string{"inspect", "--root", rootCase.root, "--schema", "widget.pwk", "widget.pwkbin"},
+				wantCode:   exitSuccess,
+				wantOutput: "structure: OK",
+			},
+			{
+				name:       "inspect JSON with schema",
+				arguments:  []string{"inspect", "--root", rootCase.root, "--schema", "widget.pwk", "--json", "widget.pwkbin"},
+				wantCode:   exitSuccess,
+				wantOutput: `"payload":{`,
+			},
+		}
+		t.Run(rootCase.name, func(t *testing.T) {
+			for _, command := range commands {
+				code, stdout, stderr := runCLI(command.arguments, "")
+				assert.Equal(t, command.wantCode, code, "%s: stderr: %s", command.name, stderr)
+				assert.Contains(t, stdout, command.wantOutput, command.name)
+				assert.NotContains(t, stderr, filepath.Join("repo", "repo"), command.name)
+				assert.NotContains(t, stderr, "P072", command.name)
+			}
+			assert.FileExists(t, filepath.Join(rootDirectory, output, "widget_pwk.go"))
+			assert.NoDirExists(t, filepath.Join(workspace, "outside"))
+		})
+	}
 }
 
 func TestCLIImportSizeLimits(t *testing.T) {

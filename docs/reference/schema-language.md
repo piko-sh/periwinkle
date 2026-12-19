@@ -34,15 +34,15 @@ Scalars are `bool`, `int8`, `int16`, `int32`, `int64`, `uint8`, `uint16`,
 Fields can also use `string`, `[]byte`, `value`, fixed arrays, slices,
 `map[string]V` or named types.
 
-- Use `value` for dynamic data. A `value` holds `null`, a `bool`, an
-  `int64`, a `uint64`, a `float64`, a `string`, a `[]byte`, a list or a map
-  with sorted string keys. In Go it is a `wire.Value`, and views return a
-  `wire.ValueView` that reads the frame bytes without copying. Use `value`
-  in record fields, optional fields (`?value`), slices (`[]value`), map
-  values (`map[string]value`) and union variants. Inline structs cannot hold
-  a `value`. A schema that does not use `value` gets no dynamic value
-  sections or helpers. `value` is a reserved name, so no declaration can use
-  it (`P013`).
+- Use `value` for [dynamic data](frame-apis.md#dynamic-values). A `value`
+  holds `null`, `bool`, `int64`, `uint64`, `float64`, `string`, `[]byte`, a time
+  with its zone offset, a list or a map with sorted string keys. Go structs
+  store a `wire.Value`. Views return a `wire.ValueView` that reads the frame
+  bytes without copying. Use `value` in record fields, optional fields
+  (`?value`), slices (`[]value`), map values (`map[string]value`) and union
+  variants. Inline structs cannot hold a `value`. A schema that does not
+  use `value` gets no dynamic value sections or helpers. The name `value`
+  is reserved, so no declaration can use it (`P013`).
 - Use an `enum` for named integers, a `struct` for inline data and a `union` for
   alternative payloads. Mark an enum `@open` to let compatible readers accept
   values from newer revisions. See [Verification](frame-apis.md#verification) for how

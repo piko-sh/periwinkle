@@ -89,6 +89,8 @@ func writeValueNode(d *Digester, value wire.Value, depth uint32) {
 		for index := range items {
 			writeValueNode(d, items[index], depth+1)
 		}
+	case wire.ValueTime:
+		writeValueTime(d, value)
 	case wire.ValueMap:
 		entries, _ := value.AsMap()
 		d.Map(len(entries))
@@ -134,6 +136,13 @@ func writeValueViewNode(d *Digester, view wire.ValueView, depth uint32) {
 	case wire.ValueBytes:
 		raw, _ := view.AsBytes()
 		d.Bytes(raw)
+	case wire.ValueTime:
+		nanos, offset, ok := view.AsTimeParts()
+		if !ok {
+			d.Fail(wire.ErrInvalidValue)
+			return
+		}
+		d.Time(nanos, offset)
 	case wire.ValueList:
 		count := view.ListLen()
 		d.List(count)
@@ -151,4 +160,19 @@ func writeValueViewNode(d *Digester, view wire.ValueView, depth uint32) {
 	default:
 		d.Fail(wire.ErrInvalidValue)
 	}
+}
+
+// writeValueTime writes a TIME node or records wire.ErrInvalidValue for an invalid time.
+//
+// Takes d (*Digester) which receives the PWKD1 node stream.
+// Takes value (wire.Value) which supplies the time.
+func writeValueTime(d *Digester, value wire.Value) {
+	instant, ok := value.AsTime()
+	if !ok {
+		d.Fail(wire.ErrInvalidValue)
+		return
+	}
+	_, offset := instant.Zone()
+	//nolint:gosec // AsTime bounds the offset by wire.MaxValueTimeOffset.
+	d.Time(instant.UnixNano(), int32(offset))
 }

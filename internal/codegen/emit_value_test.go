@@ -104,7 +104,7 @@ func TestDynamicValueRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenEnvelope: %v", err)
 	}
-	trusted, err := OpenEnvelopeTrustedFull(frame)
+	trusted, err := OpenEnvelopeTrustedFull(frame, nil)
 	if err != nil {
 		t.Fatalf("OpenEnvelopeTrustedFull: %v", err)
 	}

@@ -13,7 +13,7 @@ for which APIs each package includes.
 | `Open<Root>Header` | Checks the header, directory bounds and root section ID. | A header value. |
 | `Open<Root>Section`, `Open<Root>Directory` | Checks framing, schema identity, configured checksum and section directory. | Borrowed partial access. Record contents still need their own checks. |
 | `Open<Root>Trusted` | Locates and slices the root record. Requires the exact bytes previously accepted for that root and schema. | A narrow borrowed view. |
-| `Open<Root>TrustedFull` | Checks the header, directory, slab offset tables, record references and dynamic values. Skips the checksum, UTF-8 and strict canonical checks. Use it only for bytes your program trusts. | A full borrowed view. |
+| `Open<Root>TrustedFull` | Checks schema identity, bounds and references for [trusted frames](#reading-a-verified-root). Skips checksum, UTF-8 and strict canonical checks. | A full borrowed view. |
 | `Decode`, `DecodeInto` | Materialises a Go value from a verified view. | Detached storage or reusable storage as described below. |
 | `wire.OpenHeader` | Checks header and directory bounds. | A schema-independent header. |
 | `wire.OpenDirectory`, `wire.OpenSection` | Also checks the configured checksum and all descriptors. | Borrowed sections without schema-level validation. |
@@ -116,19 +116,26 @@ lookup alone cannot establish that a frame is valid. The view exposes inline
 fields, collection lengths and numeric slab references. It never follows them
 to other records, strings or blobs.
 
-Use `OpenEventTrustedFull(buffer)` when you need nested views, strings, blobs
-or dynamic `value` fields from a trusted frame. Examples are a bundle embedded
-at build time, or a frame your program wrote itself. It checks the header,
-the section directory and the slab offset tables with
-`wire.OpenTrustedDirectory` and `wire.TrustedSlabSlices`. It also runs the
-generated record checks, so every reference stays inside the frame. A damaged
-frame returns an error instead of making a later accessor panic.
-`wire.OpenTrustedDirectory` requires the header's `TotalByteLength` to equal
-the buffer length.
+Use `OpenEventTrustedFull(buffer, limits)` for nested views, strings, blobs
+and dynamic values in a trusted frame. The frame length in the header must
+match the buffer length. The opener checks the directory, slab offsets and
+record references before returning a borrowed view. Out-of-bounds references
+fail at open time so accessors can follow them safely.
 
 `OpenEventTrustedFull` skips the CRC32C, UTF-8 and strict canonical checks.
 Do not pass bytes from the network or from disk to it unless `OpenEvent` has
 already accepted them.
+
+Pass `nil` for the root's default limits. The opener checks the frame size
+against `MaxBytes` and applies numeric limits to slab, record and dynamic
+value checks. The unsalted compatibility ID must match. For full headers,
+strict mode or `wire.WithRequireFingerprint()` also requires a matching
+fingerprint. For short headers, the trusted opener checks only the
+compatibility ID. An identity mismatch returns `wire.ErrSchemaMismatch`.
+
+`OpenEventTrustedFullSkipIdentity(buffer, limits)` omits the identity checks.
+Use it only when you already know the frame's schema, for example after
+verifying a salted frame with `OpenEventWithIdentity`.
 
 ## Dynamic values
 
@@ -137,8 +144,10 @@ A field, slice, map value or union variant of the built-in `value` type is a
 reads the frame bytes without copying. Use these methods to read it:
 
 - `Kind` reports the type of the value.
-- `AsBool`, `AsInt`, `AsUint`, `AsFloat`, `AsString`, `AsStringBytes` and
-  `AsBytes` read a single value.
+- `AsBool`, `AsInt`, `AsUint`, `AsFloat`, `AsString`, `AsStringBytes`,
+  `AsBytes` and `AsTime` read a single value.
+- `AsTimeParts` reads Unix nanoseconds and the zone offset in seconds
+  without allocating.
 - `ListLen`, `ListAt` and the `List` iterator read a list.
 - `MapLen`, `MapKeyAt`, `MapKeyBytesAt`, `MapValueAt`, `FindMapKey`,
   `FindMapKeyBytes` and the `Map` iterator read a map. Keys come in sorted
@@ -148,12 +157,75 @@ reads the frame bytes without copying. Use these methods to read it:
   byte limit for the copied strings, keys and bytes, and returns an error
   when the value is larger.
 
-Verification checks:
+### Times
 
-- node padding, canonical floats and sorted map keys;
-- that every node has one owner and the value has no cycles;
-- `MaxDepth`, `MaxSliceLength` and `MaxRecordsTotal`;
-- string references and the order of blob references.
+`wire.TimeValue(t)` stores the instant and its zone offset. The instant must
+fit in signed 64-bit Unix nanoseconds, from `1677-09-21T00:12:43.145224192Z`
+through `2262-04-11T23:47:16.854775807Z`. The offset must be less than 24 hours
+east or west of UTC. Periwinkle v0.3.0 readers reject frames containing times.
+
+`AsTime` returns a time in a fixed zone with the stored offset, or UTC for a
+zero offset. If the instant or offset is out of range, `AsTime` reports false
+and encoding fails with `wire.ErrInvalidValue`. Use `wire.ValueFromAny(t)` to
+detect the error before encoding.
+
+JSON inspection writes RFC 3339 timestamps with nanosecond precision. RFC 3339
+uses whole minutes for zone offsets. Inspection truncates the offset towards
+zero and adjusts the local time to preserve the instant.
+
+### Converting to and from Go values
+
+`wire.ValueFromAny` converts a Go value to a `wire.Value`. Call `ToAny` on
+a `wire.Value` or `wire.ValueView` to read it back. The result uses the Go
+types below, even when the input used a named type.
+
+| Input to `ValueFromAny` | Default `ToAny` result |
+| --- | --- |
+| `nil`, a nil pointer, interface, slice or string-keyed map | `nil` |
+| Booleans and strings | `bool` or `string` |
+| Signed integers | `int64` |
+| Unsigned integers | `int64` when they fit, otherwise `uint64` |
+| `float32` or `float64` | `float64` |
+| `time.Time` | `time.Time` with the original zone offset |
+| `time.Duration` | `int64` nanoseconds |
+| `wire.Value` or `*wire.Value` | Same dynamic value, validated against depth and node limits |
+| Other `encoding.TextMarshaler` values | `string` from `MarshalText` |
+| Byte slices and arrays | `[]byte` |
+| Other slices and arrays | `[]any` |
+| Maps with string or named string keys | `map[string]any` |
+
+`ValueFromAny` follows pointers and interfaces. It shares plain `[]byte`
+inputs, so keep their contents unchanged while using the result. It copies
+named byte slices and byte arrays.
+
+By default, `ToAny` copies byte slices. On a view it also copies strings and
+map keys. With `wire.WithValueZeroCopy(true)`, keep the source alive and
+unchanged while any borrowed data is in use. Builds with the `safe` tag
+still copy strings and map keys.
+
+Pass options to `ValueFromAny` to change the defaults.
+
+| Option | Effect |
+| --- | --- |
+| `wire.WithValueNilAsNull(false)` | Nil slices and maps become empty containers. |
+| `wire.WithValueUintAsInt(false)` | Unsigned integers stay unsigned. |
+| `wire.WithValueDurationAsInt(false)` | Durations use text such as `"1.5s"`. |
+| `wire.WithValueTextMarshaler(false)` | Uses the Go kind without calling `MarshalText`. |
+| `wire.WithValueStructHandler(f)` | `f` supplies a supported replacement for a struct. |
+
+A struct that needs a handler fails with `wire.ErrValueStruct` if no handler
+is set or the replacement itself needs a handler. Unsupported types, invalid
+times and failures in a handler or `MarshalText` match `wire.ErrValueUnsupported`.
+Nested errors identify the list index or map key.
+
+Set [depth and node limits](resource-limits.md#dynamic-value-conversion)
+for either direction.
+
+### Verifying dynamic values
+
+Verification checks node padding, canonical floats, time offsets, sorted
+map keys, string references and blob order. It rejects cycles and shared
+nodes and enforces `MaxDepth`, `MaxSliceLength` and `MaxRecordsTotal`.
 
 Each dynamic value counts its depth from 1, whatever the depth of the record
 that holds it. Strict verification also rejects map entries that are shared
@@ -309,11 +381,19 @@ frames that exceed your readers' limits. You can also set limits once:
 - in a `wire.EncodeOptions` value from `EventEncodeOptions(limits)` or
   `wire.EncodeOptionsWithLimits(limits)`.
 
-Limits held by an encoder apply from the start of each call, in the same way
-as `wire.WithEncodeLimits`. A frame that breaks a limit returns an error and
-no bytes. Set `verify_on_encode_default true` in the schema's `emit` block to
-make encoders use `wire.DefaultVerifyLimits()` when the caller passes no
-limits. See [Resource limits](resource-limits.md#frame-encoding).
+Per-call limits override the encoder's limits. If neither is set,
+`verify_on_encode_default true` in the schema's `emit` block enables
+verification with the [root's default limits](resource-limits.md#frame-verification).
+A failed check returns an error and no frame.
+
+`wire.WithEncodeLimits` and `wire.EncodeOptionsWithLimits` enable the required
+frame features. A full header gets a checksum when `RequireChecksum` is set.
+Strict mode also enables the requested compact root or short header layout.
+A short header cannot carry a required checksum, so that combination fails.
+
+Use `EncodeOptions.With` to apply more options in order. The encoder reapplies
+the requirements before writing, so `wire.WithChecksum(false)` cannot disable
+a required checksum.
 
 `wire.WithRequireFingerprint()` keeps compatible layout checks but rejects any frame
 whose schema fingerprint differs from the reader's with `wire.ErrSchemaMismatch`.
@@ -367,6 +447,18 @@ To inspect a frame as JSON without generated code, call
 structure first, then check booleans, references, enum values, union tags,
 padding and value ranges while they write the JSON. They do not check sort
 order, DAG sharing or canonical floats. Use a generated verifier for those.
+
+For salted frames, pass `periwinkle.WithInspectSalt(salt)` after the byte
+limit. Use the same bytes you passed to `wire.WithFingerprintSalt`.
+The option copies the salt. An empty salt selects the unsalted identity.
+Inspection rejects salts longer than `periwinkle.MaxInspectSaltBytes`
+with `periwinkle.ErrInspectSaltTooLong`.
+
+`schema.Identity(salt)` returns the expected compatibility ID and fingerprint.
+Inspection always checks the compatibility ID. Strict mode also checks the
+fingerprint on full headers. `wire.WithRequireFingerprint()` requires a
+matching fingerprint and rejects short headers. A missing or incorrect salt
+for a salted frame causes `wire.ErrSchemaMismatch`.
 
 See [Resource limits](resource-limits.md) for the default size and depth limits.
 

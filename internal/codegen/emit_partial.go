@@ -195,7 +195,7 @@ func (e *emitter) emitOpenSectionFunction(sectionView string) {
 	e.add(set(selector(configID, "Fingerprint"), token.ASSIGN, fingerprintParameter))
 	e.begin(ifStatement(
 		set(errID, token.ASSIGN, invoke(
-			selector(wireID, "OpenSectionBase"), bufferID, identifier(sectionIDParameter), limitsID,
+			selector(wireID, "OpenSectionBase"), bufferID, identifier(sectionIDParameter), e.limitsArgument(),
 			unary(token.AND, configID), sliceOf(selector(outputID, sectionsID.Name), nil, nil), unary(token.AND, selector(outputID, partialSectionCoreField)),
 		)),
 		errNotNil(), blockOf(), nil,
@@ -265,7 +265,7 @@ func (e *emitter) emitOpenDirectoryFunction(directory string) {
 	e.add(set(selector(configID, "Fingerprint"), token.ASSIGN, fingerprintParameter))
 	e.begin(ifStatement(
 		set(errID, token.ASSIGN, invoke(
-			selector(wireID, "OpenDirectoryBase"), bufferID, limitsID, unary(token.AND, configID), sliceOf(selector(outputID, sectionsID.Name), nil, nil),
+			selector(wireID, "OpenDirectoryBase"), bufferID, e.limitsArgument(), unary(token.AND, configID), sliceOf(selector(outputID, sectionsID.Name), nil, nil),
 		)),
 		errNotNil(), blockOf(), nil,
 	))

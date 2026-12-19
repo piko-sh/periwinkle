@@ -22,6 +22,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
@@ -108,6 +109,11 @@ const (
 	structureOKLine = "structure: OK (header, checksum, directory and slabs; records not decoded)"
 )
 
+var (
+	// errSaltWithoutSchema reports a non-empty --salt without --schema.
+	errSaltWithoutSchema = errors.New("--salt requires --schema")
+)
+
 // inspectFlags holds parsed flags for the inspect subcommand.
 type inspectFlags struct {
 	// rootDirectory confines file access when specified.
@@ -115,6 +121,12 @@ type inspectFlags struct {
 
 	// schemaPath names the optional schema used for inspection.
 	schemaPath string
+
+	// saltHex holds the fingerprint salt as hexadecimal text, or is empty.
+	saltHex string
+
+	// salt holds the decoded fingerprint salt, or is empty.
+	salt []byte
 
 	// maxBytes limits the binary frame in bytes.
 	maxBytes int64
@@ -193,9 +205,8 @@ type rawSectionDescriptor struct {
 
 // runInspect reports frame structure and applies any requested schema and strict checks.
 //
-// Without --json, success covers framing and slabs only and records are not decoded. With
-// --json, the frame must also pass the structure checks, and periwinkle.InspectJSON then
-// checks every stored value before it renders the root payload.
+// Text output covers framing and slabs. With --json, the command checks record and vector
+// contents after the structural checks pass and renders the root payload.
 //
 // Takes arguments ([]string) which lists the command arguments.
 // Takes stdout (io.Writer) which receives command output.
@@ -233,7 +244,7 @@ func runInspect(ctx context.Context, arguments []string, stdout, stderr io.Write
 	header := decodeRawHeader(buffer)
 	schemaMap := buildSchemaSectionMap(parsedSchema)
 	limits := buildInspectLimits(configuration, header)
-	diagnostic, verifyErr := verifyWireForInspect(ctx, buffer, header, parsedSchema, schemaMap, limits)
+	diagnostic, verifyErr := verifyWireForInspect(ctx, buffer, header, parsedSchema, configuration.salt, schemaMap, limits)
 	if ctx.Err() != nil {
 		return exitInternal
 	}
@@ -242,7 +253,7 @@ func runInspect(ctx context.Context, arguments []string, stdout, stderr io.Write
 			printVerifyDiagnostic(stderr, diagnostic, verifyErr)
 			return exitFailure
 		}
-		return writeInspectJSON(parsedSchema, buffer, &limits, configuration.maxJSONBytes, stdout, stderr)
+		return writeInspectJSON(parsedSchema, buffer, &limits, configuration, stdout, stderr)
 	}
 	dumpHeader(stdout, buffer, header, verifyErr == nil)
 	dumpDirectory(ctx, stdout, buffer, header, schemaMap)
@@ -264,7 +275,7 @@ func runInspect(ctx context.Context, arguments []string, stdout, stderr io.Write
 // Takes parsedSchema (*periwinkle.Schema) which describes the frame.
 // Takes buffer ([]byte) which holds the frame.
 // Takes limits (*wire.VerifyLimits) which selects the verification policy.
-// Takes maxJSONBytes (int) which caps the JSON output.
+// Takes configuration (inspectFlags) which supplies the JSON output limit and salt.
 // Takes stdout (io.Writer) which receives the JSON.
 // Takes stderr (io.Writer) which receives diagnostics.
 //
@@ -273,10 +284,10 @@ func writeInspectJSON(
 	parsedSchema *periwinkle.Schema,
 	buffer []byte,
 	limits *wire.VerifyLimits,
-	maxJSONBytes int,
+	configuration inspectFlags,
 	stdout, stderr io.Writer,
 ) int {
-	encoded, err := periwinkle.InspectJSON(parsedSchema, buffer, limits, maxJSONBytes)
+	encoded, err := periwinkle.InspectJSON(parsedSchema, buffer, limits, configuration.maxJSONBytes, periwinkle.WithInspectSalt(configuration.salt))
 	if err != nil {
 		fmt.Fprintf(stderr, "periwinkle inspect: %v\n", err)
 		return exitFailure
@@ -337,6 +348,10 @@ func parseInspectFlags(arguments []string, stderr io.Writer) (inspectFlags, stri
 	flagSet.IntVar(&configuration.maxJSONBytes, "max-json-bytes", wire.DefaultMaxJSONBytes, "maximum bytes in --json output")
 	flagSet.BoolVar(&configuration.strict, "strict", false, "enforce strict canonical verification")
 	flagSet.BoolVar(&configuration.jsonOutput, "json", false, "emit the verified payload as JSON (requires --schema)")
+	flagSet.StringVar(&configuration.saltHex, "salt", "", fmt.Sprintf(
+		"fingerprint salt the frame was encoded with, as hexadecimal (requires --schema, at most %d bytes)",
+		periwinkle.MaxInspectSaltBytes,
+	))
 
 	if code, proceed := parseCommandFlags(flagSet, arguments); !proceed {
 		return configuration, "", code, false
@@ -349,6 +364,12 @@ func parseInspectFlags(arguments []string, stderr io.Writer) (inspectFlags, stri
 		fmt.Fprintln(stderr, "periwinkle inspect: --max-json-bytes must be positive")
 		return configuration, "", exitUsage, false
 	}
+	salt, err := parseInspectSalt(configuration.saltHex, configuration.schemaPath != "")
+	if err != nil {
+		fmt.Fprintf(stderr, "periwinkle inspect: %v\n", err)
+		return configuration, "", exitUsage, false
+	}
+	configuration.salt = salt
 	if configuration.maxBytes <= 0 || configuration.maxBytes > int64(wire.MaxWireBytesV1) {
 		fmt.Fprintf(
 			stderr,
@@ -738,6 +759,7 @@ func sectionKindName(kind uint8) string {
 // Takes buffer ([]byte) which supplies the wire bytes.
 // Takes header (rawHeader) which supplies the decoded header.
 // Takes parsedSchema (*periwinkle.Schema) which supplies the optional schema.
+// Takes salt ([]byte) which selects the salted schema identity when non-empty.
 // Takes schemaMap (map[uint16]periwinkle.SectionInfo) which indexes schema metadata by
 // section ID.
 // Takes limits (wire.VerifyLimits) which bounds wire verification.
@@ -749,10 +771,11 @@ func verifyWireForInspect(
 	buffer []byte,
 	header rawHeader,
 	parsedSchema *periwinkle.Schema,
+	salt []byte,
 	schemaMap map[uint16]periwinkle.SectionInfo,
 	limits wire.VerifyLimits,
 ) (wire.VerifyDiagnostic, error) {
-	parsedHeader, diagnostic, err := verifyInspectHeader(buffer, header, parsedSchema, limits)
+	parsedHeader, diagnostic, err := verifyInspectHeader(buffer, header, parsedSchema, salt, limits)
 	if err != nil {
 		return diagnostic, err
 	}
@@ -980,6 +1003,7 @@ func directoryDiagnostic(sectionID uint16, offset uint64, message string) wire.V
 // Takes buffer ([]byte) which supplies the wire bytes.
 // Takes header (rawHeader) which supplies the decoded header.
 // Takes parsedSchema (*periwinkle.Schema) which supplies the optional schema.
+// Takes salt ([]byte) which selects the salted schema identity when non-empty.
 // Takes limits (wire.VerifyLimits) which bounds wire verification.
 //
 // Returns wire.Header which contains the verified header on success.
@@ -989,6 +1013,7 @@ func verifyInspectHeader(
 	buffer []byte,
 	header rawHeader,
 	parsedSchema *periwinkle.Schema,
+	salt []byte,
 	limits wire.VerifyLimits,
 ) (wire.Header, wire.VerifyDiagnostic, error) {
 	parsedHeader, err := wire.OpenHeader(buffer, &limits)
@@ -997,6 +1022,16 @@ func verifyInspectHeader(
 	}
 	if parsedSchema == nil {
 		return parsedHeader, wire.VerifyDiagnostic{}, nil
+	}
+	identity, err := parsedSchema.Identity(salt)
+	if err != nil {
+		return wire.Header{}, wire.VerifyDiagnostic{
+			Message:     "cannot compute the schema identity for the salt",
+			ByteOffset:  rawHeaderCompatibilityIDOffset,
+			RecordIndex: 0,
+			SectionID:   0,
+			Phase:       wire.PhaseHeader,
+		}, err
 	}
 	if !isSchemaRootSection(parsedSchema, header.rootSectionID) {
 		return wire.Header{}, wire.VerifyDiagnostic{
@@ -1012,7 +1047,7 @@ func verifyInspectHeader(
 		}, wire.ErrSchemaMismatch
 	}
 	if limits.Mode == wire.VerifyStrictCanonical && header.flags&wire.FlagShortHeader == 0 {
-		if header.fingerprint != parsedSchema.Fingerprint() {
+		if header.fingerprint != identity.Fingerprint {
 			return wire.Header{}, wire.VerifyDiagnostic{
 				Message:     "schemaFingerprint does not match schema",
 				ByteOffset:  rawHeaderFingerprintOffset,
@@ -1023,7 +1058,7 @@ func verifyInspectHeader(
 		}
 		return parsedHeader, wire.VerifyDiagnostic{}, nil
 	}
-	if header.compatibilityID != parsedSchema.CompatibilityID() {
+	if header.compatibilityID != identity.CompatibilityID {
 		return wire.Header{}, wire.VerifyDiagnostic{
 			Message:     "schemaCompatibilityID does not match schema",
 			ByteOffset:  rawHeaderCompatibilityIDOffset,
@@ -1098,4 +1133,31 @@ func printVerifyDiagnostic(writer io.Writer, diagnostic wire.VerifyDiagnostic, e
 		diagnostic.Message,
 		err,
 	)
+}
+
+// parseInspectSalt decodes the hexadecimal fingerprint salt for inspect.
+//
+// An empty flag needs no schema. For a non-empty flag, a missing schema takes precedence
+// over the length limit, which is checked before decoding.
+//
+// Takes saltHex (string) which holds the --salt text.
+// Takes hasSchema (bool) which reports whether --schema was given.
+//
+// Returns []byte which holds the decoded salt, or nil for an empty flag or on error.
+// Returns error which reports a missing schema, an oversized salt or invalid hexadecimal.
+func parseInspectSalt(saltHex string, hasSchema bool) ([]byte, error) {
+	if saltHex == "" {
+		return nil, nil
+	}
+	if !hasSchema {
+		return nil, errSaltWithoutSchema
+	}
+	if len(saltHex) > hex.EncodedLen(periwinkle.MaxInspectSaltBytes) {
+		return nil, fmt.Errorf("--salt: %w: limit %d bytes", periwinkle.ErrInspectSaltTooLong, periwinkle.MaxInspectSaltBytes)
+	}
+	salt, err := hex.DecodeString(saltHex)
+	if err != nil {
+		return nil, fmt.Errorf("--salt must be hexadecimal: %w", err)
+	}
+	return salt, nil
 }

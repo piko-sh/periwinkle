@@ -36,6 +36,9 @@ const (
 
 	// valueHeadPadMask masks the 7 reserved zero bytes after byte 0 in a node header word.
 	valueHeadPadMask uint64 = ^uint64(0xff)
+
+	// valueTimeHeadPadMask selects the three padding bytes before the zone offset.
+	valueTimeHeadPadMask uint64 = 0xffff_ff00
 )
 
 // ValueCounts tracks section counts accumulated during the encode collect pass.
@@ -150,6 +153,14 @@ func (w *ValueWriter) writeIntoSlot(slot uint32, value Value, blobs *BlobWriter)
 		return w.writeListPayload(destination, value.list, blobs)
 	case ValueMap:
 		return w.writeMapPayload(destination, value.entries, blobs)
+	case ValueTime:
+		if !validValueTimeOffset(value.offset) {
+			return ErrInvalidValue
+		}
+		//nolint:gosec // The cast preserves the two's complement bits.
+		binary.LittleEndian.PutUint32(destination[valueTimeOffsetOffset:], uint32(value.offset))
+		binary.LittleEndian.PutUint64(destination[valuePayloadOffset:], value.bits)
+		return nil
 	default:
 		return ErrInvalidValue
 	}
@@ -550,6 +561,9 @@ func (v *ValueVerifier) verifyNode(table *ValueTable, index uint32, maxSliceLeng
 	offset := uint64(index) << valueNodeStrideShift
 	node := v.nodes[offset : offset+uint64(ValueNodeStride)]
 	head := binary.LittleEndian.Uint64(node)
+	if ValueKind(node[0]) == ValueTime {
+		return verifyTimeNode(head)
+	}
 	if head&valueHeadPadMask != 0 {
 		return ErrNonCanonical
 	}
@@ -855,7 +869,7 @@ func CollectValue(value Value, strings *StringTable, counts *ValueCounts, limits
 // Takes depth (uint32) which tracks current tree depth.
 // Takes countSelf (bool) which increments counts.Nodes when true (false for list slots).
 //
-// Returns error which reports invalid kinds or limit violations.
+// Returns error which reports invalid data or a limit violation.
 func collectValueNode(
 	value Value,
 	strings *StringTable,
@@ -875,6 +889,11 @@ func collectValueNode(
 	}
 	switch value.kind {
 	case ValueNull, ValueBool, ValueInt, ValueUint, ValueFloat:
+		return nil
+	case ValueTime:
+		if !validValueTimeOffset(value.offset) {
+			return ErrInvalidValue
+		}
 		return nil
 	case ValueString:
 		return collectValueString(value.text, strings, limits.MaxStringBytes)
@@ -1008,6 +1027,25 @@ func collectValueMap(
 		if err := collectValueNode(item, strings, counts, limits, depth+1, true); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// verifyTimeNode checks a ValueTime node's padding before validating its zone offset.
+//
+// Every signed 64-bit nanosecond count represents a valid instant.
+//
+// Takes head (uint64) which holds the first eight bytes of the node.
+//
+// Returns error which is ErrNonCanonical for non-zero padding in bytes 1 to 3 or
+// ErrInvalidValue for an offset outside the allowed range.
+func verifyTimeNode(head uint64) error {
+	if head&valueTimeHeadPadMask != 0 {
+		return ErrNonCanonical
+	}
+	//nolint:gosec // The cast preserves the two's complement bits.
+	if !validValueTimeOffset(int32(head >> uint32Shift)) {
+		return ErrInvalidValue
 	}
 	return nil
 }

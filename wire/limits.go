@@ -835,34 +835,37 @@ func WithInvalidUTF8(policy UTF8Policy) EncodeOption {
 
 // WithEncodeLimits makes the encoder verify each frame before returning it.
 //
-// The encoder returns the verification error when the frame exceeds the reader's limits
-// or fails another configured check.
+// The option enables required features through AlignEncodeOptions. The encoder reapplies
+// the requirements after later options and returns no frame if verification fails.
+// Concurrent encoders need separate Scratch storage.
 //
-// Takes limits (VerifyLimits) which are the limits of the frame's readers.
+// Takes limits (VerifyLimits) which supplies the reader's verification policy.
 //
 // Returns EncodeOption which sets Limits to a copy of limits.
 func WithEncodeLimits(limits VerifyLimits) EncodeOption {
 	return func(options EncodeOptions) EncodeOptions {
 		options.Limits = new(limits)
-		return options
+		return AlignEncodeOptions(options)
 	}
 }
 
-// EncodeOptionsWithLimits returns EncodeOptions that verifies each encoded frame against
-// a copy of limits.
+// EncodeOptionsWithLimits builds settings for verifying frames during encoding.
 //
-// Takes limits (VerifyLimits) which are the limits of the frame's readers.
+// The copy retains limits.Scratch. Give concurrent encoders separate scratch space.
 //
-// Returns EncodeOptions which sets Limits to a copy of limits.
+// Takes limits (VerifyLimits) which supplies the reader's verification policy.
+//
+// Returns EncodeOptions which holds a copy of limits and enables the features selected by
+// AlignEncodeOptions.
 func EncodeOptionsWithLimits(limits VerifyLimits) EncodeOptions {
-	return EncodeOptions{
+	return AlignEncodeOptions(EncodeOptions{
 		Limits:          new(limits),
 		FingerprintSalt: nil,
 		Checksum:        false,
 		InvalidUTF8:     UTF8Reject,
 		CompactRoot:     false,
 		ShortHeader:     false,
-	}
+	})
 }
 
 // ApplyEncodeOptions combines encoding settings in argument order.

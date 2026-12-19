@@ -111,7 +111,7 @@ func TestTrustedFullMatchesVerifiedView(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenBook: %v", err)
 	}
-	trusted, err := OpenBookTrustedFull(frame)
+	trusted, err := OpenBookTrustedFull(frame, nil)
 	if err != nil {
 		t.Fatalf("OpenBookTrustedFull: %v", err)
 	}
@@ -159,7 +159,7 @@ func readTrustedBook(frame []byte) (message string) {
 			message = "panic: " + stringOf(recovered)
 		}
 	}()
-	view, err := OpenBookTrustedFull(frame)
+	view, err := OpenBookTrustedFull(frame, nil)
 	if err != nil {
 		return ""
 	}
@@ -189,7 +189,7 @@ func TestTrustedFullDoesNotAllocate(t *testing.T) {
 		t.Fatalf("EncodeIndex: %v", err)
 	}
 	allocations := testing.AllocsPerRun(100, func() {
-		view, openErr := OpenIndexTrustedFull(frame)
+		view, openErr := OpenIndexTrustedFull(frame, nil)
 		if openErr != nil || view.PostingsLen() != 3 {
 			t.Fatal(openErr)
 		}

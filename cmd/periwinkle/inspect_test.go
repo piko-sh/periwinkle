@@ -21,6 +21,7 @@ package main
 import (
 	"bytes"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"math"
 	"os"
@@ -285,7 +286,7 @@ func TestInspectCompactRoot(t *testing.T) {
 
 	limits := wire.DefaultVerifyLimits()
 	limits.MaxRecordStride = 16
-	diagnostic, err := verifyWireForInspect(t.Context(), withoutChecksum, decodeRawHeader(withoutChecksum), nil, nil, limits)
+	diagnostic, err := verifyWireForInspect(t.Context(), withoutChecksum, decodeRawHeader(withoutChecksum), nil, nil, nil, limits)
 	require.ErrorIs(t, err, wire.ErrLimitExceeded)
 	assert.Equal(t, wire.PhaseDirectory, diagnostic.Phase)
 	assert.Contains(t, diagnostic.Message, "stride exceeds")
@@ -594,16 +595,16 @@ func TestVerifyWireForInspectUnknownSectionKind(t *testing.T) {
 	header := decodeRawHeader(frame)
 
 	compatible := wire.DefaultVerifyLimits()
-	_, err = verifyWireForInspect(t.Context(), frame, header, nil, nil, compatible)
+	_, err = verifyWireForInspect(t.Context(), frame, header, nil, nil, nil, compatible)
 	require.NoError(t, err)
 
 	strict := wire.DefaultVerifyLimits(wire.WithStrictCanonical())
-	diagnostic, err := verifyWireForInspect(t.Context(), frame, header, nil, nil, strict)
+	diagnostic, err := verifyWireForInspect(t.Context(), frame, header, nil, nil, nil, strict)
 	require.ErrorIs(t, err, wire.ErrInvalidDirectory)
 	assert.Equal(t, wire.PhaseDirectory, diagnostic.Phase)
 
 	frame[descriptor+rawDescriptorKindOffset] = 0
-	_, err = verifyWireForInspect(t.Context(), frame, header, nil, nil, compatible)
+	_, err = verifyWireForInspect(t.Context(), frame, header, nil, nil, nil, compatible)
 	require.ErrorIs(t, err, wire.ErrInvalidDirectory)
 }
 
@@ -775,7 +776,7 @@ func TestInspect16ByteDescriptorOverflow(t *testing.T) {
 	binary.LittleEndian.PutUint32(frame[tableDescriptor+rawDescriptorLengthOrStrideOffset:], 8)
 
 	limits := wire.DefaultVerifyLimits()
-	diagnostic, verifyErr := verifyWireForInspect(t.Context(), frame, decodeRawHeader(frame), nil, nil, limits)
+	diagnostic, verifyErr := verifyWireForInspect(t.Context(), frame, decodeRawHeader(frame), nil, nil, nil, limits)
 	require.ErrorIs(t, verifyErr, wire.ErrBoundsViolation)
 	assert.Equal(t, wire.PhaseDirectory, diagnostic.Phase)
 }
@@ -834,7 +835,7 @@ func FuzzVerifyWireForInspectMatchesWire(f *testing.F) {
 		}
 		header := decodeRawHeader(frame)
 		limits := buildInspectLimits(inspectFlags{strict: strict}, header)
-		_, got := verifyWireForInspect(t.Context(), frame, header, nil, nil, limits)
+		_, got := verifyWireForInspect(t.Context(), frame, header, nil, nil, nil, limits)
 		want := wireStructureVerdict(frame, limits)
 		require.Equal(t, want == nil, got == nil, "inspect: %v, wire: %v", got, want)
 	})
@@ -889,4 +890,58 @@ func TestInspectJSONFlagReportsStructureDiagnostic(t *testing.T) {
 	assert.Equal(t, exitFailure, code)
 	assert.Contains(t, stderr.String(), "verify failed: phase=")
 	assert.Empty(t, stdout.String())
+}
+
+func TestInspectSaltFlag(t *testing.T) {
+	t.Parallel()
+
+	directory := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(directory, "sample.pwk"), []byte(testSchemaV0), 0o600))
+	definition, err := periwinkle.Parse([]byte(testSchemaV0))
+	require.NoError(t, err)
+	salt := []byte("tenant-a")
+	identity, err := definition.Identity(salt)
+	require.NoError(t, err)
+	salted := buildValidWireForSchema(t, definition, false)
+	binary.LittleEndian.PutUint64(salted[16:24], identity.CompatibilityID)
+	copy(salted[32:48], identity.Fingerprint[:])
+	require.NoError(t, os.WriteFile(filepath.Join(directory, "salted.pwkbin"), salted, 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(directory, "plain.pwkbin"), buildValidWireForSchema(t, definition, false), 0o600))
+
+	saltHex := hex.EncodeToString(salt)
+	testCases := []struct {
+		name       string
+		wantOutput string
+		wantError  string
+		arguments  []string
+		wantCode   int
+	}{
+		{name: "correct salt as JSON", arguments: []string{"--json", "--salt", saltHex, "salted.pwkbin"}, wantCode: exitSuccess, wantOutput: `"payload":{`},
+		{name: "correct salt in strict mode", arguments: []string{"--json", "--strict", "--salt", saltHex, "salted.pwkbin"}, wantCode: exitSuccess, wantOutput: `"payload":{`},
+		{name: "correct salt as text", arguments: []string{"--salt", saltHex, "salted.pwkbin"}, wantCode: exitSuccess, wantOutput: "structure: OK"},
+		{name: "wrong salt", arguments: []string{"--json", "--salt", hex.EncodeToString([]byte("tenant-b")), "salted.pwkbin"}, wantCode: exitFailure, wantError: "schema mismatch"},
+		{name: "missing salt", arguments: []string{"--json", "salted.pwkbin"}, wantCode: exitFailure, wantError: "schema mismatch"},
+		{name: "salt on an unsalted frame", arguments: []string{"--json", "--salt", saltHex, "plain.pwkbin"}, wantCode: exitFailure, wantError: "schema mismatch"},
+		{name: "invalid hexadecimal", arguments: []string{"--json", "--salt", "zz", "salted.pwkbin"}, wantCode: exitUsage, wantError: "hexadecimal"},
+		{
+			name:      "oversized salt",
+			arguments: []string{"--json", "--salt", strings.Repeat("ab", periwinkle.MaxInspectSaltBytes+1), "salted.pwkbin"},
+			wantCode:  exitUsage,
+			wantError: "exceeds maximum length",
+		},
+	}
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+			arguments := append([]string{"inspect", "--root", directory, "--schema", "sample.pwk"}, testCase.arguments...)
+			code, stdout, stderr := runCLI(arguments, "")
+			require.Equal(t, testCase.wantCode, code, "stderr: %s", stderr)
+			assert.Contains(t, stdout, testCase.wantOutput)
+			assert.Contains(t, strings.ToLower(stderr), testCase.wantError)
+		})
+	}
+
+	code, _, stderr := runCLI([]string{"inspect", "--root", directory, "--salt", saltHex, "salted.pwkbin"}, "")
+	assert.Equal(t, exitUsage, code)
+	assert.Contains(t, stderr, "--salt requires --schema")
 }

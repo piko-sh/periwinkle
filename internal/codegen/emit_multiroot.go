@@ -91,8 +91,7 @@ func (e *emitter) checkMultiRootShape() error {
 	return nil
 }
 
-// emitMultiRootConstants writes the schema identity, root IDs and kinds, and layout
-// constants.
+// emitMultiRootConstants declares the schema identity, layout and per-root limits.
 //
 // Each root exposes the same fingerprint and compatibility ID under its own names.
 func (e *emitter) emitMultiRootConstants() {
@@ -120,6 +119,9 @@ func (e *emitter) emitMultiRootConstants() {
 	if e.scope.surface.saltedIdentity() {
 		e.valueSpecification(e.internalSymbol("CanonicalAST"), nil, formatByteSliceLiteral(e.schema.CanonicalASTBytes))
 		e.valueSpecification(e.internalSymbol("LineageAST"), nil, formatByteSliceLiteral(e.schema.LineageASTBytes))
+	}
+	for _, root := range e.roots {
+		e.emitLimitsPresetSpecification(root)
 	}
 	e.end()
 }

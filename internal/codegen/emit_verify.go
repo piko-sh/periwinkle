@@ -75,7 +75,7 @@ func (e *emitter) emitVerifyHeader(slotCount string, sectionMetadata string) {
 	fallbackLimits := identifier("fallbackLimits")
 	activeLimits := identifier("activeLimits")
 	e.add(local(token.VAR, fallbackLimits.Name, wireVerifyLimits))
-	e.add(set(activeLimits, token.DEFINE, invoke(wireResolveVerifyLimits, limitsID, unary(token.AND, fallbackLimits))))
+	e.add(set(activeLimits, token.DEFINE, invoke(wireResolveVerifyLimits, e.limitsArgument(), unary(token.AND, fallbackLimits))))
 	e.add(local(token.VAR, headerID.Name, wireHeader))
 	e.add(set(errID, token.DEFINE, invoke(wireOpenHeaderNormalisedAndVerifyChecksumInto, bufferID, activeLimits, unary(token.AND, headerID))))
 	e.begin(when(errNotNil()))

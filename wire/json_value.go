@@ -21,6 +21,21 @@ package wire
 import (
 	"encoding/binary"
 	"strconv"
+	"time"
+)
+
+const (
+	// jsonTimeLayout formats the local date and time of a ValueTime without a zone.
+	jsonTimeLayout = "2006-01-02T15:04:05.999999999"
+
+	// secondsPerMinute converts zone offsets between seconds and minutes.
+	secondsPerMinute = 60
+
+	// minutesPerHour converts zone offsets between minutes and hours.
+	minutesPerHour = 60
+
+	// twoDigitBoundary is the smallest two-digit decimal number.
+	twoDigitBoundary = 10
 )
 
 // appendWireDynamicValue reads a 4-byte dynamic value reference and formats it natively
@@ -153,7 +168,7 @@ type jsonValueWalk struct {
 // Takes depth (uint32) which gives the nesting depth of ref inside the value.
 //
 // Returns []byte which contains the updated output buffer on success.
-// Returns error which reports depth, byte, bounds or kind problems.
+// Returns error which reports a limit violation, invalid reference, kind or time offset.
 func (j *jsonValueWalk) appendValue(ref uint32, destination []byte, depth uint32) ([]byte, error) {
 	w := j.walker
 	if depth > w.maxDepth {
@@ -185,6 +200,13 @@ func (j *jsonValueWalk) appendValue(ref uint32, destination []byte, depth uint32
 		destination = strconv.AppendUint(destination, payload, jsonDecimalBase)
 	case ValueFloat:
 		destination = appendScalarBitsJSON(destination, JSONKindF64, payload)
+	case ValueTime:
+		offset := valueNodeTimeOffset(node)
+		if !validValueTimeOffset(offset) {
+			return nil, ErrInvalidValue
+		}
+		//nolint:gosec // The cast preserves the two's complement bits.
+		destination = appendJSONValueTime(destination, int64(payload), offset)
 	case ValueString:
 		raw, err := w.stringBytes(uint32(payload)) //nolint:gosec // the low word holds the StringRef
 		if err != nil {
@@ -290,4 +312,47 @@ func (w *jsonWalker) appendLimited(destination []byte) ([]byte, error) {
 		return nil, ErrLimitExceeded
 	}
 	return destination, nil
+}
+
+// appendJSONValueTime appends a quoted RFC 3339 timestamp with nanosecond precision.
+//
+// RFC 3339 offsets use whole minutes. Truncating the offset towards zero and adjusting
+// the local time by the same amount preserves the instant.
+//
+// Takes destination ([]byte) which receives the JSON string.
+// Takes nanos (int64) which is the time in nanoseconds since the Unix epoch.
+// Takes offset (int32) which is the zone offset east of UTC in seconds.
+//
+// Returns []byte which contains the updated output buffer.
+func appendJSONValueTime(destination []byte, nanos int64, offset int32) []byte {
+	minutes := int(offset) / secondsPerMinute
+	local := time.Unix(0, nanos).UTC().Add(time.Duration(minutes*secondsPerMinute) * time.Second)
+	destination = append(destination, '"')
+	destination = local.AppendFormat(destination, jsonTimeLayout)
+	if minutes == 0 {
+		return append(destination, 'Z', '"')
+	}
+	sign := byte('+')
+	if minutes < 0 {
+		sign = '-'
+		minutes = -minutes
+	}
+	destination = append(destination, sign)
+	destination = appendTwoDigits(destination, minutes/minutesPerHour)
+	destination = append(destination, ':')
+	destination = appendTwoDigits(destination, minutes%minutesPerHour)
+	return append(destination, '"')
+}
+
+// appendTwoDigits appends two decimal digits with a leading zero when needed.
+//
+// Takes destination ([]byte) which receives the digits.
+// Takes number (int) which ranges from 0 to 99.
+//
+// Returns []byte which contains the updated output buffer.
+func appendTwoDigits(destination []byte, number int) []byte {
+	if number < twoDigitBoundary {
+		destination = append(destination, '0')
+	}
+	return strconv.AppendInt(destination, int64(number), jsonDecimalBase)
 }

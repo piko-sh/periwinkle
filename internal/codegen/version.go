@@ -24,21 +24,43 @@ import (
 )
 
 const (
-	// GeneratorVersion gives the fallback semantic version in each generated file's header.
-	GeneratorVersion = "0.2.0"
+	// DevelopmentVersion identifies builds with no usable release or module version.
+	DevelopmentVersion = "0.0.0-devel"
 
 	// modulePath identifies the Periwinkle Go module in runtime build metadata.
 	modulePath = "piko.sh/periwinkle"
 )
 
-// ResolveModuleVersion returns the semantic version of the Periwinkle module from Go
-// build information, falling back to GeneratorVersion for development builds.
+var (
+	// stampedVersion holds the release version supplied by the linker, or is empty.
+	stampedVersion string
+)
+
+// ResolveModuleVersion prefers the release stamp over the Periwinkle module version.
 //
-// Returns string which contains the version without a leading "v".
+// Returns string which omits the leading "v" and build metadata, or DevelopmentVersion if
+// neither source provides a usable version.
 func ResolveModuleVersion() string {
+	if cleaned := cleanModuleVersion(stampedVersion); cleaned != "" {
+		return cleaned
+	}
 	info, ok := debug.ReadBuildInfo()
 	if !ok {
-		return GeneratorVersion
+		return DevelopmentVersion
+	}
+	return versionFromBuildInfo(info)
+}
+
+// versionFromBuildInfo finds Periwinkle as the main module or a dependency.
+//
+// A replacement supplies its own version. A local replacement has no version.
+//
+// Takes info (*debug.BuildInfo) which supplies the build information, or nil.
+//
+// Returns string which holds the normalised version or DevelopmentVersion if unknown.
+func versionFromBuildInfo(info *debug.BuildInfo) string {
+	if info == nil {
+		return DevelopmentVersion
 	}
 	if info.Main.Path == modulePath {
 		if cleaned := cleanModuleVersion(info.Main.Version); cleaned != "" {
@@ -46,7 +68,7 @@ func ResolveModuleVersion() string {
 		}
 	}
 	for _, dependency := range info.Deps {
-		if dependency.Path != modulePath {
+		if dependency == nil || dependency.Path != modulePath {
 			continue
 		}
 		version := dependency.Version
@@ -57,7 +79,7 @@ func ResolveModuleVersion() string {
 			return cleaned
 		}
 	}
-	return GeneratorVersion
+	return DevelopmentVersion
 }
 
 // resolveGeneratorVersion chooses the header version from an override or build metadata.

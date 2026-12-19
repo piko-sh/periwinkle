@@ -488,5 +488,5 @@ type Packet record {
 	assert.NotContains(t, text, "copied := *limits")
 	assert.NotContains(t, text, "computedIdentity")
 	assert.Contains(t, text, "identity = new(NewPacketIdentity(")
-	assert.Contains(t, text, "if options.Limits == nil {\n\t\toptions.Limits = e.limits\n\t}")
+	assert.Contains(t, text, "wire.PrepareEncodeOptions(&options, e.limits)")
 }

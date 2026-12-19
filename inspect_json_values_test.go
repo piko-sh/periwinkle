@@ -47,7 +47,7 @@ type checkerFixture struct {
 }
 
 func (f *checkerFixture) checker(strict bool) *inspectValueChecker {
-	return &inspectValueChecker{definition: f.definition, jsonSchema: f.jsonSchema, frame: f.frame, strict: strict}
+	return &inspectValueChecker{definition: f.definition, jsonSchema: f.jsonSchema, frame: *f.frame, strict: strict}
 }
 
 func (f *checkerFixture) check(strict bool) error {

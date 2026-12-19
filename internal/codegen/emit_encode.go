@@ -373,6 +373,9 @@ func (e *emitter) emitEncoderStruct() *ast.StructType {
 	}
 	if e.scope.surface.verifyOnEncode() {
 		e.member(parameter(pointerTo(wireVerifyLimits), limitsID.Name))
+		if e.encoderUsesPlanLimits() {
+			e.member(parameter(pointerTo(wireVerifyLimits), planLimitsField))
+		}
 	}
 	e.emitEncoderMapFields()
 	e.emitEncoderQueueFields()
@@ -847,7 +850,7 @@ func (e *emitter) emitCheckEncoded() {
 		e.checkEncodedFunctionName(), nil,
 		signature(inputs, parameters(parameter(errorID))),
 	)
-	if e.scope.surface.verifyOnEncodeDefault {
+	if e.encoderPresetDefault() {
 		e.add(local(token.VAR, limitsID.Name, wireVerifyLimits))
 		e.begin(when(binaryExpression(selector(optionsID, symbolLimitsField), token.NEQ, nilID)))
 		e.add(set(limitsID, token.ASSIGN, unary(token.MUL, selector(optionsID, symbolLimitsField))))
@@ -868,14 +871,12 @@ func (e *emitter) emitCheckEncoded() {
 	e.end()
 }
 
-// emitEncodeLimitsCheck verifies the written frame when the caller passed
-// wire.WithEncodeLimits, the encoder holds limits, or verify_on_encode_default is set,
-// and drops the frame when verification fails.
+// emitEncodeLimitsCheck generates the final check that discards a frame on failure.
 //
-// The encoder core method copies the encoder limits into options before writing, so
-// options.Limits already holds the limits that apply.
+// The check runs when the caller or encoder supplies limits or the schema enables
+// verification by default.
 //
-// Takes identityArgument (ast.Expr) which passes the identity pointer or nil.
+// Takes identityArgument (ast.Expr) which supplies the identity pointer or nil.
 func (e *emitter) emitEncodeLimitsCheck(identityArgument ast.Expr) {
 	if !e.scope.surface.verifyOnEncode() {
 		return
@@ -890,7 +891,7 @@ func (e *emitter) emitEncodeLimitsCheck(identityArgument ast.Expr) {
 		errNotNil(), blockOf(set(outputID, token.ASSIGN, nilID)), nil,
 	)
 	var condition ast.Expr = binaryExpression(errID, token.EQL, nilID)
-	if !e.scope.surface.verifyOnEncodeDefault {
+	if !e.encoderPresetDefault() {
 		condition = binaryExpression(condition, token.LAND, binaryExpression(selector(optionsID, symbolLimitsField), token.NEQ, nilID))
 	}
 	e.add(ifStatement(nil, condition, blockOf(checkStatement), nil))
@@ -979,15 +980,7 @@ func (e *emitter) emitEncoderCoreMethod(name string, hasIdentity, hasReusable bo
 		signature(methodParameters, parameters(parameter(byteSliceType()), parameter(errorID))),
 	)
 	e.add(returnIf(binaryExpression(rootID, token.EQL, nilID), nilID, wireErrInvalidValue))
-	if e.scope.surface.verifyOnEncode() {
-		e.add(ifStatement(
-			nil, binaryExpression(selector(optionsID, symbolLimitsField), token.EQL, nilID),
-			blockOf(set(selector(optionsID, symbolLimitsField), token.ASSIGN, selector(encoderReceiverID, limitsID.Name))),
-			nil,
-		))
-	} else {
-		e.add(returnIf(binaryExpression(selector(optionsID, symbolLimitsField), token.NEQ, nilID), nilID, wireErrUnsupportedFlags))
-	}
+	e.emitEncoderLimitsPrologue()
 	fixed := e.fixedRoot()
 	if !fixed && hasReusable {
 		e.begin(when(reusableID))
@@ -1021,6 +1014,23 @@ func (e *emitter) emitEncoderCoreMethod(name string, hasIdentity, hasReusable bo
 	}
 	e.add(giveBack(outputID, errID))
 	e.end()
+}
+
+// emitEncoderLimitsPrologue selects the encoder's limits and required frame features.
+//
+// Per-call limits take precedence over encoder limits. The package default applies only
+// with verify_on_encode_default. Without verification support, the encoder rejects
+// explicit limits with wire.ErrUnsupportedFlags.
+func (e *emitter) emitEncoderLimitsPrologue() {
+	if !e.scope.surface.verifyOnEncode() {
+		e.add(returnIf(binaryExpression(selector(optionsID, symbolLimitsField), token.NEQ, nilID), nilID, wireErrUnsupportedFlags))
+		return
+	}
+	var encoderLimits ast.Expr = selector(encoderReceiverID, limitsID.Name)
+	if e.encoderPresetDefault() {
+		encoderLimits = invoke(selector(identifier(e.limitsPresetName()), presetResolveMethod), encoderLimits)
+	}
+	e.add(evaluate(invoke(selector(wireID, "PrepareEncodeOptions"), unary(token.AND, optionsID), encoderLimits)))
 }
 
 // emitEncoderReusableCleanup resets scratch buffers and releases oversized allocations
@@ -1062,10 +1072,18 @@ func (e *emitter) emitEncoderPreparation(rootStringSlotCount int, reusableID *as
 		),
 		giveBack(nilID, errID),
 	)
-	e.add(ifStatement(
-		set(errID, token.DEFINE, invoke(selector(encoderReceiverID, "pwkPlan"), arguments...)), errNotNil(),
-		errorBody, nil,
-	))
+	if e.scope.surface.verifyOnEncode() && e.encoderUsesPlanLimits() {
+		planLimits := selector(encoderReceiverID, planLimitsField)
+		e.add(set(planLimits, token.ASSIGN, selector(optionsID, symbolLimitsField)))
+		e.add(set(errID, token.DEFINE, invoke(selector(encoderReceiverID, "pwkPlan"), arguments...)))
+		e.add(set(planLimits, token.ASSIGN, nilID))
+		e.add(ifStatement(nil, errNotNil(), errorBody, nil))
+	} else {
+		e.add(ifStatement(
+			set(errID, token.DEFINE, invoke(selector(encoderReceiverID, "pwkPlan"), arguments...)), errNotNil(),
+			errorBody, nil,
+		))
+	}
 	if e.rootHasStrings() {
 		e.add(evaluate(invoke(selector(encoderStringTable, "Finalise"))))
 	}

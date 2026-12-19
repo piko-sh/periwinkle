@@ -56,6 +56,9 @@ const (
 
 	// compatibilityCommand names the subcommand that compares schemas or lineages.
 	compatibilityCommand = "compatibility"
+
+	// currentDirectory names the sandbox root itself in root-relative paths.
+	currentDirectory = "."
 )
 
 var (
@@ -489,10 +492,10 @@ func loadAndVetSchema(ctx context.Context,
 	return parsed, exitSuccess
 }
 
-// schemaParseOptionsWithImports builds ParseOption values with safedisk import loading.
+// schemaParseOptionsWithImports sets the import root and schema byte limits.
 //
-// Imports resolve against rootDirectory when it is set, and otherwise against
-// entryDirectory.
+// With --root, the sandbox resolves imports relative to that root exactly once.
+// Otherwise, imports resolve relative to the entry schema.
 //
 // Takes rootDirectory (string) which confines access and is the import root when set.
 // Takes entryDirectory (string) which locates the entry schema's directory.
@@ -511,9 +514,9 @@ func schemaParseOptionsWithImports(
 	remaining *int64,
 ) []periwinkle.ParseOption {
 	options := schemaParseOptions(maxBytes)
-	importRoot := rootDirectory
-	if importRoot == "" {
-		importRoot = entryDirectory
+	importRoot := entryDirectory
+	if rootDirectory != "" {
+		importRoot = currentDirectory
 	}
 	loader := &safediskImportLoader{
 		remaining:     remaining,

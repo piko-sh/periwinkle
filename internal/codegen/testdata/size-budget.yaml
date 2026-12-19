@@ -1,42 +1,42 @@
 fixtures:
     artefact_meta.pwk:
         artefact_meta_pwk.go:
-            lines: 2849
-            bytes: 147115
+            lines: 2855
+            bytes: 148006
     bytecode.pwk:
         bytecode_pwk.go:
-            lines: 8645
-            bytes: 499582
+            lines: 8651
+            bytes: 500533
     collection.pwk:
         collection_pwk.go:
-            lines: 1188
-            bytes: 53801
+            lines: 1194
+            bytes: 54772
     i18n.pwk:
         i18n_pwk.go:
-            lines: 1996
-            bytes: 94481
+            lines: 2002
+            bytes: 95372
     manifest.pwk:
         manifest_pwk.go:
-            lines: 5451
-            bytes: 322597
+            lines: 5457
+            bytes: 323408
     search_index.pwk:
         search_index_pwk.go:
-            lines: 2289
-            bytes: 114710
+            lines: 2295
+            bytes: 115581
     telemetry.pwk:
         telemetry_pwk.go:
-            lines: 6560
-            bytes: 340845
+            lines: 6572
+            bytes: 342606
     template_ast.pwk:
         template_ast_pwk.go:
-            lines: 16162
-            bytes: 866341
+            lines: 16168
+            bytes: 867212
     type_data.pwk:
         type_data_pwk.go:
-            lines: 6204
-            bytes: 347036
+            lines: 6210
+            bytes: 347847
     workflow_replay.pwk:
         workflow_replay_pwk.go:
-            lines: 1842
-            bytes: 87864
+            lines: 1848
+            bytes: 88735
 note: Generated sizes with default options. go test ./internal/codegen -run TestGeneratedSizeBudget -update rewrites this file.

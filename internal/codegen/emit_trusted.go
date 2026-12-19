@@ -25,6 +25,17 @@ import (
 	"piko.sh/periwinkle/internal/schema"
 )
 
+const (
+	// trustedFullSuffix ends the name of Open<Root>TrustedFull.
+	trustedFullSuffix = "TrustedFull"
+
+	// skipIdentitySuffix identifies the opener that skips schema identity checks.
+	skipIdentitySuffix = "SkipIdentity"
+
+	// trustedFullSymbol names the shared body of the Open<Root>TrustedFull variants.
+	trustedFullSymbol = "OpenTrustedFull"
+)
+
 // emitTrustedRoot generates a view that borrows only the root record.
 //
 // Takes root (string) which names the scoped root type.
@@ -76,51 +87,80 @@ func (e *emitter) emitTrustedRoot(root string) {
 	e.emitTrustedFullOpen(root)
 }
 
-// emitTrustedFullOpen generates Open<Root>TrustedFull, which returns a full <Root>View
-// without the checksum, UTF-8 and strict canonical checks of Open<Root>.
+// emitTrustedFullOpen generates full borrowed views for trusted frames.
 //
-// The function still checks the header, the directory, the slab offset tables, every
-// record reference and any dynamic value graph, so a damaged frame returns an error
-// instead of making a later accessor panic. It suits frames that the program wrote itself
-// or received over an authenticated channel, where the cost of full verification is not
-// wanted.
+// Open<Root>TrustedFull checks the unsalted schema identity. The SkipIdentity variant
+// omits that check. Both check bounds and references before exposing the view to prevent
+// accessor panics. They skip checksum, UTF-8 and strict canonical checks.
 //
 // Takes root (string) which names the scoped root type.
 func (e *emitter) emitTrustedFullOpen(root string) {
+	results := parameters(parameter(identifier(root+viewSuffix)), parameter(errorID))
+	for _, variant := range []struct {
+		check  *ast.Ident
+		suffix string
+	}{{check: trueID, suffix: ""}, {check: falseID, suffix: skipIdentitySuffix}} {
+		e.beginFunction(openPrefix+root+trustedFullSuffix+variant.suffix, nil, signature(parameters(parameterBuffer(), parameterLimits()), results))
+		e.add(giveBack(invoke(identifier(e.trustedFullFunctionName()), bufferID, limitsID, variant.check)))
+		e.end()
+	}
+	e.emitTrustedFullBody(root)
+}
+
+// trustedFullFunctionName identifies the helper shared by both trusted full openers.
+//
+// Returns string which names the helper for this root and revision.
+func (e *emitter) trustedFullFunctionName() string {
+	if e.scope.typeSuffix == "" {
+		return "pwk" + trustedFullSymbol + e.rootName
+	}
+	return e.rootHelperName(e.internalSymbol(trustedFullSymbol))
+}
+
+// emitTrustedFullBody generates the body that the Open<Root>TrustedFull variants share.
+//
+// Takes root (string) which names the scoped root type.
+func (e *emitter) emitTrustedFullBody(root string) {
 	fullView := identifier(root + viewSuffix)
 	sectionSpecs := sliceOf(identifier(e.internalSymbol("SectionSpecs")), nil, nil)
+	trustedLimitsID := identifier("trustedLimits")
+	checkIdentityID := identifier("checkIdentity")
 	if e.fixedLeafView() {
 		e.rocqLine("allocates 0 claim=P-CODEGEN-PERF")
 	}
 	e.beginFunction(
-		openPrefix+root+"TrustedFull", nil,
-		signature(parameters(parameterBuffer()), parameters(parameter(fullView), parameter(errorID))),
+		e.trustedFullFunctionName(), nil,
+		signature(
+			parameters(parameterBuffer(), parameterLimits(), parameter(boolID, checkIdentityID.Name)),
+			parameters(parameter(fullView), parameter(errorID)),
+		),
 	)
 	e.add(local(token.VAR, viewID.Name, fullView))
+	sectionsReference := e.rootDocSelect(viewID, sectionsID.Name)
 	if e.fixedLeafView() {
 		e.add(local(token.VAR, sectionsID.Name, arrayOf(identifier(e.symbolSlotCount()), identifier(e.symbolSectionMetadata()))))
-		e.add(ifStatement(
-			multiSet(expressions(blankID, errID), token.DEFINE, invoke(
-				selector(wireID, "OpenTrustedDirectory"), bufferID, sectionSpecs, identifier(rootSectionIDConstant(root)), sliceOf(sectionsID, nil, nil),
-			)),
-			errNotNil(), blockOf(giveBack(composite(fullView), errID)), nil,
-		))
+		sectionsReference = sectionsID
+	}
+	identity := composite(selector(wireID, "TrustedIdentity"),
+		keyed(identifier("CompatibilityID"), identifier(expectedCompatibilityConstant(root))),
+		keyed(identifier("Fingerprint"), identifier(expectedFingerprintVariable(root))),
+		keyed(identifier("Check"), checkIdentityID),
+	)
+	trustedResult := trustedLimitsID
+	if e.fixedLeafView() {
+		trustedResult = blankID
+	}
+	e.add(multiSet(expressions(trustedResult, errID), token.DEFINE, invoke(
+		selector(wireID, "OpenTrustedFrame"), bufferID, sectionSpecs, identifier(rootSectionIDConstant(root)), sliceOf(sectionsReference, nil, nil),
+		e.limitsArgument(), identity,
+	)))
+	e.add(returnIf(errNotNil(), composite(fullView), errID))
+	if e.fixedLeafView() {
 		e.emitFixedLeafViewInitialisation(sectionsID)
 		e.add(giveBack(viewID, nilID))
 		e.end()
 		return
 	}
-	sectionsReference := e.rootDocSelect(viewID, sectionsID.Name)
-	e.add(ifStatement(
-		multiSet(expressions(blankID, errID), token.DEFINE, invoke(
-			selector(wireID, "OpenTrustedDirectory"), bufferID, sectionSpecs, identifier(rootSectionIDConstant(root)), sliceOf(sectionsReference, nil, nil),
-		)),
-		errNotNil(), blockOf(giveBack(composite(fullView), errID)), nil,
-	))
-	trustedLimitsID := identifier("trustedLimits")
-	e.add(set(trustedLimitsID, token.DEFINE, invoke(selector(wireID, "DefaultVerifyLimits"))))
-	e.add(set(selector(trustedLimitsID, "Mode"), token.ASSIGN, selector(wireID, "VerifyCompatible")))
-	e.add(set(selector(trustedLimitsID, "SkipUTF8Check"), token.ASSIGN, trueID))
 	if e.rootHasStrings() {
 		e.emitTrustedSlabInit(e.stringSlot, fullView, "string", "VerifyStringSlab", trustedLimitsID)
 	}
@@ -128,6 +168,16 @@ func (e *emitter) emitTrustedFullOpen(root string) {
 		e.emitTrustedSlabInit(e.blobSlot, fullView, "blob", "VerifyBlobSlab", trustedLimitsID)
 	}
 	e.emitTrustedRecordsCheck(fullView, sectionsReference, trustedLimitsID)
+	e.emitTrustedFullViewInitialisation(sectionsReference, trustedLimitsID)
+	e.add(giveBack(viewID, nilID))
+	e.end()
+}
+
+// emitTrustedFullViewInitialisation binds the view to its frame and root record.
+//
+// Takes sectionsReference (ast.Expr) which selects the populated section table.
+// Takes trustedLimitsID (*ast.Ident) which supplies the view's depth limit.
+func (e *emitter) emitTrustedFullViewInitialisation(sectionsReference ast.Expr, trustedLimitsID *ast.Ident) {
 	e.add(set(e.rootDocSelect(viewID, bufferID.Name), token.ASSIGN, bufferID))
 	rootSection := &e.schema.Sections[e.root.Slot]
 	e.add(set(identifier(symbolRootMetadata), token.DEFINE, indexed(sectionsReference, identifier(e.slotConstant(rootSection)))))
@@ -139,12 +189,10 @@ func (e *emitter) emitTrustedFullOpen(root string) {
 			sliceOf(bufferID, identifier(symbolRootOffset), binaryExpression(identifier(symbolRootOffset), token.ADD, integer(e.root.Epoch0Stride))),
 		),
 	))
-	e.add(set(e.rootDocSelect(viewID, maxDepthID.Name), token.ASSIGN, selector(wireID, "DefaultMaxDepth")))
+	e.add(set(e.rootDocSelect(viewID, maxDepthID.Name), token.ASSIGN, selector(trustedLimitsID, "MaxDepth")))
 	if e.schema.UsesValue {
 		e.add(evaluate(invoke(e.rootDocSelect(viewID, symbolInitValues))))
 	}
-	e.add(giveBack(viewID, nilID))
-	e.end()
 }
 
 // emitTrustedRecordsCheck runs the generated record checks in compatible mode over the

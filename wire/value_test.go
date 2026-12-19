@@ -20,9 +20,11 @@ package wire
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"math"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -159,7 +161,10 @@ func TestValueKindNamesAndValidity(t *testing.T) {
 	assert.Equal(t, "Map", ValueMap.String())
 	assert.Equal(t, "Null", ValueNull.String())
 	assert.Equal(t, "ValueKind(42)", ValueKind(42).String())
+	assert.Equal(t, "Time", ValueTime.String())
 	assert.True(t, ValueMap.Valid())
+	assert.True(t, ValueTime.Valid())
+	assert.False(t, ValueKind(ValueTime+1).Valid())
 	assert.False(t, ValueKind(42).Valid())
 }
 
@@ -844,4 +849,132 @@ func FuzzVerifyValueSectionsNoPanic(f *testing.F) {
 		require.LessOrEqual(t, counts.Nodes, uint64(nodeCount), "decoding never adds nodes")
 		require.LessOrEqual(t, counts.MapEntries, uint64(mapCount), "decoding never adds map entries")
 	})
+}
+
+func TestValueTimeRoundTripKeepsOffset(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		when time.Time
+		name string
+	}{
+		{name: "positive offset", when: time.Date(2026, 1, 2, 3, 4, 5, 6, time.FixedZone("CET", 3600))},
+		{name: "negative offset with seconds", when: time.Date(1900, 5, 6, 7, 8, 9, 0, time.FixedZone("", -17762))},
+		{name: "utc", when: time.Date(2262, 4, 11, 23, 47, 16, 854775807, time.UTC)},
+		{name: "earliest", when: time.Unix(0, math.MinInt64)},
+		{name: "largest offset", when: time.Unix(0, 0).In(time.FixedZone("", MaxValueTimeOffset))},
+		{name: "smallest offset", when: time.Unix(0, 0).In(time.FixedZone("", -MaxValueTimeOffset))},
+	}
+	for _, testCase := range tests {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			value := TimeValue(testCase.when)
+			assert.Equal(t, ValueTime, value.Kind())
+			owned, ok := value.AsTime()
+			require.True(t, ok)
+			assert.True(t, owned.Equal(testCase.when))
+			_, wantOffset := testCase.when.Zone()
+			_, gotOffset := owned.Zone()
+			assert.Equal(t, wantOffset, gotOffset)
+
+			table, ref := encodeTestValue(t, ListValue(value), nil)
+			require.NoError(t, verifyValueTable(&table, ref, nil))
+			view := NewValueView(&table, ref).ListAt(0)
+			assert.Equal(t, ValueTime, view.Kind())
+			nanos, offset, ok := view.AsTimeParts()
+			require.True(t, ok)
+			assert.Equal(t, testCase.when.UnixNano(), nanos)
+			assert.Equal(t, int32(wantOffset), offset)
+			read, ok := view.AsTime()
+			require.True(t, ok)
+			assert.True(t, read.Equal(testCase.when))
+			decoded, ok := view.Decode().AsTime()
+			require.True(t, ok)
+			assert.True(t, decoded.Equal(testCase.when))
+			_, decodedOffset := decoded.Zone()
+			assert.Equal(t, wantOffset, decodedOffset)
+		})
+	}
+}
+
+func TestValueTimeZeroOffsetReadsAsUTC(t *testing.T) {
+	t.Parallel()
+
+	read, ok := TimeValue(time.Unix(5, 0).In(time.FixedZone("GMT", 0))).AsTime()
+	require.True(t, ok)
+	assert.Equal(t, time.UTC, read.Location())
+	_, _, ok = NewValueView(nil, 0).AsTimeParts()
+	assert.False(t, ok)
+	_, ok = IntValue(1).AsTime()
+	assert.False(t, ok)
+	_, ok = NewValueView(nil, 0).AsTime()
+	assert.False(t, ok)
+}
+
+func TestValueTimeOutOfRangeIsRejected(t *testing.T) {
+	t.Parallel()
+
+	for name, when := range map[string]time.Time{
+		"before 1678":      time.Date(1600, 1, 1, 0, 0, 0, 0, time.UTC),
+		"after 2262":       time.Date(2300, 1, 1, 0, 0, 0, 0, time.UTC),
+		"offset too large": time.Unix(0, 0).In(time.FixedZone("", MaxValueTimeOffset+1)),
+	} {
+		value := TimeValue(when)
+		assert.Equal(t, ValueTime, value.Kind(), name)
+		_, ok := value.AsTime()
+		assert.False(t, ok, name)
+		var stringsTable StringTable
+		var counts ValueCounts
+		require.ErrorIs(t, CollectValue(value, &stringsTable, &counts, nil), ErrInvalidValue, name)
+		writer := ValueWriter{Nodes: make([]byte, ValueNodeStride)}
+		_, err := writer.Write(value, nil)
+		require.ErrorIs(t, err, ErrInvalidValue, name)
+	}
+}
+
+func TestValueTimeNodeEncodingIsCanonical(t *testing.T) {
+	t.Parallel()
+
+	when := time.Date(2026, 1, 2, 3, 4, 5, 6, time.FixedZone("", -3600))
+	table, ref := encodeTestValue(t, TimeValue(when), nil)
+	require.Equal(t, uint32(1), ref)
+	node := table.Nodes
+	assert.Equal(t, byte(ValueTime), node[0])
+	assert.Equal(t, []byte{0, 0, 0}, node[1:4])
+	assert.Equal(t, uint32(0xffff_f1f0), binary.LittleEndian.Uint32(node[4:8]))
+	assert.Equal(t, uint64(when.UnixNano()), binary.LittleEndian.Uint64(node[8:16]))
+
+	tests := []struct {
+		want   error
+		mutate func([]byte)
+		name   string
+	}{
+		{name: "padding", want: ErrNonCanonical, mutate: func(node []byte) { node[2] = 1 }},
+		{name: "offset above range", want: ErrInvalidValue, mutate: func(node []byte) {
+			binary.LittleEndian.PutUint32(node[4:8], MaxValueTimeOffset+1)
+		}},
+		{name: "offset below range", want: ErrInvalidValue, mutate: func(node []byte) {
+			below := int32(-MaxValueTimeOffset - 1)
+			binary.LittleEndian.PutUint32(node[4:8], uint32(below))
+		}},
+	}
+	for _, testCase := range tests {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			broken, _ := encodeTestValue(t, TimeValue(when), nil)
+			testCase.mutate(broken.Nodes)
+			require.ErrorIs(t, verifyValueTable(&broken, 1, nil), testCase.want)
+			if errors.Is(testCase.want, ErrInvalidValue) {
+				view := NewValueView(&broken, 1)
+				_, err := view.DecodeWithLimits(nil)
+				require.ErrorIs(t, err, ErrInvalidValue)
+				_, _, ok := view.AsTimeParts()
+				assert.False(t, ok)
+				_, ok = view.AsTime()
+				assert.False(t, ok)
+			}
+		})
+	}
 }

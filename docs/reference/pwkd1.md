@@ -43,6 +43,7 @@ uvarint  = minimal unsigned LEB128
 | `0x0E` | LINK | The 32-byte `linkhash` of a `@dag` or `@shared` record |
 | `0x0F` | RECORD | uvarint(count), then count pairs of uvarint(field ID) and a node, IDs strictly increasing |
 | `0x10` | TAGGED | uvarint(union tag) and one node |
+| `0x11` | TIME | Unix nanoseconds (8 bytes) followed by the zone offset in seconds east of UTC (4 bytes). Both use big-endian two's complement. |
 
 Each node starts with its one-byte kind. Lengths count bytes. Counts give
 the number of elements, entries or fields.
@@ -60,7 +61,7 @@ the number of elements, entries or fields.
 | `[N]T`, `[]T` | LIST in index order | All zero, or empty |
 | `[]R` or `[]S` with `@sorted_by(K)` | LIST in key order. Repeated keys have no digest (`digest.ErrDuplicateKey`). | Empty |
 | `map[string]V` | MAP in bytewise key order. An absent `?V` value is UNIT. | Empty |
-| `value` | The node for the kind it holds: UNIT for `null`, FALSE or TRUE for `bool`, UINT for zero or more and NINT for less than zero (`int64`, `uint64`), FLOAT for `float64`, STRING, BYTES, LIST, or MAP in bytewise key order. | UNIT (`null`) |
+| `value` | The node for the stored kind, including TIME for timestamps. `null` uses UNIT. Integers use UINT for non-negative values and NINT for negative values. MAP keys follow bytewise order. | UNIT (`null`) |
 | struct | RECORD of its members by declaration ordinal | Every member absent |
 | record | RECORD, inline | Absent only when optional |
 | `@dag` or `@shared` record | LINK | Absent only when optional |

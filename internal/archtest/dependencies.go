@@ -110,9 +110,9 @@ var (
 
 	// wireStandard lists the standard packages the wire runtime may import.
 	wireStandard = []string{
-		"bytes", "crypto/sha256", "encoding/base64", "encoding/binary", "encoding/hex", "errors", "fmt",
+		"bytes", "crypto/sha256", "encoding", "encoding/base64", "encoding/binary", "encoding/hex", "errors", "fmt",
 		"hash/crc32", "hash/maphash", "iter", "math", "math/bits", "os", "reflect", "runtime", "slices",
-		"strconv", "strings", "unicode/utf8",
+		"strconv", "strings", "sync/atomic", "time", "unicode/utf8",
 	}
 
 	// digestStandard lists the standard packages the digest runtime may import.

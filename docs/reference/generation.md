@@ -13,10 +13,10 @@ files and budgets through the [CLI](cli.md#generate) or the
 | `--emit-decode-mode` | `WithDecodeMode` | `decode` | `full`. Use `root` to keep only root decoding or `none` to omit owned decoding. |
 | `--emit-decode` | `WithEmitDecode` | `decode` | Boolean form of the decode setting. `false` selects `none`. |
 | `--emit-partial-views` | `WithEmitPartialViews` | `partial` | On with views. Supplies partial record, section and directory views. |
-| `--emit-trusted-view` | `WithEmitTrustedView` | `trusted` | Follows partial views when unset. An explicit setting selects trusted root views independently. |
+| `--emit-trusted-view` | `WithEmitTrustedView` | `trusted` | Follows the partial view setting by default. Set it explicitly to enable or disable all [trusted openers](frame-apis.md#reading-a-verified-root) independently of partial views. |
 | `--emit-salted-identity` | `WithEmitSaltedIdentity` | `identity` | On. Supplies identity types, `WithIdentity` entry points and canonical schema literals for salts. |
 | `--emit-verify-on-encode` | `WithEmitVerifyOnEncode` | `verify_on_encode` | On. Lets the encoder verify the result when given `EncodeOptions.Limits` or `encoder.SetLimits`. |
-| | | `verify_on_encode_default` | Off. When on, and `verify_on_encode` is also on, encoders verify with `wire.DefaultVerifyLimits()` when the caller passes no limits. Only the `emit` block sets it. |
+| | | `verify_on_encode_default` | Off. Enable it in `emit` to verify with the [root's default limits](resource-limits.md#frame-verification) when no limits are supplied. Requires `verify_on_encode`. |
 | `--accessors` | `WithAccessors` | `accessors` | `all`. Selects optional getter families. |
 | `--emit-tests` | `WithEmitTests` | | Off. Supplies generated Go tests. |
 | `--emit-json-inspect` | `WithEmitJSONInspect` | | Off. Supplies JSON inspection helpers. |
@@ -36,6 +36,11 @@ start with a digit. It can only use the characters `0-9`, `A-Z`, `a-z`, `.`,
 generation fail with `periwinkle.ErrInvalidGeneratorVersion`. The header
 drops a leading `v` and any build metadata after `+`, such as `+dirty`, so
 the header does not depend on the state of the working tree.
+
+`periwinkle.ModuleVersion()` uses the release version embedded in the CLI,
+then the Periwinkle module version from Go build information. If neither is
+available, as with a local module replacement, the header uses
+`0.0.0-devel` (`periwinkle.Version`).
 
 ## Schema emit block
 

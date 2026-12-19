@@ -145,16 +145,16 @@ func (l *lineageEmitter) rootStepName(target lineageRootTarget, fromSuffix, toSu
 	return l.rootSymbol(target, lineageUpcastStep, fromSuffix+lineageUpcastHop+toSuffix)
 }
 
-// emitHeaderPreamble emits the limits fallback and the checked header read that every
-// lineage entry point starts with.
+// emitHeaderPreamble generates header and checksum checks for lineage functions.
 //
-// Takes failure (func(ast.Expr) []ast.Expr) which returns the results to give back when
-// the header fails, given the error expression.
-func (l *lineageEmitter) emitHeaderPreamble(failure func(err ast.Expr) []ast.Expr) {
+// Takes limits (ast.Expr) which supplies verification limits for the header.
+// Takes failure (func(err ast.Expr) []ast.Expr) which builds the return expressions for a
+// failed check.
+func (l *lineageEmitter) emitHeaderPreamble(limits ast.Expr, failure func(err ast.Expr) []ast.Expr) {
 	fallbackLimits := identifier(symbolFallbackLimits)
 	activeLimits := identifier(symbolActiveLimits)
 	l.add(local(token.VAR, fallbackLimits.Name, wireVerifyLimits))
-	l.add(set(activeLimits, token.DEFINE, invoke(wireResolveVerifyLimits, limitsID, unary(token.AND, fallbackLimits))))
+	l.add(set(activeLimits, token.DEFINE, invoke(wireResolveVerifyLimits, limits, unary(token.AND, fallbackLimits))))
 	l.add(local(token.VAR, headerID.Name, wireHeader))
 	l.add(set(errID, token.DEFINE, invoke(wireOpenHeaderNormalisedAndVerifyChecksumInto, bufferID, activeLimits, unary(token.AND, headerID))))
 	l.add(returnIf(errNotNil(), failure(errID)...))
@@ -310,7 +310,7 @@ func (l *lineageEmitter) emitDetectSchemaRevision() {
 		l.detectFunctionName(), nil,
 		signature(parameters(parameterBuffer(), parameterLimits(), parameterSalt()), parameters(parameter(identifier(l.revisionType())), parameter(wireHeader), parameter(errorID))),
 	)
-	l.emitHeaderPreamble(func(err ast.Expr) []ast.Expr {
+	l.emitHeaderPreamble(limitsID, func(err ast.Expr) []ast.Expr {
 		return []ast.Expr{identifier(l.unknownRevision()), composite(wireHeader), err}
 	})
 	l.add(set(revisionID, token.DEFINE, l.matchRevisionCall(unary(token.AND, headerID), invoke(identifier(l.sharedSymbol(lineageHelperActiveSalt)), saltID))))
@@ -338,7 +338,7 @@ func (l *lineageEmitter) emitRootDetectFunction(target lineageRootTarget) {
 		rootDetectFunctionName(target.name), nil,
 		signature(parameters(parameterBuffer(), parameterLimits(), parameterSalt()), parameters(parameter(identifier(l.revisionType())), parameter(wireHeader), parameter(errorID))),
 	)
-	l.emitHeaderPreamble(func(err ast.Expr) []ast.Expr {
+	l.emitHeaderPreamble(l.limitsArgument(target.name), func(err ast.Expr) []ast.Expr {
 		return []ast.Expr{identifier(l.unknownRevision()), composite(wireHeader), err}
 	})
 	l.add(set(revisionID, token.DEFINE, l.matchRevisionCall(unary(token.AND, headerID), invoke(identifier(l.sharedSymbol(lineageHelperActiveSalt)), saltID))))
@@ -365,7 +365,7 @@ func (l *lineageEmitter) emitRootVerifyFunctions(target lineageRootTarget) {
 	activeSalt := invoke(identifier(l.sharedSymbol(lineageHelperActiveSalt)), saltID)
 
 	l.beginFunction(lineageAPIVerify+target.name, nil, signature(parameters(parameterBuffer(), parameterLimits(), parameterSalt()), parameters(parameter(errorID))))
-	l.emitHeaderPreamble(func(err ast.Expr) []ast.Expr { return []ast.Expr{err} })
+	l.emitHeaderPreamble(l.limitsArgument(target.name), func(err ast.Expr) []ast.Expr { return []ast.Expr{err} })
 	l.add(set(activeSaltID, token.DEFINE, activeSalt))
 	l.add(giveBack(invoke(identifier(dispatched), bufferID, unary(token.AND, headerID), activeLimits, activeSaltID, nilID)))
 	l.end()
@@ -375,7 +375,7 @@ func (l *lineageEmitter) emitRootVerifyFunctions(target lineageRootTarget) {
 		signature(parameters(parameterBuffer(), parameterLimits(), parameterSalt()), parameters(parameter(wireVerifyDiagnostic), parameter(errorID))),
 	)
 	l.add(local(token.VAR, diagnosticID.Name, wireVerifyDiagnostic))
-	l.emitDetailedHeaderPreamble()
+	l.emitDetailedHeaderPreamble(l.limitsArgument(target.name))
 	l.add(set(activeSaltID, token.DEFINE, activeSalt))
 	l.add(set(errID, token.ASSIGN, invoke(identifier(dispatched), bufferID, unary(token.AND, headerID), activeLimits, activeSaltID, unary(token.AND, diagnosticID))))
 	l.add(giveBack(diagnosticID, errID))
@@ -384,13 +384,15 @@ func (l *lineageEmitter) emitRootVerifyFunctions(target lineageRootTarget) {
 	l.emitRootVerifyDispatched(target, dispatched)
 }
 
-// emitDetailedHeaderPreamble emits the header read of Verify<Root>Detailed, which reports
-// checksum and header failures in the diagnostic.
-func (l *lineageEmitter) emitDetailedHeaderPreamble() {
+// emitDetailedHeaderPreamble generates header and checksum diagnostics for
+// Verify<Root>Detailed.
+//
+// Takes limits (ast.Expr) which uses the root's default when the caller passes nil.
+func (l *lineageEmitter) emitDetailedHeaderPreamble(limits ast.Expr) {
 	fallbackLimits := identifier(symbolFallbackLimits)
 	activeLimits := identifier(symbolActiveLimits)
 	l.add(local(token.VAR, fallbackLimits.Name, wireVerifyLimits))
-	l.add(set(activeLimits, token.DEFINE, invoke(wireResolveVerifyLimits, limitsID, unary(token.AND, fallbackLimits))))
+	l.add(set(activeLimits, token.DEFINE, invoke(wireResolveVerifyLimits, limits, unary(token.AND, fallbackLimits))))
 	l.add(local(token.VAR, headerID.Name, wireHeader))
 	l.add(set(errID, token.DEFINE, invoke(wireOpenHeaderNormalisedAndVerifyChecksumInto, bufferID, activeLimits, unary(token.AND, headerID))))
 	l.begin(when(errNotNil()))
@@ -461,7 +463,7 @@ func (l *lineageEmitter) emitRootMatchFunction(target lineageRootTarget) {
 			parameters(parameter(errorID)),
 		),
 	)
-	l.emitHeaderPreamble(func(err ast.Expr) []ast.Expr { return []ast.Expr{err} })
+	l.emitHeaderPreamble(l.limitsArgument(target.name), func(err ast.Expr) []ast.Expr { return []ast.Expr{err} })
 	l.add(set(activeSaltID, token.DEFINE, invoke(identifier(l.sharedSymbol(lineageHelperActiveSalt)), saltID)))
 	l.begin(switchOn(nil, l.matchRevisionCall(unary(token.AND, headerID), activeSaltID)))
 	for _, index := range target.revisionIndices {
@@ -512,7 +514,7 @@ func (l *lineageEmitter) emitDecodeWithUpcaster(target lineageRootTarget) {
 			parameters(parameter(root), parameter(errorID))),
 	)
 	l.add(returnIf(binaryExpression(upcasterID, token.EQL, nilID), composite(root), selector(wireID, "ErrNilUpcaster")))
-	l.emitHeaderPreamble(func(err ast.Expr) []ast.Expr { return []ast.Expr{composite(root), err} })
+	l.emitHeaderPreamble(l.limitsArgument(target.name), func(err ast.Expr) []ast.Expr { return []ast.Expr{composite(root), err} })
 	l.add(set(activeSaltID, token.DEFINE, invoke(identifier(l.sharedSymbol(lineageHelperActiveSalt)), saltID)))
 	l.begin(when(latestFastMatch(target, l.revisionSuffix(latestIndex))))
 	l.add(multiSet(
@@ -559,7 +561,7 @@ func (l *lineageEmitter) emitOpenWithUpcaster(target lineageRootTarget) {
 			parameters(parameter(viewType), parameter(errorID))),
 	)
 	l.add(returnIf(binaryExpression(upcasterID, token.EQL, nilID), composite(viewType), selector(wireID, "ErrNilUpcaster")))
-	l.emitHeaderPreamble(func(err ast.Expr) []ast.Expr { return []ast.Expr{composite(viewType), err} })
+	l.emitHeaderPreamble(l.limitsArgument(target.name), func(err ast.Expr) []ast.Expr { return []ast.Expr{composite(viewType), err} })
 	l.add(set(activeSaltID, token.DEFINE, invoke(identifier(l.sharedSymbol(lineageHelperActiveSalt)), saltID)))
 	l.add(returnIf(
 		latestFastMatch(target, l.revisionSuffix(latestIndex)),

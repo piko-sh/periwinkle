@@ -9,6 +9,7 @@ periwinkle:
         - GenerateOption func(*generateConfig)
         - GenerateResult struct{Files []GeneratedFile; Diagnostics []Diagnostic}
         - GeneratedFile struct{Name string; Content []byte}
+        - InspectOption func(*inspectConfig)
         - Lineage struct
         - LineageOption func(*lineageConfig)
         - LineageRevision struct{Schema *Schema; Version uint32}
@@ -17,6 +18,7 @@ periwinkle:
         - ParseOption func(*parseConfig)
         - Position struct{File string; Line int; Column int}
         - Schema struct
+        - SchemaIdentity struct{CompatibilityID uint64; Fingerprint [FingerprintSize]byte}
         - |-
           SchemaLoader interface {
               LoadSchema(ctx context.Context, importPath string) ([]byte, error)
@@ -32,6 +34,7 @@ periwinkle:
               frame []byte,
               limits *wire.VerifyLimits,
               maxJSONBytes int,
+              options ...InspectOption,
           ) ([]byte, error)
         - func CheckCompatibility(oldSchema, newSchema *Schema) []CompatibilityError
         - func CheckCompatibilityContext(ctx context.Context, oldSchema, newSchema *Schema) ([]CompatibilityError, error)
@@ -45,7 +48,7 @@ periwinkle:
         - func GenerateLineageWithDiagnosticsContext(ctx context.Context, lineage *Lineage, options ...GenerateOption) (GenerateResult, error)
         - func GenerateWithDiagnostics(parsedSchema *Schema, options ...GenerateOption) (GenerateResult, error)
         - func GenerateWithDiagnosticsContext(ctx context.Context, parsedSchema *Schema, options ...GenerateOption) (GenerateResult, error)
-        - func InspectJSON(parsedSchema *Schema, frame []byte, limits *wire.VerifyLimits, maxJSONBytes int) ([]byte, error)
+        - func InspectJSON(parsedSchema *Schema, frame []byte, limits *wire.VerifyLimits, maxJSONBytes int, options ...InspectOption) ([]byte, error)
         - func ModuleVersion() string
         - func NewLineage(revisions []LineageRevision, options ...LineageOption) (*Lineage, error)
         - func NewMapLoader(files map[string][]byte) (SchemaLoader, error)
@@ -76,6 +79,7 @@ periwinkle:
         - func WithFilePrefix(prefix string) GenerateOption
         - func WithGeneratorVersion(version string) GenerateOption
         - func WithImportLoader(loader SchemaLoader) ParseOption
+        - func WithInspectSalt(salt []byte) InspectOption
         - func WithMaxDeclarations(limit int) ParseOption
         - func WithMaxDiagnostics(limit int) ParseOption
         - func WithMaxFields(limit int) ParseOption
@@ -116,6 +120,7 @@ periwinkle:
         - func (s *Schema) CompatibilityID() uint64
         - func (s *Schema) Declarations() []DeclarationInfo
         - func (s *Schema) Fingerprint() [FingerprintSize]byte
+        - func (s *Schema) Identity(salt []byte) (SchemaIdentity, error)
         - func (s *Schema) JSONSchema() (wire.JSONSchema, error)
         - func (s *Schema) Name() string
         - func (s *Schema) Package() string
@@ -129,6 +134,7 @@ periwinkle:
         - ErrEmptyLineage
         - ErrGeneratedOutputLimit
         - ErrIncompatibleGenerateOptions
+        - ErrInspectSaltTooLong
         - ErrInvalidGeneratorVersion
         - ErrInvalidPackageName
         - ErrInvalidPath
@@ -176,6 +182,7 @@ periwinkle:
         - DefaultMaxTypeDepth
         - DefaultMaxTypeExpansion
         - FingerprintSize
+        - MaxInspectSaltBytes
         - MaximumImportDepth
         - MaximumImportedFiles
         - MaximumTypeDepth
@@ -211,6 +218,7 @@ wire:
         - JSONTypeSpec struct{DefaultString string; DefaultBits uint64; ElemStride uint32; ArrayLen uint32; TargetIndex uint16; TargetSlot uint16; Kind JSONKind; Optional bool; IsRefVector bool}
         - JSONUnionSpec struct{Variants []JSONUnionVariantSpec; Cycle int16}
         - JSONUnionVariantSpec struct{Name string; Payload JSONTypeSpec; Tag uint8}
+        - LimitsPreset struct
         - PartialOpenConfig struct{Specs []SectionSpec; UnreachableSlots []uint16; CompatibilityID uint64; Fingerprint [fingerprintSize]byte; RootSectionID uint16; RootSlot uint16; StringSlot int16; BlobSlot int16; RequireSingleRoot bool}
         - PartialSectionCore struct
         - PendingFill[T any] struct{Output *T; Index uint32}
@@ -225,10 +233,12 @@ wire:
         - StringRecordSpec struct{PadOffsets [verifyMaxStringGroupFields]uint32; PadLengths [verifyMaxStringGroupFields]uint32; StrOffsets [verifyMaxStringGroupFields]uint32; Stride uint32; BoundedMask uint32; PaddingMask uint32; SectionID uint16; PadCount uint8}
         - StringTable struct
         - TreeSpec struct{Intermediates []DAGNodeSpec; IntermediateSectionIDs []uint16; Edges []DAGEdgeSpec; UnionArms []DAGUnionArm; AnchorSortKeyOffset uint32; AnchorSortKeySize uint32; AnchorSlot uint16; AnchorSectionID uint16; AnchorEdgeStart uint16; AnchorEdgeCount uint16; AnchorSortKeySince uint16; AnchorSortKeyKind SortKeyKind}
+        - TrustedIdentity struct{CompatibilityID uint64; Fingerprint [fingerprintSize]byte; Check bool}
         - UTF8Policy uint8
         - Value struct
         - ValueCounts struct{Nodes uint64; MapEntries uint64; Blobs uint64; BlobBytes uint64}
         - ValueKind uint8
+        - ValueOption func(*valueOptions)
         - ValueTable struct{Nodes []byte; MapEntries []byte; StringOffsets []byte; StringData []byte; BlobOffsets []byte; BlobData []byte; NodeCount uint32; MapEntryCount uint32; StringCount uint32; BlobCount uint32; MaxDepth uint32; StringOffsets16 bool; BlobOffsets16 bool}
         - ValueVerifier struct
         - ValueView struct
@@ -246,6 +256,7 @@ wire:
         - VerifySite struct{Diagnostic *VerifyDiagnostic; ByteOffset uint64; RecordIndex uint32; SectionID uint16}
     functions:
         - func Align8(value uint64) uint64
+        - func AlignEncodeOptions(options EncodeOptions) EncodeOptions
         - func AllZero(data []byte) bool
         - func AppendJSONEnvelopePrefix(destination []byte, revision string, header *Header) []byte
         - |-
@@ -418,6 +429,15 @@ wire:
               out *PartialSectionCore,
           ) error
         - func OpenTrustedDirectory(buffer []byte, specs []SectionSpec, rootSectionID uint16, sections []SectionMeta) (Header, error)
+        - |-
+          func OpenTrustedFrame(
+              buffer []byte,
+              specs []SectionSpec,
+              rootSectionID uint16,
+              sections []SectionMeta,
+              limits *VerifyLimits,
+              identity TrustedIdentity,
+          ) (VerifyLimits, error)
         - func ParseHeader(buffer []byte) (Header, error)
         - func ParseSectionDescriptor(buffer []byte) (SectionDescriptor, error)
         - func PartialBlobBytesAt(section *PartialSectionCore, reference uint32) ([]byte, bool)
@@ -443,6 +463,7 @@ wire:
         - func PartialSliceValid(sections []SectionMeta, slot uint16, slotOK bool, start, count uint32) bool
         - func PartialStringAt(section *PartialSectionCore, reference uint32) (string, bool)
         - func PartialStringBytesAt(section *PartialSectionCore, reference uint32) ([]byte, bool)
+        - func PrepareEncodeOptions(options *EncodeOptions, fallback *VerifyLimits)
         - func PutScalarVector[T VectorNumber](destination []byte, source []T) error
         - func ReadScalarVector[T VectorNumber](destination []T, source []byte) error
         - func ReadVerifiedScalarVector[T VectorNumber](destination []T, source []byte)
@@ -458,12 +479,14 @@ wire:
         - func StringBytesAt16(section []byte, count, reference uint32) ([]byte, bool)
         - func StringBytesAtFlags(section []byte, count, reference uint32, flags uint8) ([]byte, bool)
         - func StringValue(value string) Value
+        - func TimeValue(value time.Time) Value
         - func TrustedRootRecord(buffer []byte, sectionID uint16, minimumStride uint32) ([]byte, error)
         - func TrustedSlabSlices(buffer []byte, meta SectionMeta, offsets16 bool) (offsets, data []byte, ok bool)
         - func UintValue(value uint64) Value
         - func UseOffsets16(dataLength uint64) bool
         - func ValidUTF8(data []byte) bool
         - func ValidUTF8String(text string) bool
+        - func ValueFromAny(value any, options ...ValueOption) (Value, error)
         - func VerifyBlobSlab(section []byte, count uint32, flags uint8, limits *VerifyLimits) error
         - func VerifyBlobSlabLimits(section []byte, count uint32, limits *VerifyLimits) error
         - |-
@@ -604,6 +627,14 @@ wire:
         - func WithStrictCanonical() VerifyOption
         - func WithStrictCompactRoot() VerifyOption
         - func WithStrictShortHeader() VerifyOption
+        - func WithValueDurationAsInt(enabled bool) ValueOption
+        - func WithValueMaxDepth(depth int) ValueOption
+        - func WithValueMaxNodes(count int) ValueOption
+        - func WithValueNilAsNull(enabled bool) ValueOption
+        - func WithValueStructHandler(handler func(reflect.Value) (any, error)) ValueOption
+        - func WithValueTextMarshaler(enabled bool) ValueOption
+        - func WithValueUintAsInt(enabled bool) ValueOption
+        - func WithValueZeroCopy(enabled bool) ValueOption
         - func WithVerifyChecksum(enabled bool) VerifyOption
         - func WithVerifyScratch(scratch *VerifyScratch) VerifyOption
         - func WriteFrameDirectory(output []byte, header Header, descriptors []SectionDescriptor) error
@@ -632,6 +663,9 @@ wire:
         - func (g *DAGEncodeGraph) Reset()
         - func (k ValueKind) String() string
         - func (k ValueKind) Valid() bool
+        - func (o EncodeOptions) With(options ...EncodeOption) EncodeOptions
+        - func (p *LimitsPreset) Resolve(limits *VerifyLimits) *VerifyLimits
+        - func (p *LimitsPreset) SetDefault(limits *VerifyLimits)
         - func (p VerifyPhase) String() string
         - func (s *PartialSectionCore) BlobBytesAt(reference uint32) ([]byte, bool)
         - func (s *PartialSectionCore) Bytes() []byte
@@ -669,14 +703,18 @@ wire:
         - func (v Value) AsList() ([]Value, bool)
         - func (v Value) AsMap() (map[string]Value, bool)
         - func (v Value) AsString() (string, bool)
+        - func (v Value) AsTime() (time.Time, bool)
         - func (v Value) AsUint() (uint64, bool)
         - func (v Value) Kind() ValueKind
+        - func (v Value) ToAny(options ...ValueOption) (any, error)
         - func (v ValueView) AsBool() (value, ok bool)
         - func (v ValueView) AsBytes() ([]byte, bool)
         - func (v ValueView) AsFloat() (float64, bool)
         - func (v ValueView) AsInt() (int64, bool)
         - func (v ValueView) AsString() (string, bool)
         - func (v ValueView) AsStringBytes() ([]byte, bool)
+        - func (v ValueView) AsTime() (time.Time, bool)
+        - func (v ValueView) AsTimeParts() (unixNanos int64, offsetSeconds int32, ok bool)
         - func (v ValueView) AsUint() (uint64, bool)
         - func (v ValueView) Decode() Value
         - func (v ValueView) DecodeWithLimits(limits *VerifyLimits) (Value, error)
@@ -692,6 +730,7 @@ wire:
         - func (v ValueView) MapKeyBytesAt(index int) []byte
         - func (v ValueView) MapLen() int
         - func (v ValueView) MapValueAt(index int) ValueView
+        - func (v ValueView) ToAny(options ...ValueOption) (any, error)
         - func (w *BlobWriter) Append(blob []byte) uint32
         - func (w *BlobWriter) Err() error
         - func (w *BlobWriter) Finish() error
@@ -717,6 +756,10 @@ wire:
         - ErrUnsorted
         - ErrUnsupportedFlags
         - ErrUnsupportedVersion
+        - ErrValueStruct
+        - ErrValueTooDeep
+        - ErrValueTooManyNodes
+        - ErrValueUnsupported
     consts:
         - CopyStrings StringMode
         - DAGEdgeRecordSlice
@@ -737,6 +780,8 @@ wire:
         - DefaultMaxSliceLength uint32
         - DefaultMaxStringBytes uint32
         - DefaultMaxStrings uint32
+        - DefaultValueMaxDepth
+        - DefaultValueMaxNodes
         - FlagCompactRoot uint16
         - FlagHasChecksum uint16
         - FlagShortHeader uint16
@@ -766,6 +811,9 @@ wire:
         - JSONKindUnit JSONKind
         - JSONKindValue
         - MaxJSONDepth uint32
+        - MaxValueMaxDepth
+        - MaxValueMaxNodes
+        - MaxValueTimeOffset
         - MaxWireBytesV1 uint64
         - PhaseChecksum
         - PhaseDirectory
@@ -814,6 +862,7 @@ wire:
         - ValueNodeStride uint32
         - ValueNull ValueKind
         - ValueString
+        - ValueTime
         - ValueUint
         - VerifyCompatible VerifyMode
         - VerifyStrictCanonical
@@ -866,6 +915,7 @@ wire/digest:
         - func (d *Digester) StringBytes(text []byte)
         - func (d *Digester) Sum() (Digest, error)
         - func (d *Digester) Tagged(tag uint64)
+        - func (d *Digester) Time(unixNanos int64, offsetSeconds int32)
         - func (d *Digester) Uint(value uint64)
         - func (d *Digester) Unit()
     vars:
@@ -889,6 +939,7 @@ wire/digest:
         - KindRecord byte
         - KindString byte
         - KindTagged byte
+        - KindTime byte
         - KindTrue byte
         - KindUint byte
         - KindUnit byte

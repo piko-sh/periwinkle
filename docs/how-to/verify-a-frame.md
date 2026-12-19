@@ -23,20 +23,25 @@ limits := wire.DefaultVerifyLimits(
 view, err := event.OpenEvent(buffer, &limits)
 ```
 
-Check for `wire.ErrLimitExceeded` with `errors.Is` if your service reports
-limit failures separately. To apply the same limits when writing, pass
-`wire.WithEncodeLimits(limits)` or `event.EventEncodeOptions(limits)` to
-`event.EncodeEvent`. To set them once on a reusable encoder, call
+Use `errors.Is(err, wire.ErrLimitExceeded)` to identify a limit failure.
+To apply the same limits when writing, pass `wire.WithEncodeLimits(limits)`
+to `event.EncodeEvent` or `event.EventEncodeOptions(limits)` to
+`event.EncodeEventWithOptions`. For a reusable encoder, call
 `encoder.SetLimits(&limits)` or `event.NewEventEncoderWithLimits(&limits)`.
-The encoder returns an error and no frame when a limit is broken.
+The encoder adds a required checksum to a full header. If verification
+fails, the encoder returns an error and no frame.
 
-Some bytes are already trusted, such as a bundle embedded at build time or a
-frame that your program wrote itself and did not change.
-`event.OpenEventTrustedFull(buffer)` returns a full `event.EventView` for
-them. It checks the header, directory, slab tables and record references, so
-a damaged frame returns an error. It skips the checksum, UTF-8 and strict
-canonical checks. Do not pass bytes from outside your program to
-`OpenEventTrustedFull` unless `OpenEvent` has already accepted them.
+Call `event.SetEventDefaultLimits(&limits)` to set a program-wide default
+for `Event`. Openers and verifiers use that default when you pass `nil`.
+Encoders also use it when the schema sets `verify_on_encode_default true`.
+Explicit limits take precedence. Call `event.SetEventDefaultLimits(nil)`
+to restore the standard defaults.
+
+For trusted bytes, `event.OpenEventTrustedFull(buffer, nil)` returns a full
+`event.EventView`. It checks the frame size, compatibility ID, directory,
+slab offsets and record references. It skips checksum, UTF-8 and strict
+canonical checks. For external input, use `event.OpenEvent` first and
+keep the verified bytes unchanged.
 
 ## Match the reader's policy to the writer
 

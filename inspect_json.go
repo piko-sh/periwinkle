@@ -19,6 +19,8 @@
 package periwinkle
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
 	"math"
 	"slices"
@@ -38,7 +40,58 @@ const (
 
 	// inspectStackSections bounds the stack-allocated SectionMeta array for runtime inspect.
 	inspectStackSections = 32
+
+	// MaxInspectSaltBytes limits the salt length for inspection and Schema.Identity.
+	MaxInspectSaltBytes = 1024
 )
+
+var (
+	// ErrInspectSaltTooLong reports a salt longer than MaxInspectSaltBytes.
+	ErrInspectSaltTooLong = errors.New("periwinkle: inspect salt exceeds maximum length")
+)
+
+// SchemaIdentity holds the expected header fields for a schema and salt.
+type SchemaIdentity struct {
+	// CompatibilityID identifies compatible schema revisions.
+	CompatibilityID uint64
+
+	// Fingerprint identifies the exact schema in a full header.
+	Fingerprint [FingerprintSize]byte
+}
+
+// InspectOption configures runtime JSON inspection.
+type InspectOption func(*inspectConfig)
+
+// inspectConfig stores the options for one JSON inspection.
+type inspectConfig struct {
+	// salt holds a copy of the encoder's fingerprint salt.
+	salt []byte
+
+	// saltTooLong reports whether the last salt exceeded MaxInspectSaltBytes.
+	saltTooLong bool
+}
+
+// WithInspectSalt sets the fingerprint salt for InspectJSON and AppendInspectJSON.
+//
+// Inspection uses the last salt supplied. An empty salt selects the unsalted identity. A
+// salt longer than MaxInspectSaltBytes makes inspection fail with ErrInspectSaltTooLong.
+//
+// Takes salt ([]byte) which must match the bytes passed to wire.WithFingerprintSalt.
+//
+// Returns InspectOption which stores a copy of the salt if it fits.
+func WithInspectSalt(salt []byte) InspectOption {
+	if len(salt) > MaxInspectSaltBytes {
+		return func(configuration *inspectConfig) {
+			configuration.salt = nil
+			configuration.saltTooLong = true
+		}
+	}
+	copied := bytes.Clone(salt)
+	return func(configuration *inspectConfig) {
+		configuration.salt = copied
+		configuration.saltTooLong = false
+	}
+}
 
 // inspectRootEntry maps one @root record's SectionID to its directory slot and JSON
 // index.
@@ -147,6 +200,27 @@ type inspectSlab struct {
 	offsets16 bool
 }
 
+// Identity computes the compatibility ID and fingerprint for a schema and salt.
+//
+// The result matches the generated New<Root>Identity function for the same salt.
+//
+// Takes salt ([]byte) which selects the unsalted identity when empty.
+//
+// Returns SchemaIdentity which holds the expected header fields.
+// Returns error which is ErrNilSchema for a nil or uninitialised schema or wraps
+// ErrInspectSaltTooLong for a salt longer than MaxInspectSaltBytes.
+func (s *Schema) Identity(salt []byte) (SchemaIdentity, error) {
+	if s == nil || s.definition == nil {
+		return SchemaIdentity{CompatibilityID: 0, Fingerprint: [FingerprintSize]byte{}}, ErrNilSchema
+	}
+	if len(salt) > MaxInspectSaltBytes {
+		return SchemaIdentity{CompatibilityID: 0, Fingerprint: [FingerprintSize]byte{}},
+			fmt.Errorf("%w: limit %d bytes", ErrInspectSaltTooLong, MaxInspectSaltBytes)
+	}
+	fingerprint, compatibilityID := schemaIdentity(s.definition, salt)
+	return SchemaIdentity{CompatibilityID: compatibilityID, Fingerprint: fingerprint}, nil
+}
+
 // JSONSchema builds the runtime wire.JSONSchema descriptor for s.
 //
 // Callers can pass the result to wire.AppendJSONFromSchema or
@@ -166,52 +240,68 @@ func (s *Schema) JSONSchema() (wire.JSONSchema, error) {
 	return jsonSchema, nil
 }
 
-// InspectJSON verifies a frame against parsedSchema and encodes the root payload inside a
-// JSON envelope without requiring generated Go code.
+// InspectJSON checks a frame against parsedSchema and renders its root as JSON.
 //
-// Before rendering, it checks the header, directory and slabs, then every record row and
-// vector element: Boolean bytes, enum values, string, blob and record references, union
-// tags, slice ranges, presence bits and padding. Open enums accept unknown values unless
-// limits select wire.VerifyStrictCanonical. Strict owned and shared reference order,
-// canonical float bits and dynamic value tables are left to generated verifiers.
+// Inspection checks the header, directory and slabs before validating record rows and
+// vector elements. It checks booleans, enums, references, union tags, ranges, presence
+// bits and padding. Strict mode rejects unknown values of open enums.
+//
+// For dynamic values, inspection also checks ownership, map key order, canonical floats
+// and time offsets. Use a generated verifier for strict ordering of owned and shared
+// references, frame-wide blob order and canonical float bits in records.
+//
+// A mismatched schema identity or salt causes wire.ErrSchemaMismatch. Inspection rejects
+// an oversized salt with ErrInspectSaltTooLong before reading the frame.
 //
 // Takes parsedSchema (*Schema) which supplies the resolved schema layout and identity.
 // Takes frame ([]byte) which holds the PWK1 frame bytes.
-// Takes limits (*wire.VerifyLimits) which selects verification policy, or nil for
-// defaults.
-// Takes maxJSONBytes (int) which caps the output length, or selects
-// wire.DefaultMaxJSONBytes when non-positive.
+// Takes limits (*wire.VerifyLimits) which selects the verification policy, or nil for the
+// standard defaults.
+// Takes maxJSONBytes (int) which caps the output or selects wire.DefaultMaxJSONBytes when
+// non-positive.
+// Takes options (...InspectOption) which configure inspection, including WithInspectSalt.
 //
-// Returns []byte which holds the JSON envelope on success.
-// Returns error which reports schema, header, directory, slab or JSON budget failures.
-func InspectJSON(parsedSchema *Schema, frame []byte, limits *wire.VerifyLimits, maxJSONBytes int) ([]byte, error) {
-	return AppendInspectJSON(nil, parsedSchema, frame, limits, maxJSONBytes)
+// Returns []byte which holds the JSON envelope, or nil on error.
+// Returns error which reports a schema, salt, frame or JSON rendering failure.
+func InspectJSON(parsedSchema *Schema, frame []byte, limits *wire.VerifyLimits, maxJSONBytes int, options ...InspectOption) ([]byte, error) {
+	return AppendInspectJSON(nil, parsedSchema, frame, limits, maxJSONBytes, options...)
 }
 
-// AppendInspectJSON appends the JSON inspection envelope for frame to destination.
+// AppendInspectJSON appends the JSON envelope produced by InspectJSON to destination.
 //
-// Only the newly appended bytes count against maxJSONBytes, matching generated
-// AppendInspect<Root>JSON functions.
+// Only the appended bytes count towards maxJSONBytes. The result may reuse the backing
+// array of destination. Keep that storage separate from the frame bytes.
 //
-// Takes destination ([]byte) which receives the appended JSON bytes.
+// Takes destination ([]byte) which supplies the output prefix.
 // Takes parsedSchema (*Schema) which supplies the resolved schema layout and identity.
 // Takes frame ([]byte) which holds the PWK1 frame bytes.
-// Takes limits (*wire.VerifyLimits) which selects verification policy, or nil for
-// defaults.
-// Takes maxJSONBytes (int) which caps appended bytes, or selects wire.DefaultMaxJSONBytes
+// Takes limits (*wire.VerifyLimits) which selects the verification policy, or nil for the
+// standard defaults.
+// Takes maxJSONBytes (int) which caps appended bytes or selects wire.DefaultMaxJSONBytes
 // when non-positive.
+// Takes options (...InspectOption) which configure inspection, including WithInspectSalt.
 //
-// Returns []byte which contains destination followed by the JSON envelope on success.
-// Returns error which reports schema, header, directory, slab or JSON budget failures.
+// Returns []byte which holds the prefix and JSON envelope, or nil on error.
+// Returns error which reports the same schema, salt, frame and limit failures as
+// InspectJSON.
 func AppendInspectJSON(
 	destination []byte,
 	parsedSchema *Schema,
 	frame []byte,
 	limits *wire.VerifyLimits,
 	maxJSONBytes int,
+	options ...InspectOption,
 ) ([]byte, error) {
 	if parsedSchema == nil || parsedSchema.definition == nil {
 		return nil, ErrNilSchema
+	}
+	var salt []byte
+	if len(options) > 0 {
+		var err error
+		salt, err = resolveInspectSalt(options)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if maxJSONBytes <= 0 {
 		maxJSONBytes = wire.DefaultMaxJSONBytes
@@ -233,7 +323,7 @@ func AppendInspectJSON(
 	} else {
 		sections = make([]wire.SectionMeta, len(state.sectionSpecs))
 	}
-	header, root, err := openInspectFrame(parsedSchema.definition, state, frame, activeLimits, sections)
+	header, root, err := openInspectFrame(parsedSchema.definition, state, frame, activeLimits, salt, sections)
 	if err != nil {
 		return nil, err
 	}
@@ -252,16 +342,31 @@ func AppendInspectJSON(
 	if err := populateInspectJSONSlabs(state, frame, sections, activeLimits, &jsonFrame); err != nil {
 		return nil, err
 	}
-	checker := inspectValueChecker{
-		definition: parsedSchema.definition,
-		jsonSchema: &state.jsonSchema,
-		frame:      &jsonFrame,
-		strict:     activeLimits.Mode == wire.VerifyStrictCanonical,
-	}
-	if err := checker.checkFrame(state.vectors); err != nil {
+	if err := verifyInspectValues(parsedSchema.definition, &state.jsonSchema, frame, &jsonFrame, state.vectors, activeLimits); err != nil {
 		return nil, err
 	}
 	return appendInspectEnvelope(destination, state, &jsonFrame, &header, root.jsonIndex, maxJSONBytes, activeLimits.MaxDepth)
+}
+
+// resolveInspectSalt applies inspection options and returns the validated salt.
+//
+// Takes options ([]InspectOption) which configure inspection.
+//
+// Returns []byte which holds the configured salt, or nil when none was supplied.
+// Returns error which wraps ErrInspectSaltTooLong when the salt exceeds MaxInspectSaltBytes.
+//
+//go:noinline
+func resolveInspectSalt(options []InspectOption) ([]byte, error) {
+	var configuration inspectConfig
+	for _, option := range options {
+		if option != nil {
+			option(&configuration)
+		}
+	}
+	if configuration.saltTooLong {
+		return nil, fmt.Errorf("%w: limit %d bytes", ErrInspectSaltTooLong, MaxInspectSaltBytes)
+	}
+	return configuration.salt, nil
 }
 
 // appendInspectEnvelope appends the JSON envelope prefix, the root payload and the
@@ -321,13 +426,14 @@ func newSchemaInspectState() *schemaInspectState {
 	}
 }
 
-// openInspectFrame validates the frame header, schema identity, root section and
-// directory against definition using cached specs and caller-provided section storage.
+// openInspectFrame checks the header, checksum, schema identity, root section and
+// directory in that order.
 //
 // Takes definition (*schema.Schema) which supplies the expected schema identity.
 // Takes state (*schemaInspectState) which supplies cached section specs and root table.
 // Takes frame ([]byte) which holds the PWK1 frame bytes.
 // Takes activeLimits (*wire.VerifyLimits) which holds normalised verification limits.
+// Takes salt ([]byte) which selects the salted identity when non-empty.
 // Takes sections ([]wire.SectionMeta) which receives verified section placements by slot.
 //
 // Returns wire.Header which holds the verified header.
@@ -338,13 +444,14 @@ func openInspectFrame(
 	state *schemaInspectState,
 	frame []byte,
 	activeLimits *wire.VerifyLimits,
+	salt []byte,
 	sections []wire.SectionMeta,
 ) (wire.Header, inspectRootEntry, error) {
 	var header wire.Header
 	if err := wire.OpenHeaderNormalisedAndVerifyChecksumInto(frame, activeLimits, &header); err != nil {
 		return wire.Header{}, inspectRootEntry{sectionID: 0, slot: 0, jsonIndex: 0}, err
 	}
-	if err := checkInspectSchemaIdentity(definition, &header, activeLimits); err != nil {
+	if err := checkInspectSchemaIdentity(definition, &header, activeLimits, salt); err != nil {
 		return wire.Header{}, inspectRootEntry{sectionID: 0, slot: 0, jsonIndex: 0}, err
 	}
 	root, ok := state.findRoot(header.RootSectionID)
@@ -360,24 +467,41 @@ func openInspectFrame(
 	return header, root, nil
 }
 
-// checkInspectSchemaIdentity compares header identity fields against definition.
+// checkInspectSchemaIdentity checks the compatibility ID and any required fingerprint.
 //
-// Takes definition (*schema.Schema) which supplies expected compatibility ID and
-// fingerprint.
+// Strict mode and RequireFingerprint each require a fingerprint match for full headers.
+// Short headers carry only the compatibility ID.
+//
+// Takes definition (*schema.Schema) which supplies the schema identity.
 // Takes header (*wire.Header) which supplies the frame's declared identity.
-// Takes activeLimits (*wire.VerifyLimits) which determines whether fingerprint matching
-// is required.
+// Takes activeLimits (*wire.VerifyLimits) which selects the fingerprint policy.
+// Takes salt ([]byte) which selects the salted identity when non-empty.
 //
-// Returns error which is wire.ErrSchemaMismatch when the header does not match.
-func checkInspectSchemaIdentity(definition *schema.Schema, header *wire.Header, activeLimits *wire.VerifyLimits) error {
-	if header.SchemaCompatibilityID != definition.CompatibilityID {
+// Returns error which is wire.ErrSchemaMismatch when a required field differs.
+func checkInspectSchemaIdentity(definition *schema.Schema, header *wire.Header, activeLimits *wire.VerifyLimits, salt []byte) error {
+	expectedFingerprint, expectedCompatibility := schemaIdentity(definition, salt)
+	if header.SchemaCompatibilityID != expectedCompatibility {
 		return wire.ErrSchemaMismatch
 	}
 	requireFingerprint := activeLimits.Mode == wire.VerifyStrictCanonical || activeLimits.RequireFingerprint
-	if requireFingerprint && header.Flags&wire.FlagShortHeader == 0 && header.SchemaFingerprint != definition.Fingerprint {
+	if requireFingerprint && header.Flags&wire.FlagShortHeader == 0 && header.SchemaFingerprint != expectedFingerprint {
 		return wire.ErrSchemaMismatch
 	}
 	return nil
+}
+
+// schemaIdentity computes the expected header fields for a schema and salt.
+//
+// Takes definition (*schema.Schema) which supplies the schema and lineage.
+// Takes salt ([]byte) which selects the salted identity when non-empty.
+//
+// Returns [FingerprintSize]byte which holds the expected fingerprint.
+// Returns uint64 which holds the expected compatibility ID.
+func schemaIdentity(definition *schema.Schema, salt []byte) ([FingerprintSize]byte, uint64) {
+	if len(salt) == 0 {
+		return definition.Fingerprint, definition.CompatibilityID
+	}
+	return wire.SaltedHeaderIDs(definition.CanonicalASTBytes, definition.LineageASTBytes, salt)
 }
 
 // populateInspectJSONSlabs verifies string and blob slabs and records their slices on

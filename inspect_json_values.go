@@ -92,14 +92,17 @@ type inspectValueChecker struct {
 	// jsonSchema supplies the field layout used for rendering.
 	jsonSchema *wire.JSONSchema
 
+	// verifier checks referenced dynamic value trees when the schema uses value.
+	verifier *wire.ValueVerifier
+
 	// frame supplies the verified frame bytes, sections and slab counts.
-	frame *wire.JSONFrame
+	frame wire.JSONFrame
 
 	// strict rejects unknown values of open enums.
 	strict bool
 }
 
-// checkFrame checks every present record table and slice vector section.
+// checkFrame checks record tables and slice vectors in order.
 //
 // Takes vectors ([]inspectVectorTarget) which lists the slice target sections.
 //
@@ -291,9 +294,15 @@ func (c *inspectValueChecker) checkValue(spec *wire.JSONTypeSpec, byteOffset uin
 		return c.checkRecordRef(spec.TargetIndex, reference, spec.Optional)
 	case wire.JSONKindSlice, wire.JSONKindMap:
 		return c.checkRange(spec, byteOffset)
+	case wire.JSONKindValue:
+		reference, ok := readReference(c.frame.Buffer, byteOffset)
+		if !ok {
+			return wire.ErrBoundsViolation
+		}
+		return c.checkDynamicValue(reference)
 	case wire.JSONKindUnit, wire.JSONKindU8, wire.JSONKindI8, wire.JSONKindU16, wire.JSONKindI16,
 		wire.JSONKindU32, wire.JSONKindI32, wire.JSONKindU64, wire.JSONKindI64, wire.JSONKindF32,
-		wire.JSONKindF64, wire.JSONKindValue:
+		wire.JSONKindF64:
 	}
 	return nil
 }
@@ -477,9 +486,11 @@ func (c *inspectValueChecker) checkUnionPayload(spec *wire.JSONTypeSpec, payload
 		}
 	case wire.JSONKindRecord:
 		return c.checkRecordRef(spec.TargetIndex, payload, false)
+	case wire.JSONKindValue:
+		return c.checkDynamicValue(payload)
 	case wire.JSONKindU32, wire.JSONKindI32, wire.JSONKindU64, wire.JSONKindI64, wire.JSONKindF32,
 		wire.JSONKindF64, wire.JSONKindStruct, wire.JSONKindArray, wire.JSONKindSlice, wire.JSONKindMap,
-		wire.JSONKindUnion, wire.JSONKindValue:
+		wire.JSONKindUnion:
 	}
 	return nil
 }

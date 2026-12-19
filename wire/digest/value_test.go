@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"math"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -178,4 +179,34 @@ func TestWriteValueRejectsInvalidUTF8(t *testing.T) {
 
 	_, err := digestOwned(wire.StringValue("a\xffb"), 0, 1)
 	require.ErrorIs(t, err, wire.ErrInvalidUTF8)
+}
+
+func TestDigestValueTimeMatchesView(t *testing.T) {
+	t.Parallel()
+
+	when := time.Date(2026, 1, 2, 3, 4, 5, 6, time.FixedZone("", -3600))
+	value := wire.ListValue(wire.TimeValue(when), wire.TimeValue(when.UTC()))
+	table, ref := encodeDigestTestValue(t, value)
+
+	ownedSum, err := digestOwned(value, wire.DefaultMaxDepth, 1)
+	require.NoError(t, err)
+	borrowedSum, err := digestView(wire.NewValueView(&table, ref), wire.DefaultMaxDepth, 1)
+	require.NoError(t, err)
+	assert.Equal(t, ownedSum, borrowedSum)
+
+	otherSum, err := digestOwned(wire.ListValue(wire.TimeValue(when.UTC()), wire.TimeValue(when.UTC())), wire.DefaultMaxDepth, 1)
+	require.NoError(t, err)
+	assert.NotEqual(t, ownedSum, otherSum, "the offset is part of the digest")
+
+	_, err = digestOwned(wire.TimeValue(time.Date(1500, 1, 1, 0, 0, 0, 0, time.UTC)), wire.DefaultMaxDepth, 1)
+	require.ErrorIs(t, err, wire.ErrInvalidValue)
+
+	badNode := make([]byte, wire.ValueNodeStride)
+	badNode[0] = byte(wire.ValueTime)
+	badNode[4] = byte((wire.MaxValueTimeOffset + 1) & 0xff)
+	badNode[5] = byte(((wire.MaxValueTimeOffset + 1) >> 8) & 0xff)
+	badNode[6] = byte(((wire.MaxValueTimeOffset + 1) >> 16) & 0xff)
+	badTable := wire.ValueTable{Nodes: badNode, NodeCount: 1}
+	_, err = digestView(wire.NewValueView(&badTable, 1), wire.DefaultMaxDepth, 1)
+	require.ErrorIs(t, err, wire.ErrInvalidValue)
 }

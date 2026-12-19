@@ -25,8 +25,20 @@ If the structure checks fail, the command prints the finding and exits with
 status 1. The JSON mode checks values against the schema, but not sort
 order, DAG sharing or canonical floats.
 
-In Go, call `periwinkle.InspectJSON(parsedSchema, buffer, nil, 0)` with a
-parsed schema. For frequent use, generate JSON helpers instead:
+For a salted frame, pass the writer's fingerprint salt in hexadecimal.
+For example, the bytes of `tenant-a` are `74656e616e742d61`.
+
+```sh
+periwinkle inspect --schema event.pwk --json --salt 74656e616e742d61 event.pwkbin
+```
+
+If you omit the salt or use a different one, inspection reports a schema mismatch.
+
+In Go, call `periwinkle.InspectJSON(parsedSchema, buffer, nil, 0)`. For a
+salted frame, pass `periwinkle.WithInspectSalt(salt)` as the last argument.
+Use the original salt bytes here.
+
+For frequent inspections, generate JSON helpers for the schema.
 
 ```sh
 periwinkle generate --out event --emit-json-inspect event.pwk

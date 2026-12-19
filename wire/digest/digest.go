@@ -85,6 +85,9 @@ const (
 	// KindTagged marks uvarint(union tag) and one node.
 	KindTagged byte = 0x10
 
+	// KindTime marks a timestamp with its zone offset in the digest stream.
+	KindTime byte = 0x11
+
 	// rootPrefix starts the input of every v1 root digest.
 	rootPrefix = "PWKD\x01R"
 
@@ -114,6 +117,9 @@ const (
 
 	// uvarintContinuation marks a LEB128 byte followed by another byte.
 	uvarintContinuation = 0x80
+
+	// timeOffsetBytes is the width of the zone offset in a KindTime node.
+	timeOffsetBytes = 4
 
 	// uvarintPayloadBits counts the value bits in one LEB128 byte.
 	uvarintPayloadBits = 7
@@ -543,6 +549,26 @@ func (d *Digester) Float64(value float64) {
 //rocq:allocates 0 claim=P-DIGEST-ZEROALLOC
 func (d *Digester) Float32(value float32) {
 	d.kindUint64(KindFloat, wire.CanonicalF64Bits(float64(value)))
+}
+
+// Time writes the instant and zone offset as a PWKD1 TIME node.
+//
+// Both fields use big-endian two's complement, with eight bytes for the instant and four
+// for the offset. The same instant at different offsets gives different nodes.
+//
+// Takes unixNanos (int64) which is the time in nanoseconds since the Unix epoch.
+// Takes offsetSeconds (int32) which is the zone offset east of UTC in seconds.
+//
+//rocq:allocates 0 claim=P-DIGEST-ZEROALLOC
+func (d *Digester) Time(unixNanos int64, offsetSeconds int32) {
+	var offset [timeOffsetBytes]byte
+	//nolint:gosec // The offset keeps its signed bit pattern.
+	offsetBits := uint32(offsetSeconds)
+	//nolint:gosec // The nanosecond count keeps its signed bit pattern.
+	nanosBits := uint64(unixNanos)
+	binary.BigEndian.PutUint32(offset[:], offsetBits)
+	d.kindUint64(KindTime, nanosBits)
+	d.raw(offset[:])
 }
 
 // RawFloat64 writes the raw bits of an @raw_ieee754 float64.

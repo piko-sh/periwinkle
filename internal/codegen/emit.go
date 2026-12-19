@@ -194,7 +194,7 @@ func (e *emitter) emitMainFile() ([]byte, error) {
 	return e.render(e.packageName, e.scope.emitRocqDirectives, e.scope.emitSharedHelpers)
 }
 
-// emitConstants writes schema identity, section slot/ID, and epoch stride constants.
+// emitConstants declares the schema identity, layout constants and root limits preset.
 func (e *emitter) emitConstants() {
 	e.group(token.CONST)
 	e.valueSpecification(expectedCompatibilityConstant(e.rootName), uint64ID, hexInteger(e.schema.CompatibilityID))
@@ -209,6 +209,7 @@ func (e *emitter) emitConstants() {
 		e.valueSpecification(e.internalSymbol("CanonicalAST"), nil, formatByteSliceLiteral(e.schema.CanonicalASTBytes))
 		e.valueSpecification(e.internalSymbol("LineageAST"), nil, formatByteSliceLiteral(e.schema.LineageASTBytes))
 	}
+	e.emitLimitsPresetSpecification(e.root)
 	e.end()
 }
 
@@ -450,9 +451,10 @@ func (e *emitter) emitPartialViewsForSurface() {
 	e.declarations = kept
 }
 
-// emitEntryPoints emits top-level Verify, Open, partial-open, and Encode functions.
+// emitEntryPoints generates the public functions for the current root.
 func (e *emitter) emitEntryPoints() {
 	root := e.rootName
+	e.emitLimitsPreset()
 	e.emitIdentity(root)
 	if e.scope.surface.verifier() {
 		e.emitVerifyEntryPoints(root)
@@ -471,6 +473,7 @@ func (e *emitter) emitVerifyEntryPoints(root string) {
 
 	e.beginFunction("Verify"+root, nil, signature(parameters(parameterBuffer(), parameterLimits()), parameters(parameter(errorID))))
 	if e.fixedScalarRootFastPath() {
+		e.emitResolveDefaultLimits()
 		e.emitFixedScalarRootFastPath(giveBack(nilID))
 	}
 	e.add(giveBack(invoke(identifier(verifyFunction), bufferID, limitsID, nilID, nilID)))
@@ -620,7 +623,7 @@ func (e *emitter) emitOpenSectionEntryPoints(root string) {
 // Takes root (string) which names the root Go type.
 func (e *emitter) emitOpenHeaderEntryPoint(root string) {
 	e.beginFunction(openPrefix+root+"Header", nil, signature(parameters(parameterBuffer(), parameterLimits()), parameters(parameter(wireHeader, headerID.Name), parameter(errorID, errID.Name))))
-	e.add(set(errID, token.ASSIGN, invoke(wireOpenHeaderInto, bufferID, limitsID, unary(token.AND, headerID))))
+	e.add(set(errID, token.ASSIGN, invoke(wireOpenHeaderInto, bufferID, e.limitsArgument(), unary(token.AND, headerID))))
 	e.add(returnIf(errNotNil(), composite(wireHeader), errID))
 	e.add(returnIf(binaryExpression(selector(headerID, symbolRootSectionID), token.NEQ, identifier(rootSectionIDConstant(root))), composite(wireHeader), wireErrInvalidDirectory))
 	e.add(giveBack(headerID, nilID))
@@ -698,13 +701,16 @@ func (e *emitter) emitDirectOpen(root, name string, frame ast.Expr) {
 // Takes identity (ast.Expr) which supplies a precomputed schema identity or nil.
 func (e *emitter) emitOpenReturn(root string, frame, identity ast.Expr) {
 	viewType := identifier(root + viewSuffix)
+	limits := e.limitsArgument()
 	if identity == nilID && frame == bufferID && e.fixedScalarRootFastPath() {
+		e.emitResolveDefaultLimits()
+		limits = limitsID
 		e.emitFixedScalarRootFastPath(giveBack(composite(viewType, keyed(rawID, rawID)), nilID))
 	}
 	fallbackLimits := identifier("fallbackLimits")
 	activeLimits := identifier("activeLimits")
 	e.add(local(token.VAR, fallbackLimits.Name, wireVerifyLimits))
-	e.add(set(activeLimits, token.DEFINE, invoke(wireResolveVerifyLimits, limitsID, unary(token.AND, fallbackLimits))))
+	e.add(set(activeLimits, token.DEFINE, invoke(wireResolveVerifyLimits, limits, unary(token.AND, fallbackLimits))))
 	e.add(local(token.VAR, headerID.Name, wireHeader))
 	e.add(set(errID, token.ASSIGN, invoke(wireOpenHeaderNormalisedAndVerifyChecksumInto, bufferID, activeLimits, unary(token.AND, headerID))))
 	e.add(returnIf(errNotNil(), composite(viewType), errID))

@@ -79,7 +79,7 @@ command also accepts the [lineage and input flags](#lineage-and-input-flags),
 ## inspect
 
 ```text
-periwinkle inspect [--schema <schema.pwk>] [--strict] [--json]
+periwinkle inspect [--schema <schema.pwk>] [--strict] [--json] [--salt <hex>]
                    [--max-json-bytes <bytes>] <frame.pwkbin>
 ```
 
@@ -91,6 +91,14 @@ It matches the fingerprint in strict mode with a full header and the
 compatibility ID otherwise. `--strict` applies canonical structural
 checks using the layout and checksum flags in the input header. A success
 line starts with `structure: OK`. Findings go to standard error.
+
+With `--schema`, use `--salt <hex>` to supply the writer's fingerprint salt
+in hexadecimal. Both text and JSON inspection use the salt for identity
+checks. An empty salt selects the unsalted identity. A mismatched salt
+causes a schema mismatch and exit status 1.
+
+The command exits with status 2 for invalid hexadecimal, a salt longer than
+1,024 decoded bytes or a non-empty salt without `--schema`.
 
 `--json` prints the frame contents as JSON instead of the text summary. It
 needs `--schema` and does not run the Go toolchain. The command first runs

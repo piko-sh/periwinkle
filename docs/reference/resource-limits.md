@@ -4,9 +4,10 @@ These limits apply at the CLI, schema compiler and frame entry points. See the [
 
 ## Files and batches
 
-Use `--root` to confine CLI input and output to a directory. Give file paths relative
-to that directory. Generation replaces each file atomically. If a later write fails,
-earlier files may already have changed.
+Use `--root` to confine CLI input and output to a directory. The CLI resolves
+a relative root once. Give file and import paths relative to that directory,
+even when the entry schema is in a subdirectory. Generation replaces each
+file atomically. If a later write fails, earlier files may already have changed.
 
 The CLI refuses symbolic links and files with more than one hard link below the root.
 The `--root` path itself may contain symbolic links. Without `--root`, the working
@@ -24,6 +25,7 @@ an existing file larger than the read limits as stale.
 | --- | --- |
 | `--max-bytes` | 16 MiB per schema or 64 MiB per frame for `inspect` |
 | `--max-schema-bytes` | 16 MiB for the `inspect --schema` file |
+| `--salt` | 1,024 decoded bytes for `inspect` (`periwinkle.MaxInspectSaltBytes`) |
 | `--max-total-bytes` | The larger of 16 MiB and `--max-bytes` per batch or lineage |
 | `--max-revisions` | 64 revisions per lineage |
 | `--max-dir-entries` | 1,024 directory entries per lineage |
@@ -101,9 +103,21 @@ The wire format allows up to 65,533 schema sections, epoch numbers up to 4,096,
 
 ## Frame verification
 
-Pass `nil` to a generated opener to use the defaults, including verification of
-any checksum present. A pointer to a zero `wire.VerifyLimits` leaves checksum
-verification disabled.
+Pass `nil` to a generated opener or verifier to use the root's default limits.
+The initial policy, `wire.DefaultVerifyLimits()`, verifies any checksum present.
+Passing `&wire.VerifyLimits{}` leaves checksum verification disabled.
+
+`Set<Root>DefaultLimits(limits)` sets a program-wide default for that root
+across all revisions. Openers, verifiers, generated JSON inspectors and frame
+digests use the default when you pass `nil`. Trusted full openers apply the
+[trusted frame checks](frame-apis.md#reading-a-verified-root). Encoders use
+the default only with `verify_on_encode_default true`.
+
+The setter stores a normalised copy without `Scratch` because concurrent
+checks need separate scratch space. You can replace the default during use.
+Calls that already selected limits keep them. Pass `nil` to the setter to
+restore the standard defaults. In a library, pass limits directly to each
+call to avoid changing other callers' defaults.
 
 See [Set verification limits](../how-to/verify-a-frame.md#set-verification-limits) for a working example.
 
@@ -148,10 +162,32 @@ The encoder can write frames that exceed a reader's limits, such as a tree deepe
 than 256 levels under the default limits. Pass your readers' limits to the encoder
 to reject these frames when writing.
 
-With verify-on-encode support generated, the encoder verifies each frame it
-writes under these limits. This costs one verification pass per encode. The
-first failure becomes the encode error, such as `wire.ErrLimitExceeded`.
-Without limits the encoder skips the pass. A package generated with
-verify-on-encode disabled returns `wire.ErrUnsupportedFlags` for non-nil limits.
+With verification enabled, the encoder checks each frame against the supplied
+limits and returns the first failure. The same limits apply when measuring
+dynamic `value` fields, so `wire.WithMaxDepth` also controls their nesting.
+
+Without explicit limits, the encoder skips verification unless the schema
+sets `verify_on_encode_default true`. In that case it uses the root's default
+limits. Encoders generated without verification support reject non-nil limits
+with `wire.ErrUnsupportedFlags`.
 
 See [Working with frames](frame-apis.md) for checksum and compatibility settings.
+
+## Dynamic value conversion
+
+`wire.ValueFromAny`, `Value.ToAny` and `ValueView.ToAny` accept per-call
+[conversion options](frame-apis.md#converting-to-and-from-go-values).
+Non-positive limits have no effect. Larger limits are capped at the maximum.
+
+| Option | Default | Maximum |
+| --- | --- | --- |
+| `WithValueMaxDepth` | 128 levels of nested lists and maps | 4,096 |
+| `WithValueMaxNodes` | 1,048,576 values | 4,294,967,295 |
+
+On 32-bit systems, the `int` argument limits `WithValueMaxNodes` to
+2,147,483,647. The node count includes the root, every list element and
+every map value. Map keys do not count. A byte slice counts as one value.
+
+A conversion that breaks a limit fails with `wire.ErrValueTooDeep` or
+`wire.ErrValueTooManyNodes`. Both wrap `wire.ErrLimitExceeded`. The limits of the
+frame still apply when you encode or verify the result.

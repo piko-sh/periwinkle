@@ -39,6 +39,9 @@ import (
 )
 
 const (
+	// errorFormat prefixes file system open and close errors with the command name.
+	errorFormat = "cmd/asmgen: %w"
+
 	// generatedHeader gives the generated assembly its licence and values statement.
 	generatedHeader = `// Copyright 2026 PolitePixels Limited
 //
@@ -165,11 +168,11 @@ func resolveRoot(root string) (string, error) {
 func generateRepository(ctx context.Context, root string, stdout io.Writer) (err error) {
 	fileSystem, err := asmgen.NewDiskFileSystem(root)
 	if err != nil {
-		return fmt.Errorf("cmd/asmgen: %w", err)
+		return fmt.Errorf(errorFormat, err)
 	}
 	defer func() {
 		if closeErr := fileSystem.Close(); closeErr != nil {
-			err = errors.Join(err, fmt.Errorf("cmd/asmgen: %w", closeErr))
+			err = errors.Join(err, fmt.Errorf(errorFormat, closeErr))
 		}
 	}()
 
@@ -194,11 +197,11 @@ func generateRepository(ctx context.Context, root string, stdout io.Writer) (err
 func validateRepository(ctx context.Context, root string, stdout io.Writer, stderr io.Writer) (err error) {
 	fileSystem, err := asmgen.NewReadOnlyDiskFileSystem(root)
 	if err != nil {
-		return fmt.Errorf("cmd/asmgen: %w", err)
+		return fmt.Errorf(errorFormat, err)
 	}
 	defer func() {
 		if closeErr := fileSystem.Close(); closeErr != nil {
-			err = errors.Join(err, fmt.Errorf("cmd/asmgen: %w", closeErr))
+			err = errors.Join(err, fmt.Errorf(errorFormat, closeErr))
 		}
 	}()
 

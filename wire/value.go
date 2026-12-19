@@ -24,6 +24,7 @@ import (
 	"iter"
 	"math"
 	"strconv"
+	"time"
 )
 
 const (
@@ -50,6 +51,15 @@ const (
 
 	// valueDecimalBase formats unknown ValueKind values in decimal.
 	valueDecimalBase = 10
+
+	// MaxValueTimeOffset limits the zone offset in seconds east or west of UTC.
+	MaxValueTimeOffset = 24*60*60 - 1
+
+	// valueTimeOffsetOffset locates the 4-byte zone offset inside a ValueTime node.
+	valueTimeOffsetOffset = 4
+
+	// valueTimeInvalidOffset marks a time or zone offset outside the wire range.
+	valueTimeInvalidOffset int32 = math.MinInt32
 )
 
 // ValueKind discriminates the active variant of a dynamic Value or ValueView.
@@ -82,6 +92,9 @@ const (
 
 	// ValueMap represents a string-keyed map of dynamic values.
 	ValueMap
+
+	// ValueTime stores an instant and its original zone offset.
+	ValueTime
 )
 
 var (
@@ -96,18 +109,25 @@ var (
 		ValueBytes:  "Bytes",
 		ValueList:   "List",
 		ValueMap:    "Map",
+		ValueTime:   "Time",
 	}
+
+	// earliestValueTime is the earliest time that int64 Unix nanoseconds can hold.
+	earliestValueTime = time.Unix(0, math.MinInt64)
+
+	// latestValueTime is the latest time that int64 Unix nanoseconds can hold.
+	latestValueTime = time.Unix(0, math.MaxInt64)
 )
 
 // Valid reports whether k is one of the defined ValueKind constants.
 //
-// Returns bool which is true for ValueNull through ValueMap.
+// Returns bool which is true for ValueNull through ValueTime.
 //
 //rocq:inline claim=P-PERF-INLINE
 //rocq:allocates 0 claim=P-PERF-ZEROALLOC
 //rocq:nopanic claim=P-WIRE-CHECK
 func (k ValueKind) Valid() bool {
-	return k <= ValueMap
+	return k <= ValueTime
 }
 
 // String returns the canonical name of k.
@@ -136,8 +156,11 @@ type Value struct {
 	// list stores sequence elements when kind is ValueList.
 	list []Value
 
-	// bits stores packed bool, int64, uint64 or float64 bits for scalar kinds.
+	// bits holds a boolean, integer, float or Unix nanosecond count as raw bits.
 	bits uint64
+
+	// offset stores the zone offset in seconds when kind is ValueTime.
+	offset int32
 
 	// kind selects the active dynamic variant.
 	kind ValueKind
@@ -280,6 +303,18 @@ func (v Value) AsMap() (map[string]Value, bool) {
 	return v.entries, true
 }
 
+// AsTime reads the instant and zone offset stored in v.
+//
+// Returns time.Time which uses a fixed zone for a non-zero offset and UTC for zero.
+// Returns bool which reports whether v is a ValueTime with a valid offset.
+func (v Value) AsTime() (time.Time, bool) {
+	if v.kind != ValueTime || !validValueTimeOffset(v.offset) {
+		return time.Time{}, false
+	}
+	//nolint:gosec // The cast preserves the two's complement bits.
+	return timeFromValueParts(int64(v.bits), v.offset), true
+}
+
 // ValueTable borrows the verified dynamic value sections and slab slices of one frame.
 type ValueTable struct {
 	// Nodes borrows the 16-byte ValueNode table bytes.
@@ -375,9 +410,9 @@ type valueDecoder struct {
 	maxDepth uint32
 }
 
-// Kind returns the active ValueKind of v, returning ValueNull for zero or empty views.
+// Kind identifies the dynamic value that v borrows.
 //
-// Returns ValueKind which identifies the dynamic variant.
+// Returns ValueKind which is ValueNull for a missing node or an unknown kind.
 //
 //rocq:inline claim=P-PERF-INLINE
 //rocq:allocates 0 claim=P-PERF-ZEROALLOC
@@ -388,7 +423,7 @@ func (v ValueView) Kind() ValueKind {
 		return ValueNull
 	}
 	kind := ValueKind(node[0])
-	if kind > ValueMap {
+	if kind > ValueTime {
 		return ValueNull
 	}
 	return kind
@@ -456,6 +491,39 @@ func (v ValueView) AsFloat() (float64, bool) {
 		return 0, false
 	}
 	return math.Float64frombits(binary.LittleEndian.Uint64(node[valuePayloadOffset:])), true
+}
+
+// AsTimeParts reads a ValueTime payload without allocating.
+//
+// Returns int64 which is the time in nanoseconds since the Unix epoch.
+// Returns int32 which is the zone offset east of UTC in seconds.
+// Returns bool which reports whether v is a ValueTime with a valid offset.
+//
+//rocq:allocates 0 claim=P-PERF-ZEROALLOC
+//rocq:nopanic claim=P-WIRE-CHECK
+func (v ValueView) AsTimeParts() (unixNanos int64, offsetSeconds int32, ok bool) {
+	node := v.nodeSlice()
+	if len(node) == 0 || ValueKind(node[0]) != ValueTime {
+		return 0, 0, false
+	}
+	offset := valueNodeTimeOffset(node)
+	if !validValueTimeOffset(offset) {
+		return 0, 0, false
+	}
+	//nolint:gosec // The cast preserves the two's complement bits.
+	return int64(binary.LittleEndian.Uint64(node[valuePayloadOffset:])), offset, true
+}
+
+// AsTime reads the instant and zone offset from the frame.
+//
+// Returns time.Time which uses a fixed zone for a non-zero offset and UTC for zero.
+// Returns bool which reports whether v is a ValueTime with a valid offset.
+func (v ValueView) AsTime() (time.Time, bool) {
+	nanos, offset, ok := v.AsTimeParts()
+	if !ok {
+		return time.Time{}, false
+	}
+	return timeFromValueParts(nanos, offset), true
 }
 
 // AsStringBytes returns the borrowed UTF-8 bytes of a ValueString without allocating.
@@ -894,7 +962,7 @@ func (t *ValueTable) mapEntryRange(start, count uint32) ([]byte, bool) {
 // Takes depth (uint32) which gives the depth of ref.
 //
 // Returns Value which holds the decoded value, or the part decoded before an error.
-// Returns error which reports the first budget, bounds or kind problem.
+// Returns error which reports the first limit, bounds, kind or time offset failure.
 func (d *valueDecoder) decode(ref, depth uint32) (Value, error) {
 	if ref == 0 {
 		return NullValue(), nil
@@ -916,12 +984,8 @@ func (d *valueDecoder) decode(ref, depth uint32) (Value, error) {
 		return NullValue(), nil
 	case ValueBool:
 		return BoolValue(node[valuePayloadOffset] != 0), nil
-	case ValueInt:
-		return IntValue(int64(payload)), nil //nolint:gosec // two's complement bit reinterpretation
-	case ValueUint:
-		return UintValue(payload), nil
-	case ValueFloat:
-		return FloatValue(math.Float64frombits(payload)), nil
+	case ValueInt, ValueUint, ValueFloat:
+		return Value{entries: nil, text: "", bytes: nil, list: nil, bits: payload, offset: 0, kind: ValueKind(node[0])}, nil
 	case ValueString:
 		raw, err := d.stringBytes(uint32(payload)) //nolint:gosec // the low word holds the StringRef
 		if err != nil || len(raw) == 0 {
@@ -938,6 +1002,12 @@ func (d *valueDecoder) decode(ref, depth uint32) (Value, error) {
 		return d.decodeList(node, depth)
 	case ValueMap:
 		return d.decodeMap(node, depth)
+	case ValueTime:
+		offset := valueNodeTimeOffset(node)
+		if !validValueTimeOffset(offset) {
+			return NullValue(), ErrInvalidValue
+		}
+		return Value{entries: nil, text: "", bytes: nil, list: nil, bits: payload, offset: offset, kind: ValueTime}, nil
 	default:
 		return NullValue(), ErrInvalidValue
 	}
@@ -1061,7 +1131,7 @@ func (d *valueDecoder) decodeMap(node []byte, depth uint32) (Value, error) {
 //
 // Returns Value which represents null.
 func NullValue() Value {
-	return Value{entries: nil, text: "", bytes: nil, list: nil, bits: 0, kind: ValueNull}
+	return Value{entries: nil, text: "", bytes: nil, list: nil, bits: 0, offset: 0, kind: ValueNull}
 }
 
 // BoolValue constructs a ValueBool dynamic value.
@@ -1074,7 +1144,7 @@ func BoolValue(value bool) Value {
 	if value {
 		bits = 1
 	}
-	return Value{entries: nil, text: "", bytes: nil, list: nil, bits: bits, kind: ValueBool}
+	return Value{entries: nil, text: "", bytes: nil, list: nil, bits: bits, offset: 0, kind: ValueBool}
 }
 
 // IntValue constructs a ValueInt dynamic value.
@@ -1083,7 +1153,8 @@ func BoolValue(value bool) Value {
 //
 // Returns Value which stores value.
 func IntValue(value int64) Value {
-	return Value{entries: nil, text: "", bytes: nil, list: nil, bits: uint64(value), kind: ValueInt} //nolint:gosec // two's complement int64 bit reinterpretation
+	//nolint:gosec // The cast preserves the two's complement bits.
+	return Value{entries: nil, text: "", bytes: nil, list: nil, bits: uint64(value), offset: 0, kind: ValueInt}
 }
 
 // UintValue constructs a ValueUint dynamic value.
@@ -1092,7 +1163,7 @@ func IntValue(value int64) Value {
 //
 // Returns Value which stores value.
 func UintValue(value uint64) Value {
-	return Value{entries: nil, text: "", bytes: nil, list: nil, bits: value, kind: ValueUint}
+	return Value{entries: nil, text: "", bytes: nil, list: nil, bits: value, offset: 0, kind: ValueUint}
 }
 
 // FloatValue constructs a ValueFloat dynamic value.
@@ -1101,7 +1172,7 @@ func UintValue(value uint64) Value {
 //
 // Returns Value which stores value.
 func FloatValue(value float64) Value {
-	return Value{entries: nil, text: "", bytes: nil, list: nil, bits: math.Float64bits(value), kind: ValueFloat}
+	return Value{entries: nil, text: "", bytes: nil, list: nil, bits: math.Float64bits(value), offset: 0, kind: ValueFloat}
 }
 
 // StringValue constructs a ValueString dynamic value.
@@ -1110,7 +1181,7 @@ func FloatValue(value float64) Value {
 //
 // Returns Value which stores value.
 func StringValue(value string) Value {
-	return Value{entries: nil, text: value, bytes: nil, list: nil, bits: 0, kind: ValueString}
+	return Value{entries: nil, text: value, bytes: nil, list: nil, bits: 0, offset: 0, kind: ValueString}
 }
 
 // BytesValue constructs a ValueBytes dynamic value.
@@ -1121,7 +1192,7 @@ func StringValue(value string) Value {
 //
 // Returns Value which stores value.
 func BytesValue(value []byte) Value {
-	return Value{entries: nil, text: "", bytes: value, list: nil, bits: 0, kind: ValueBytes}
+	return Value{entries: nil, text: "", bytes: value, list: nil, bits: 0, offset: 0, kind: ValueBytes}
 }
 
 // ListValue constructs a ValueList dynamic value.
@@ -1132,7 +1203,7 @@ func BytesValue(value []byte) Value {
 //
 // Returns Value which stores items.
 func ListValue(items ...Value) Value {
-	return Value{entries: nil, text: "", bytes: nil, list: items, bits: 0, kind: ValueList}
+	return Value{entries: nil, text: "", bytes: nil, list: items, bits: 0, offset: 0, kind: ValueList}
 }
 
 // MapValue constructs a ValueMap dynamic value.
@@ -1143,7 +1214,30 @@ func ListValue(items ...Value) Value {
 //
 // Returns Value which stores entries.
 func MapValue(entries map[string]Value) Value {
-	return Value{entries: entries, text: "", bytes: nil, list: nil, bits: 0, kind: ValueMap}
+	return Value{entries: entries, text: "", bytes: nil, list: nil, bits: 0, offset: 0, kind: ValueMap}
+}
+
+// TimeValue stores an instant and its zone offset as a ValueTime.
+//
+// The instant must fit in signed 64-bit Unix nanoseconds. The offset may be at most
+// MaxValueTimeOffset seconds east or west of UTC. If either is out of range, AsTime
+// reports false and encoding fails with ErrInvalidValue. Use ValueFromAny to get
+// ErrValueUnsupported at conversion time.
+//
+// Takes value (time.Time) which supplies the instant and offset.
+//
+// Returns Value which has kind ValueTime even when the input is out of range.
+func TimeValue(value time.Time) Value {
+	nanos, offset, ok := valueTimeParts(value)
+	if !ok {
+		nanos, offset = 0, valueTimeInvalidOffset
+	}
+	return Value{
+		entries: nil, text: "", bytes: nil, list: nil,
+		bits:   uint64(nanos),
+		offset: offset,
+		kind:   ValueTime,
+	}
 }
 
 // NewValueView wraps table and ref as a zero-copy ValueView.
@@ -1178,4 +1272,57 @@ func newValueDecoder(table *ValueTable, maxDepth uint32, maxBytes uint64) valueD
 		entriesLeft: table.MapEntryCount,
 		maxDepth:    maxDepth,
 	}
+}
+
+// valueTimeParts splits a time into Unix nanoseconds and its zone offset in seconds.
+//
+// Takes value (time.Time) which supplies the time.
+//
+// Returns int64 which is the time in nanoseconds since the Unix epoch.
+// Returns int32 which is the zone offset east of UTC in seconds.
+// Returns bool which is false when the time or offset lies outside the wire range.
+func valueTimeParts(value time.Time) (nanos int64, offset int32, ok bool) {
+	if value.Before(earliestValueTime) || value.After(latestValueTime) {
+		return 0, 0, false
+	}
+	_, zoneOffset := value.Zone()
+	if zoneOffset < -MaxValueTimeOffset || zoneOffset > MaxValueTimeOffset {
+		return 0, 0, false
+	}
+	return value.UnixNano(), int32(zoneOffset), true
+}
+
+// validValueTimeOffset checks whether a zone offset fits in a ValueTime.
+//
+// Takes offset (int32) which is the zone offset east of UTC in seconds.
+//
+// Returns bool which reports whether the magnitude is at most MaxValueTimeOffset.
+func validValueTimeOffset(offset int32) bool {
+	return offset >= -MaxValueTimeOffset && offset <= MaxValueTimeOffset
+}
+
+// timeFromValueParts restores the instant at the stored zone offset.
+//
+// Takes nanos (int64) which is the time in nanoseconds since the Unix epoch.
+// Takes offset (int32) which is the zone offset east of UTC in seconds.
+//
+// Returns time.Time which uses a fixed zone for a non-zero offset and UTC for zero.
+func timeFromValueParts(nanos int64, offset int32) time.Time {
+	instant := time.Unix(0, nanos)
+	if offset == 0 {
+		return instant.UTC()
+	}
+	return instant.In(time.FixedZone("", int(offset)))
+}
+
+// valueNodeTimeOffset reads the signed zone offset from a ValueTime node.
+//
+// Reading a node shorter than eight bytes causes a panic.
+//
+// Takes node ([]byte) which supplies the 16-byte node.
+//
+// Returns int32 which is the zone offset east of UTC in seconds.
+func valueNodeTimeOffset(node []byte) int32 {
+	//nolint:gosec // The cast preserves the two's complement bits.
+	return int32(binary.LittleEndian.Uint32(node[valueTimeOffsetOffset:]))
 }

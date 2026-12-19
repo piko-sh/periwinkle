@@ -416,7 +416,7 @@ func (j *jsonEmitter) emitLineageInspectCases(l *lineageEmitter, recordIndices [
 func (j *jsonEmitter) emitLineageRootInspect(l *lineageEmitter, root string, recordIndices []map[string]uint16, checkRootID bool) {
 	j.emitInspectEntryWrappers(root)
 
-	activeLimits := j.beginAppendInspect(root)
+	activeLimits := j.beginAppendInspect(root, l.limitsArgument(root))
 	j.add(set(activeSaltID, token.DEFINE, invoke(identifier(l.sharedSymbol("ActiveSalt")), saltID)))
 	j.begin(switchOn(nil, invoke(identifier(l.sharedSymbol("MatchRevision")), unary(token.AND, headerID), activeLimits, activeSaltID)))
 	if checkRootID {
@@ -468,7 +468,7 @@ func (j *jsonEmitter) emitMultiRootLineageInspectCases(l *lineageEmitter, root s
 // Takes schemaVar (string) which names the revision's static wire.JSONSchema variable.
 // Takes rootRecordIndex (uint16) which indexes the root in wire.JSONSchema.Records.
 func (j *jsonEmitter) emitInspectJSON(root string, generator *emitter, envelopeConstant, schemaVar string, rootRecordIndex uint16) {
-	activeLimits := j.beginAppendInspect(root)
+	activeLimits := j.beginAppendInspect(root, generator.limitsArgument())
 	j.add(local(token.VAR, identityID.Name, pointerTo(identifier(generator.identityTypeName()))))
 	j.begin(when(binaryExpression(binaryExpression(lengthOf(saltID), token.GTR, integer(0)), token.LAND, binaryExpression(lengthOf(indexed(saltID, integer(0))), token.GTR, integer(0)))))
 	j.add(set(identityID, token.ASSIGN, invoke(newID, invoke(identifier("New"+generator.identityTypeName()), indexed(saltID, integer(0))))))
@@ -484,12 +484,13 @@ func (j *jsonEmitter) emitInspectJSON(root string, generator *emitter, envelopeC
 	j.end()
 }
 
-// beginAppendInspect opens AppendInspect<Root>JSON and emits the shared opening checks.
+// beginAppendInspect starts the generated AppendInspect<Root>JSON function.
 //
 // Takes root (string) which names the root record in generated Go.
+// Takes limits (ast.Expr) which uses the root's default when the caller passes nil.
 //
-// Returns *ast.Ident which names the resolved verify limits local.
-func (j *jsonEmitter) beginAppendInspect(root string) *ast.Ident {
+// Returns *ast.Ident which names the active verification limits.
+func (j *jsonEmitter) beginAppendInspect(root string, limits ast.Expr) *ast.Ident {
 	if j.emitRocqDirectives {
 		j.rocqLine("ensures maxJSONBytes > 0 && result.1 == nil ==> len(result.0) - len(destination) <= maxJSONBytes claim=P-LINEAGE-CANONICAL")
 	}
@@ -500,14 +501,15 @@ func (j *jsonEmitter) beginAppendInspect(root string) *ast.Ident {
 			parameters(parameter(byteSliceType()), parameter(errorID)),
 		),
 	)
-	return j.emitInspectPrelude()
+	return j.emitInspectPrelude(limits)
 }
 
-// emitInspectPrelude applies the default JSON limit, rejects extra salts, resolves the
-// verify limits and opens the frame header.
+// emitInspectPrelude generates the limit, salt and header checks for JSON inspection.
 //
-// Returns *ast.Ident which names the resolved verify limits local.
-func (j *jsonEmitter) emitInspectPrelude() *ast.Ident {
+// Takes limits (ast.Expr) which uses the root's default when the caller passes nil.
+//
+// Returns *ast.Ident which names the active verification limits.
+func (j *jsonEmitter) emitInspectPrelude(limits ast.Expr) *ast.Ident {
 	j.begin(when(binaryExpression(maxJSONBytesID, token.LEQ, integer(0))))
 	j.add(set(maxJSONBytesID, token.ASSIGN, wireDefaultMaxJSONBytes))
 	j.end()
@@ -515,7 +517,7 @@ func (j *jsonEmitter) emitInspectPrelude() *ast.Ident {
 	fallbackLimits := identifier(symbolFallbackLimits)
 	activeLimits := identifier(symbolActiveLimits)
 	j.add(local(token.VAR, fallbackLimits.Name, wireVerifyLimits))
-	j.add(set(activeLimits, token.DEFINE, invoke(wireResolveVerifyLimits, limitsID, unary(token.AND, fallbackLimits))))
+	j.add(set(activeLimits, token.DEFINE, invoke(wireResolveVerifyLimits, limits, unary(token.AND, fallbackLimits))))
 	j.add(local(token.VAR, headerID.Name, wireHeader))
 	j.add(set(errID, token.DEFINE, invoke(wireOpenHeaderNormalisedAndVerifyChecksumInto, bufferID, activeLimits, unary(token.AND, headerID))))
 	j.begin(when(errNotNil()))

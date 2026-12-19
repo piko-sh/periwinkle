@@ -23,6 +23,7 @@ import (
 	"encoding/binary"
 	"math"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -292,4 +293,231 @@ func writeTestFrame(tb testing.TB, parsed *periwinkle.Schema, descriptors []wire
 		copy(frame[descriptors[index].ByteOffset:], payload)
 	}
 	return frame
+}
+
+const (
+	timeValueSchemaSource = `package timevalue_pwk
+
+schema timevalue
+
+@root
+type Event record {
+	Data value
+}
+`
+)
+
+func buildTimeValueFrame(tb testing.TB, parsed *periwinkle.Schema, node []byte) []byte {
+	tb.Helper()
+
+	var descriptors []wire.SectionDescriptor
+	var payloads [][]byte
+	for _, section := range parsed.Sections() {
+		switch section.Name {
+		case "Event":
+			root := make([]byte, section.Stride)
+			binary.LittleEndian.PutUint32(root, 1)
+			descriptors = append(descriptors, wire.SectionDescriptor{ID: section.ID, Kind: wire.SectionKindRecordTable, RecordCount: 1, RecordStride: section.Stride, ByteLength: section.Stride})
+			payloads = append(payloads, root)
+		case "_Value":
+			descriptors = append(descriptors, wire.SectionDescriptor{ID: section.ID, Kind: wire.SectionKindRecordTable, RecordCount: 1, RecordStride: section.Stride, ByteLength: uint32(len(node))})
+			payloads = append(payloads, node)
+		}
+	}
+	return writeTestFrame(tb, parsed, descriptors, payloads)
+}
+
+func TestRuntimeInspectJSONChecksTimeValues(t *testing.T) {
+	t.Parallel()
+
+	parsed, err := periwinkle.Parse([]byte(timeValueSchemaSource))
+	require.NoError(t, err)
+	when := time.Date(2026, 1, 2, 3, 4, 5, 6, time.FixedZone("", 3600))
+	node := make([]byte, wire.ValueNodeStride)
+	node[0] = byte(wire.ValueTime)
+	binary.LittleEndian.PutUint32(node[4:8], 3600)
+	binary.LittleEndian.PutUint64(node[8:16], uint64(when.UnixNano()))
+
+	rendered, err := periwinkle.InspectJSON(parsed, buildTimeValueFrame(t, parsed, node), nil, 0)
+	require.NoError(t, err)
+	assert.Contains(t, string(rendered), `"Data":"2026-01-02T03:04:05.000000006+01:00"`)
+
+	badOffset := bytes.Clone(node)
+	binary.LittleEndian.PutUint32(badOffset[4:8], wire.MaxValueTimeOffset+1)
+	_, err = periwinkle.InspectJSON(parsed, buildTimeValueFrame(t, parsed, badOffset), nil, 0)
+	require.ErrorIs(t, err, wire.ErrInvalidValue)
+
+	badPadding := bytes.Clone(node)
+	badPadding[1] = 1
+	_, err = periwinkle.InspectJSON(parsed, buildTimeValueFrame(t, parsed, badPadding), nil, 0)
+	require.ErrorIs(t, err, wire.ErrNonCanonical)
+
+	t.Run("malformed _Value section is checked even when all root refs are null", func(t *testing.T) {
+		t.Parallel()
+		var descriptors []wire.SectionDescriptor
+		var payloads [][]byte
+		for _, section := range parsed.Sections() {
+			switch section.Name {
+			case "Event":
+				root := make([]byte, section.Stride)
+				descriptors = append(descriptors, wire.SectionDescriptor{ID: section.ID, Kind: wire.SectionKindRecordTable, RecordCount: 1, RecordStride: section.Stride, ByteLength: section.Stride})
+				payloads = append(payloads, root)
+			case "_Value":
+				descriptors = append(descriptors, wire.SectionDescriptor{ID: section.ID, Kind: wire.SectionKindRecordTable, RecordCount: 1, RecordStride: section.Stride, ByteLength: uint32(len(badOffset))})
+				payloads = append(payloads, badOffset)
+			}
+		}
+		frame := writeTestFrame(t, parsed, descriptors, payloads)
+		_, err := periwinkle.InspectJSON(parsed, frame, nil, 0)
+		require.ErrorIs(t, err, wire.ErrInvalidValue)
+	})
+
+	t.Run("caller MaxDepth limit applies to dynamic values", func(t *testing.T) {
+		t.Parallel()
+		nodes := make([]byte, 3*wire.ValueNodeStride)
+		nodes[0] = byte(wire.ValueList)
+		binary.LittleEndian.PutUint32(nodes[8:12], 1)
+		binary.LittleEndian.PutUint32(nodes[12:16], 1)
+		nodes[16] = byte(wire.ValueList)
+		binary.LittleEndian.PutUint32(nodes[24:28], 2)
+		binary.LittleEndian.PutUint32(nodes[28:32], 1)
+		nodes[32] = byte(wire.ValueInt)
+		binary.LittleEndian.PutUint64(nodes[40:48], 7)
+
+		var descriptors []wire.SectionDescriptor
+		var payloads [][]byte
+		for _, section := range parsed.Sections() {
+			switch section.Name {
+			case "Event":
+				root := make([]byte, section.Stride)
+				binary.LittleEndian.PutUint32(root, 1)
+				descriptors = append(descriptors, wire.SectionDescriptor{ID: section.ID, Kind: wire.SectionKindRecordTable, RecordCount: 1, RecordStride: section.Stride, ByteLength: section.Stride})
+				payloads = append(payloads, root)
+			case "_Value":
+				descriptors = append(descriptors, wire.SectionDescriptor{ID: section.ID, Kind: wire.SectionKindRecordTable, RecordCount: 3, RecordStride: section.Stride, ByteLength: uint32(len(nodes))})
+				payloads = append(payloads, nodes)
+			}
+		}
+		frame := writeTestFrame(t, parsed, descriptors, payloads)
+		shallow := wire.DefaultVerifyLimits(wire.WithMaxDepth(2))
+		_, err := periwinkle.InspectJSON(parsed, frame, &shallow, 0)
+		require.ErrorIs(t, err, wire.ErrLimitExceeded)
+		okLimits := wire.DefaultVerifyLimits(wire.WithMaxDepth(3))
+		rendered, err := periwinkle.InspectJSON(parsed, frame, &okLimits, 0)
+		require.NoError(t, err)
+		assert.Contains(t, string(rendered), `"Data":[[7]]`)
+	})
+}
+
+func saltReadingFrame(tb testing.TB, parsed *periwinkle.Schema, salt []byte) []byte {
+	tb.Helper()
+	frame := buildReadingFrame(tb, parsed)
+	identity, err := parsed.Identity(salt)
+	require.NoError(tb, err)
+	binary.LittleEndian.PutUint64(frame[16:24], identity.CompatibilityID)
+	copy(frame[32:48], identity.Fingerprint[:])
+	return frame
+}
+
+func TestRuntimeInspectJSONSaltedIdentity(t *testing.T) {
+	t.Parallel()
+
+	parsed, err := periwinkle.Parse([]byte(readingSchemaSource))
+	require.NoError(t, err)
+	salt := []byte("tenant-a")
+	salted := saltReadingFrame(t, parsed, salt)
+	unsalted := buildReadingFrame(t, parsed)
+	strictLimits := wire.DefaultVerifyLimits(wire.WithRequireFingerprint())
+	wrongFingerprint := bytes.Clone(salted)
+	wrongFingerprint[32] ^= 0xff
+
+	testCases := []struct {
+		wantErr error
+		limits  *wire.VerifyLimits
+		name    string
+		frame   []byte
+		options []periwinkle.InspectOption
+	}{
+		{name: "correct salt", frame: salted, options: []periwinkle.InspectOption{periwinkle.WithInspectSalt(salt)}},
+		{name: "correct salt with fingerprint", frame: salted, limits: &strictLimits, options: []periwinkle.InspectOption{periwinkle.WithInspectSalt(salt)}},
+		{name: "wrong salt", frame: salted, options: []periwinkle.InspectOption{periwinkle.WithInspectSalt([]byte("tenant-b"))}, wantErr: wire.ErrSchemaMismatch},
+		{name: "missing salt", frame: salted, wantErr: wire.ErrSchemaMismatch},
+		{name: "salt on an unsalted frame", frame: unsalted, options: []periwinkle.InspectOption{periwinkle.WithInspectSalt(salt)}, wantErr: wire.ErrSchemaMismatch},
+		{name: "empty salt on an unsalted frame", frame: unsalted, options: []periwinkle.InspectOption{periwinkle.WithInspectSalt(nil), nil}},
+		{
+			name:    "salted fingerprint mismatch",
+			frame:   wrongFingerprint,
+			limits:  &strictLimits,
+			options: []periwinkle.InspectOption{periwinkle.WithInspectSalt(salt)},
+			wantErr: wire.ErrSchemaMismatch,
+		},
+		{
+			name:    "oversized salt",
+			frame:   salted,
+			options: []periwinkle.InspectOption{periwinkle.WithInspectSalt(make([]byte, periwinkle.MaxInspectSaltBytes+1))},
+			wantErr: periwinkle.ErrInspectSaltTooLong,
+		},
+		{
+			name:    "largest salt",
+			frame:   saltReadingFrame(t, parsed, bytes.Repeat([]byte{7}, periwinkle.MaxInspectSaltBytes)),
+			options: []periwinkle.InspectOption{periwinkle.WithInspectSalt(bytes.Repeat([]byte{7}, periwinkle.MaxInspectSaltBytes))},
+		},
+	}
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+			rendered, err := periwinkle.InspectJSON(parsed, testCase.frame, testCase.limits, 0, testCase.options...)
+			if testCase.wantErr != nil {
+				require.ErrorIs(t, err, testCase.wantErr)
+				assert.Nil(t, rendered)
+				return
+			}
+			require.NoError(t, err)
+			assert.Contains(t, string(rendered), `"Label":"hello"`)
+		})
+	}
+
+	t.Run("identity matches the schema without a salt", func(t *testing.T) {
+		t.Parallel()
+		identity, err := parsed.Identity(nil)
+		require.NoError(t, err)
+		assert.Equal(t, periwinkle.SchemaIdentity{CompatibilityID: parsed.CompatibilityID(), Fingerprint: parsed.Fingerprint()}, identity)
+		_, err = parsed.Identity(make([]byte, periwinkle.MaxInspectSaltBytes+1))
+		require.ErrorIs(t, err, periwinkle.ErrInspectSaltTooLong)
+		var nilSchema *periwinkle.Schema
+		_, err = nilSchema.Identity(salt)
+		require.ErrorIs(t, err, periwinkle.ErrNilSchema)
+	})
+
+	t.Run("the option copies the salt", func(t *testing.T) {
+		t.Parallel()
+		mutable := bytes.Clone(salt)
+		option := periwinkle.WithInspectSalt(mutable)
+		mutable[0] = 'X'
+		_, err := periwinkle.AppendInspectJSON(nil, parsed, salted, nil, 0, option)
+		require.NoError(t, err)
+	})
+}
+
+func FuzzRuntimeInspectJSONSalt(f *testing.F) {
+	parsed, err := periwinkle.Parse([]byte(readingSchemaSource))
+	require.NoError(f, err)
+	encodingSalt := []byte("tenant-a")
+	salted := saltReadingFrame(f, parsed, encodingSalt)
+	f.Add(encodingSalt)
+	f.Add([]byte("tenant-b"))
+	f.Add([]byte{})
+	f.Add(make([]byte, periwinkle.MaxInspectSaltBytes+1))
+	f.Fuzz(func(t *testing.T, salt []byte) {
+		rendered, err := periwinkle.InspectJSON(parsed, salted, nil, 0, periwinkle.WithInspectSalt(salt))
+		switch {
+		case len(salt) > periwinkle.MaxInspectSaltBytes:
+			require.ErrorIs(t, err, periwinkle.ErrInspectSaltTooLong)
+		case bytes.Equal(salt, encodingSalt):
+			require.NoError(t, err)
+			require.NotEmpty(t, rendered)
+		default:
+			require.ErrorIs(t, err, wire.ErrSchemaMismatch)
+		}
+	})
 }

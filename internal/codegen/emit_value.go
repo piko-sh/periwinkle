@@ -300,14 +300,13 @@ func (e *emitter) emitVerifyValueRef(sectionID uint16, offsetExpr, indexExpr, re
 	e.add(set(indexed(ownedCursorID, identifier(blobSlot)), token.ASSIGN, nextCursorID))
 }
 
-// emitCollectValueCall emits a wire.CollectValue check for valueExpression during encode
-// pass 1.
+// emitCollectValueCall measures a dynamic value using the current encode limits.
 //
 // Takes valueExpression (ast.Expr) which evaluates to a wire.Value.
 func (e *emitter) emitCollectValueCall(valueExpression ast.Expr) {
 	var limitsArg ast.Expr = nilID
 	if e.scope.surface.verifyOnEncode() {
-		limitsArg = selector(encoderReceiverID, limitsID.Name)
+		limitsArg = selector(encoderReceiverID, planLimitsField)
 	}
 	e.add(ifStatement(
 		set(errID, token.DEFINE, invoke(

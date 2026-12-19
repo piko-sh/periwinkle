@@ -149,6 +149,7 @@ test-bench: ## Check the benchmark bindings, round trips, allocation limits and 
 fuzz-smoke: ## Fuzz the parser, output paths, digest runtime and inspect verification and check generated schemas
 	@GOMEMLIMIT=$(GOMEMLIMIT_UNIT) $(GO) test -fuzz=FuzzParseSchema -fuzztime=10s -parallel=2 ./internal/parser
 	@GOMEMLIMIT=$(GOMEMLIMIT_UNIT) $(GO) test -run '^$$' -fuzz '^FuzzGeneratedFilePath$$' -fuzztime=5s -parallel=2 .
+	@GOMEMLIMIT=$(GOMEMLIMIT_UNIT) $(GO) test -run '^$$' -fuzz '^FuzzRuntimeInspectJSONSalt$$' -fuzztime=5s -parallel=2 .
 	@cd cmd/periwinkle && GOMEMLIMIT=$(GOMEMLIMIT_UNIT) $(GO) test -run '^$$' -fuzz '^FuzzVerifyWireForInspectMatchesWire$$' -fuzztime=5s -parallel=2 .
 	@GOMEMLIMIT=$(GOMEMLIMIT_UNIT) $(GO) test -run '^$$' -fuzz '^FuzzDigesterMatchesReferenceEncoder$$' -fuzztime=5s -parallel=2 ./wire/digest
 	@GOMEMLIMIT=$(GOMEMLIMIT_UNIT) $(GO) test -run '^$$' -fuzz '^FuzzDigesterStringsAndBytes$$' -fuzztime=5s -parallel=2 ./wire/digest

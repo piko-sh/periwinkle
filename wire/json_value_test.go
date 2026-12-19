@@ -21,6 +21,7 @@ package wire
 import (
 	"encoding/binary"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -192,4 +193,44 @@ func TestJSONDynamicValueChecksSections(t *testing.T) {
 
 	_, err = fixture.walker.appendWireDynamicValue(&fixture.spec, uint64(len(fixture.walker.frame.Buffer)), nil, 1)
 	require.ErrorIs(t, err, ErrBoundsViolation)
+}
+
+func TestJSONDynamicValueFormatsTimes(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		when time.Time
+		want string
+		name string
+	}{
+		{name: "utc", when: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC), want: `"2026-01-02T03:04:05Z"`},
+		{name: "nanoseconds and positive offset", when: time.Date(2026, 1, 2, 3, 4, 5, 6, time.FixedZone("", 5*3600+30*60)), want: `"2026-01-02T03:04:05.000000006+05:30"`},
+		{name: "negative offset", when: time.Date(1999, 12, 31, 23, 59, 59, 500000000, time.FixedZone("", -8*3600)), want: `"1999-12-31T23:59:59.5-08:00"`},
+		{name: "offset with seconds keeps the instant", when: time.Date(1900, 1, 1, 0, 19, 32, 0, time.FixedZone("", 19*60+32)), want: `"1900-01-01T00:19:00+00:19"`},
+		{name: "offset below one minute", when: time.Date(2000, 1, 1, 0, 0, 30, 0, time.FixedZone("", 30)), want: `"2000-01-01T00:00:00Z"`},
+	}
+	for _, testCase := range tests {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			table, ref := encodeTestValue(t, TimeValue(testCase.when), nil)
+			fixture := newJSONValueFixture(t, &table, ref, DefaultMaxDepth)
+			output, err := fixture.render(1)
+			require.NoError(t, err)
+			assert.Equal(t, testCase.want, output)
+			parsed, err := time.Parse(time.RFC3339Nano, output[1:len(output)-1])
+			require.NoError(t, err)
+			assert.True(t, parsed.Equal(testCase.when))
+		})
+	}
+}
+
+func TestJSONDynamicValueRejectsBadTimeOffset(t *testing.T) {
+	t.Parallel()
+
+	table, ref := encodeTestValue(t, TimeValue(time.Unix(0, 0).UTC()), nil)
+	binary.LittleEndian.PutUint32(table.Nodes[4:8], MaxValueTimeOffset+1)
+	fixture := newJSONValueFixture(t, &table, ref, DefaultMaxDepth)
+	_, err := fixture.render(1)
+	require.ErrorIs(t, err, ErrInvalidValue)
 }

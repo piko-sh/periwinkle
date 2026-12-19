@@ -282,6 +282,7 @@ func (l *lineageEmitter) emitFile() ([]byte, error) {
 	}
 	l.emitTypesAndMethods()
 	for _, target := range l.rootTargets() {
+		l.emitLimitsPreset(target.name)
 		l.emitRootLatestWrappers(target.name)
 	}
 	l.emitDispatchEntryPoints()
