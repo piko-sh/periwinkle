@@ -7,5 +7,5 @@ require (
 	github.com/stretchr/testify v1.12.1
 	go.uber.org/goleak v1.3.0
 	go.yaml.in/yaml/v3 v3.0.6
-	piko.sh/periwinkle v0.0.0
+	piko.sh/periwinkle v0.4.0
 )
