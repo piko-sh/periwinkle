@@ -51,6 +51,8 @@ type schemaInputFlags struct {
 // registerInputs registers the file confinement and byte limits for schema commands.
 //
 // Takes flagSet (*flag.FlagSet) which receives the input flags.
+//
+//rocq:requires self != nil && flagSet != nil claim=P-CLI-EXIT
 func (f *schemaInputFlags) registerInputs(flagSet *flag.FlagSet) {
 	flagSet.StringVar(&f.rootDirectory, "root", "", flagRootDescription)
 	flagSet.Int64Var(&f.maxBytes, "max-bytes", defaultSchemaMaxBytes, "maximum bytes per schema")
@@ -65,6 +67,9 @@ func (f *schemaInputFlags) registerInputs(flagSet *flag.FlagSet) {
 // Takes flagSet (*flag.FlagSet) which supplies the command name and diagnostic output.
 //
 // Returns bool which reports whether the file limit is usable.
+//
+//rocq:requires self != nil && flagSet != nil claim=P-CLI-EXIT
+//rocq:ensures result == (0 < self.maxBytes && self.maxBytes < math.MaxInt) claim=P-CLI-EXIT
 func (f *schemaInputFlags) validateFileLimit(flagSet *flag.FlagSet) bool {
 	if f.maxBytes <= 0 || f.maxBytes >= math.MaxInt {
 		fmt.Fprintf(flagSet.Output(), "periwinkle %s: --max-bytes must be between 1 and %d\n", flagSet.Name(), math.MaxInt-1)
@@ -78,6 +83,10 @@ func (f *schemaInputFlags) validateFileLimit(flagSet *flag.FlagSet) bool {
 // Takes flagSet (*flag.FlagSet) which holds the parsed command flags.
 //
 // Returns bool which reports whether the total byte limit is positive.
+//
+//rocq:requires self != nil && flagSet != nil claim=P-CLI-EXIT
+//rocq:ensures result == (self.maxTotalBytes > 0) claim=P-CLI-EXIT
+//rocq:ensures old(self.maxTotalBytes) != 0 ==> self.maxTotalBytes == old(self.maxTotalBytes) claim=P-CLI-EXIT
 func (f *schemaInputFlags) validateTotalLimit(flagSet *flag.FlagSet) bool {
 	if f.maxTotalBytes == 0 {
 		explicit := false
@@ -104,6 +113,10 @@ func (f *schemaInputFlags) validateTotalLimit(flagSet *flag.FlagSet) bool {
 //
 // Returns int which is exitSuccess for valid flags or help, and exitUsage otherwise.
 // Returns bool which reports whether the command should run.
+//
+//rocq:requires flagSet != nil claim=P-CLI-EXIT
+//rocq:ensures result.0 == exitSuccess || result.0 == exitUsage claim=P-CLI-EXIT
+//rocq:ensures result.1 ==> result.0 == exitSuccess claim=P-CLI-EXIT
 func parseCommandFlags(flagSet *flag.FlagSet, arguments []string) (int, bool) {
 	err := flagSet.Parse(arguments)
 	switch {

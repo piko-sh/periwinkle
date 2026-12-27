@@ -16,10 +16,15 @@
 // oppression. We built this to empower people, not to enable those who would
 // strip others of their rights and dignity.
 
+//rocq:generator safedisk.Sandbox generateReadSandbox inputs=all
 package main
 
 import (
 	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -184,10 +189,17 @@ func TestOpenDirectorySandboxDoesNotCreateMissingRoot(t *testing.T) {
 
 	for _, createIfMissing := range []bool{false, true} {
 		sandbox, err := openDirectorySandbox(root, "gen", safedisk.ModeReadWrite, createIfMissing)
+		if sandbox != nil {
+			require.NoError(t, sandbox.Close())
+			require.Fail(t, "missing root returned a directory sandbox")
+		}
 		require.ErrorIs(t, err, fs.ErrNotExist)
-		assert.Nil(t, sandbox)
 	}
-	_, _, err := openFileSandbox(root, "widget.pwk", safedisk.ModeReadWrite)
+	sandbox, _, err := openFileSandbox(root, "widget.pwk", safedisk.ModeReadWrite)
+	if sandbox != nil {
+		require.NoError(t, sandbox.Close())
+		require.Fail(t, "missing root returned a file sandbox")
+	}
 	require.ErrorIs(t, err, fs.ErrNotExist)
 	assert.NoDirExists(t, root)
 }
@@ -355,12 +367,24 @@ func TestOpenFileSandboxIsRootedAtParentDirectory(t *testing.T) {
 		}
 	}
 
-	_, _, err := openFileSandbox(workspace, filepath.Join("a", "missing", "schema.pwk"), safedisk.ModeReadWrite)
+	sandbox, _, err := openFileSandbox(workspace, filepath.Join("a", "missing", "schema.pwk"), safedisk.ModeReadWrite)
+	if sandbox != nil {
+		require.NoError(t, sandbox.Close())
+		require.Fail(t, "missing directory returned a file sandbox")
+	}
 	require.ErrorIs(t, err, fs.ErrNotExist)
 	assert.NoDirExists(t, filepath.Join(workspace, "a", "missing"))
-	_, _, err = openFileSandbox(workspace, filepath.Join("top.pwk", "schema.pwk"), safedisk.ModeReadOnly)
+	sandbox, _, err = openFileSandbox(workspace, filepath.Join("top.pwk", "schema.pwk"), safedisk.ModeReadOnly)
+	if sandbox != nil {
+		require.NoError(t, sandbox.Close())
+		require.Fail(t, "non-directory parent returned a file sandbox")
+	}
 	require.ErrorIs(t, err, errNotDirectory)
-	_, _, err = openFileSandbox("", "", safedisk.ModeReadOnly)
+	sandbox, _, err = openFileSandbox("", "", safedisk.ModeReadOnly)
+	if sandbox != nil {
+		require.NoError(t, sandbox.Close())
+		require.Fail(t, "empty filename returned a file sandbox")
+	}
 	require.ErrorIs(t, err, errNotRegularFile)
 }
 
@@ -550,4 +574,384 @@ func TestSafediskImportLoaderLimits(t *testing.T) {
 func writeSchemaFile(t *testing.T, path, content string) {
 	t.Helper()
 	require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
+}
+
+type receiptSandbox struct {
+	safedisk.Sandbox
+	cancel      context.CancelFunc
+	readFailure error
+	payload     []byte
+	writes      int
+}
+
+func (s *receiptSandbox) MkdirAll(name string, mode fs.FileMode) error {
+	if err := s.Sandbox.MkdirAll(name, mode); err != nil {
+		return err
+	}
+	s.cancel()
+	return nil
+}
+
+func (s *receiptSandbox) ReadFileLimit(_ string, limit int64) ([]byte, int64, error) {
+	size := int64(len(s.payload))
+	if s.readFailure != nil {
+		return s.payload, size, s.readFailure
+	}
+	if size > limit {
+		return nil, size, safedisk.ErrFileExceedsLimit
+	}
+	return s.payload, size, nil
+}
+
+func (s *receiptSandbox) Lstat(name string) (fs.FileInfo, error) {
+	if s.readFailure != nil {
+		return nil, s.readFailure
+	}
+	if s.Sandbox == nil {
+		return nil, fs.ErrNotExist
+	}
+	return s.Sandbox.Lstat(name)
+}
+
+func (s *receiptSandbox) WriteFileAtomic(name string, data []byte, mode fs.FileMode) error {
+	s.writes++
+	return s.Sandbox.WriteFileAtomic(name, data, mode)
+}
+
+func generateReadSandbox(mode uint8, data []byte) safedisk.Sandbox {
+	if mode%7 == 6 {
+		return nil
+	}
+	problems := [...]error{nil, fs.ErrNotExist, fs.ErrPermission, io.ErrUnexpectedEOF, errors.Join(fs.ErrNotExist, io.ErrClosedPipe), safedisk.ErrNotRegularFile}
+	backend := safedisk.NewMockSandbox("/workspace", safedisk.ModeReadWrite)
+	fixture := &receiptSandbox{Sandbox: backend, cancel: func() {}, payload: data, readFailure: problems[int(mode)%len(problems)]}
+	if fixture.readFailure != nil {
+		return fixture
+	}
+	for _, name := range []string{"v1.pwk", "v2.pwk"} {
+		if err := backend.WriteFile(name, data, 0o600); err != nil {
+			return nil
+		}
+	}
+	directory := &lineageReadHandle{failure: io.EOF, entries: []fs.DirEntry{generateLineageEntry(2), generateLineageEntry(0)}}
+	return &lineageReadSandbox{Sandbox: fixture, dir: directory}
+}
+
+func TestCLIOutputCancellation(t *testing.T) {
+	t.Parallel()
+	for _, empty := range []bool{false, true} {
+		ctx, cancel := context.WithCancel(t.Context())
+		sandbox := &receiptSandbox{Sandbox: safedisk.NewMockSandbox("/workspace", safedisk.ModeReadWrite), cancel: cancel}
+		files := []periwinkle.GeneratedFile{{Name: "sub/new.go", Content: []byte("new")}}
+		if empty {
+			cancel()
+			files = nil
+		}
+		err := writeFilesInSandbox(ctx, sandbox, files)
+		cancel()
+		require.NoError(t, sandbox.Close())
+		assert.ErrorIs(t, err, context.Canceled, "empty=%t", empty)
+		assert.Zero(t, sandbox.writes, "empty=%t", empty)
+	}
+}
+
+func TestCLIMissingOnly(t *testing.T) {
+	t.Parallel()
+	missing := &fs.PathError{Op: "stat", Path: "x", Err: fs.ErrNotExist}
+	for _, failure := range []error{missing, errors.Join(missing), errors.Join(missing, fs.ErrNotExist), errors.Join(fs.ErrNotExist, io.ErrUnexpectedEOF), errors.Join(io.ErrUnexpectedEOF, missing)} {
+		sandbox := &receiptSandbox{readFailure: fmt.Errorf("read: %w", failure)}
+		data, exists, err := readExistingSandboxFile(sandbox, "x", 16)
+		mode, targetErr := checkOutputTarget(sandbox, "x")
+		parentErr := checkOutputParents(sandbox, "x/y")
+		if errors.Is(failure, io.ErrUnexpectedEOF) {
+			assert.ErrorIs(t, err, io.ErrUnexpectedEOF, "read for %v", failure)
+			assert.ErrorIs(t, targetErr, io.ErrUnexpectedEOF, "target for %v", failure)
+			assert.ErrorIs(t, parentErr, io.ErrUnexpectedEOF, "parent for %v", failure)
+			assert.Zero(t, mode, "mode for %v", failure)
+			continue
+		}
+		assert.NoError(t, err, "read for %v", failure)
+		assert.NoError(t, targetErr, "target for %v", failure)
+		assert.NoError(t, parentErr, "parent for %v", failure)
+		assert.Nil(t, data, "data for %v", failure)
+		assert.False(t, exists, "existence for %v", failure)
+		assert.Equal(t, generatedFileMode, mode, "mode for %v", failure)
+	}
+}
+
+func TestCLIImportReceipts(t *testing.T) {
+	t.Parallel()
+	directory := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(directory, "dep.pwk"), []byte("entry"), 0o600))
+	for _, remaining := range []int64{0, 4, 5, 6} {
+		for _, limit := range []int{-1, 0, 4, 5, 6} {
+			available := remaining
+			loader := &safediskImportLoader{rootDirectory: directory, importRoot: ".", remaining: &available, maxFileBytes: 5}
+			data, err := loader.LoadSchemaWithLimit(t.Context(), "dep.pwk", limit)
+			if remaining < 5 || limit == 4 {
+				assert.ErrorIs(t, err, periwinkle.ErrSchemaLimit, "remaining=%d limit=%d", remaining, limit)
+				assert.Nil(t, data, "remaining=%d limit=%d", remaining, limit)
+				assert.Equal(t, remaining, available, "remaining=%d limit=%d", remaining, limit)
+				continue
+			}
+			assert.NoError(t, err, "remaining=%d limit=%d", remaining, limit)
+			assert.Equal(t, "entry", string(data), "remaining=%d limit=%d", remaining, limit)
+			assert.Equal(t, remaining-5, available, "remaining=%d limit=%d", remaining, limit)
+		}
+	}
+}
+
+func TestCLINilImportLoader(t *testing.T) {
+	t.Parallel()
+	var loader *safediskImportLoader
+	data, err := loader.LoadSchema(t.Context(), "dep.pwk")
+	assert.ErrorIs(t, err, errNilImportLoader)
+	assert.Nil(t, data)
+	data, err = loader.LoadSchemaWithLimit(t.Context(), "dep.pwk", 1)
+	assert.ErrorIs(t, err, errNilImportLoader)
+	assert.Nil(t, data)
+}
+
+//rocq:generator *safediskImportLoader generateCommandLoader inputs=all
+func generateCommandLoader(bound bool, remaining int64) *safediskImportLoader {
+	if !bound {
+		return nil
+	}
+	return &safediskImportLoader{rootDirectory: "invalid\x00root", importRoot: ".", remaining: &remaining, maxFileBytes: 256}
+}
+
+//rocq:ensures result claim=P-FS-CONFINED,P-CLI-EXIT
+func probeCLIMissingOnly(joined, mixed, reversed bool) bool {
+	var cause error = &fs.PathError{Op: "stat", Path: "x", Err: fs.ErrNotExist}
+	if joined {
+		cause = errors.Join(cause, fs.ErrNotExist)
+	}
+	if mixed {
+		if reversed {
+			cause = errors.Join(io.ErrClosedPipe, cause)
+		} else {
+			cause = errors.Join(cause, io.ErrClosedPipe)
+		}
+	}
+	cause = fmt.Errorf("read: %w", cause)
+	expected := exitFailure
+	if mixed {
+		expected = exitInternal
+	}
+	return onlyFileError(cause, fs.ErrNotExist) == !mixed && classifyReadError(cause) == expected
+}
+
+//rocq:fixture tempdir directory
+//rocq:ensures result claim=P-FS-CONFINED,P-IMPORT-LOADER
+func probeCLIBoundedRead(directory string, data []byte, mode uint8) bool {
+	data = data[:min(len(data), 256)]
+	if err := os.WriteFile(filepath.Join(directory, "dep.pwk"), data, 0o600); err != nil {
+		return false
+	}
+	limit := int64(mode) + 1
+	read, err := readFileBounded(directory, "dep.pwk", limit)
+	remaining := limit
+	loader := &safediskImportLoader{rootDirectory: directory, importRoot: ".", remaining: &remaining, maxFileBytes: 256}
+	imported, loadErr := loader.LoadSchema(context.Background(), "dep.pwk")
+	if int64(len(data)) > limit {
+		return read == nil && imported == nil && errors.Is(err, errInputTooLarge) && errors.Is(loadErr, periwinkle.ErrSchemaLimit) && remaining == limit
+	}
+	return err == nil && loadErr == nil && string(read) == string(data) && string(imported) == string(data) && remaining == limit-int64(len(data))
+}
+
+func TestCLIFileReceipts(t *testing.T) {
+	t.Parallel()
+	for _, joined := range []bool{false, true} {
+		for _, mixed := range []bool{false, true} {
+			for _, reversed := range []bool{false, true} {
+				require.True(t, probeCLIMissingOnly(joined, mixed, reversed), "joined=%t mixed=%t reversed=%t", joined, mixed, reversed)
+			}
+		}
+	}
+	for _, size := range []int{0, 1, 2, 255, 256, 257} {
+		for _, mode := range []uint8{0, 1, 254, 255} {
+			require.True(t, probeCLIBoundedRead(t.TempDir(), make([]byte, size), mode), "size=%d mode=%d", size, mode)
+		}
+	}
+}
+
+type excessiveReadSandbox struct {
+	safedisk.Sandbox
+	data []byte
+}
+
+func (s excessiveReadSandbox) ReadFileLimit(_ string, _ int64) ([]byte, int64, error) {
+	return s.data, int64(len(s.data)), nil
+}
+
+//rocq:ensures result claim=P-FS-CONFINED
+func probeExcessiveFile(limit, extra uint8) bool {
+	maximum := int64(limit) + 1
+	sandbox := excessiveReadSandbox{data: make([]byte, maximum+int64(extra))}
+	data, err := readFileInSandbox(sandbox, "x", maximum)
+	if extra == 0 {
+		return err == nil && int64(len(data)) == maximum
+	}
+	return len(data) == 0 && errors.Is(err, errInputTooLarge)
+}
+
+func TestCLIFileFailureBoundaries(t *testing.T) {
+	t.Parallel()
+	for _, limit := range []uint8{0, 1, 16, 128, 255} {
+		for _, extra := range []uint8{0, 1, 2, 255} {
+			assert.True(t, probeExcessiveFile(limit, extra), "limit=%d extra=%d", limit, extra)
+		}
+	}
+	file := periwinkle.GeneratedFile{Name: "x", Content: []byte("ok")}
+	for _, failure := range []error{
+		errors.Join(safedisk.ErrFileExceedsLimit, io.ErrClosedPipe),
+		errors.Join(io.ErrClosedPipe, safedisk.ErrFileExceedsLimit),
+	} {
+		budget := int64(32)
+		data, state, err := readExistingForCheck(&receiptSandbox{readFailure: failure}, file, false, &budget, 16)
+		assert.Empty(t, data, "failure=%v", failure)
+		assert.Equal(t, existingStale, state, "failure=%v", failure)
+		assert.ErrorIs(t, err, io.ErrClosedPipe, "failure=%v", failure)
+		assert.ErrorIs(t, err, safedisk.ErrFileExceedsLimit, "failure=%v", failure)
+		assert.Equal(t, int64(32), budget, "failure=%v", failure)
+	}
+}
+
+func TestCLIFormatWriteFaults(t *testing.T) {
+	t.Parallel()
+	backend := safedisk.NewMockSandbox("/out", safedisk.ModeReadWrite)
+	t.Cleanup(func() { assert.NoError(t, backend.Close()) })
+	require.NoError(t, backend.MkdirAll("folder", 0o700))
+	for _, path := range []string{"folder", "missing"} {
+		target := formatTarget{relativeName: path, displayPath: path, sandbox: backend}
+		code, changed := applyFormattedFile(t.Context(), formatFlags{write: true}, target, []byte("a"), []byte("b"), io.Discard, io.Discard)
+		assert.Equal(t, exitInternal, code, path)
+		assert.True(t, changed, path)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	for _, check := range []bool{false, true} {
+		sink := &outputReceipt{mode: 6}
+		settings := formatFlags{check: check}
+		code, changed := applyFormattedFile(ctx, settings, formatTarget{}, []byte("a"), []byte("b"), sink, io.Discard)
+		assert.Equal(t, exitInternal, code, "cancelled check=%t", check)
+		assert.False(t, changed, "cancelled check=%t", check)
+		assert.Zero(t, sink.calls, "cancelled check=%t", check)
+		code, changed = applyFormattedFile(t.Context(), settings, formatTarget{}, []byte("a"), []byte("b"), sink, io.Discard)
+		assert.Equal(t, exitInternal, code, "check=%t", check)
+		assert.True(t, changed, "check=%t", check)
+		assert.Equal(t, 1, sink.calls, "check=%t", check)
+	}
+}
+
+type malformedReadError uint8
+
+func (malformedReadError) Error() string { return "failed read" }
+func (e malformedReadError) Is(error) bool {
+	if e == 0 {
+		panic("Is")
+	}
+	return false
+}
+func (e malformedReadError) As(any) bool {
+	if e == 1 {
+		panic("As")
+	}
+	return false
+}
+func (e malformedReadError) Unwrap() error {
+	if e == 2 {
+		panic("Unwrap")
+	}
+	return nil
+}
+
+//rocq:ensures result claim=P-FS-CONFINED,P-CLI-EXIT
+func probeCLIMalformedRead(mode uint8, joined bool) bool {
+	var failure error = malformedReadError(mode % 3)
+	if joined {
+		failure = errors.Join(fs.ErrNotExist, failure)
+	}
+	return !onlyFileError(failure, fs.ErrNotExist) && classifyReadError(failure) == exitInternal
+}
+
+func TestCLIMalformedReadErrors(t *testing.T) {
+	t.Parallel()
+	for mode := range uint8(3) {
+		for _, joined := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%d/joined=%t", mode, joined), func(t *testing.T) {
+				require.True(t, probeCLIMalformedRead(mode, joined), "malformed read error accepted")
+			})
+		}
+	}
+}
+
+func TestGeneratedOutputRejectsAliases(t *testing.T) {
+	t.Parallel()
+	for _, pair := range [][2]string{
+		{"name.go", "Name.go"}, {"sub/A.go", "SUB/a.go"}, {"ſ.go", "S.go"}, {"K.go", "k.go"}, {"ΐ.go", "ΐ.go"}, {"ΰ.go", "ΰ.go"}, {"İ.go", "i.go"}, {"ı.go", "i.go"}, {"bad\xff.go", "different.go"},
+	} {
+		t.Run(pair[0], func(t *testing.T) {
+			t.Parallel()
+			sandbox := safedisk.NewMockSandbox("/out", safedisk.ModeReadWrite)
+			t.Cleanup(func() { _ = sandbox.Close() })
+			files := []periwinkle.GeneratedFile{
+				{Name: "first.go", Content: []byte("new")}, {Name: pair[0]}, {Name: pair[1]},
+			}
+			assert.ErrorIs(t, writeFilesInSandbox(t.Context(), sandbox, files), periwinkle.ErrInvalidPath, "alias %q / %q", pair[0], pair[1])
+			_, err := sandbox.ReadFile("first.go")
+			assert.ErrorIs(t, err, fs.ErrNotExist, "first file was published")
+		})
+	}
+}
+
+func TestGeneratedOutputRejectsAncestor(t *testing.T) {
+	t.Parallel()
+	for _, pair := range [][2]string{{"folder", "folder/child.go"}, {"folder/child.go", "folder"}, {"folder", "FOLDER/sub/child.go"}, {"a/b/c.go", "A/B"}} {
+		t.Run(pair[0], func(t *testing.T) {
+			t.Parallel()
+			directory := t.TempDir()
+			sandbox, err := openDirectorySandbox(directory, directory, safedisk.ModeReadWrite, false)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = sandbox.Close() })
+			files := []periwinkle.GeneratedFile{
+				{Name: "first.go", Content: []byte("new")}, {Name: pair[0]}, {Name: pair[1]},
+			}
+			assert.ErrorIs(t, writeFilesInSandbox(t.Context(), sandbox, files), periwinkle.ErrInvalidPath, "collision %q / %q", pair[0], pair[1])
+			entries, err := os.ReadDir(directory)
+			assert.NoError(t, err)
+			assert.Empty(t, entries, "a file was published")
+		})
+	}
+}
+
+//rocq:ensures result claim=P-FS-CONFINED,P-CLI-OUTPUT-PATH
+func probeGeneratedOutputTree(left, right string) bool {
+	files := []periwinkle.GeneratedFile{{Name: left}, {Name: right}}
+	sandbox := safedisk.NewMockSandbox("/out", safedisk.ModeReadWrite)
+	modes, err := validateGeneratedPaths(context.Background(), sandbox, files)
+	if sandbox.Close() != nil {
+		return false
+	}
+	if periwinkle.ValidateOutputPaths(context.Background(), files) != nil {
+		return modes == nil && errors.Is(err, periwinkle.ErrInvalidPath)
+	}
+	return err == nil && len(modes) == len(files)
+}
+
+func TestGeneratedOutputTreeModel(t *testing.T) {
+	t.Parallel()
+	for _, depth := range []int{0, 1, 16, 8192} {
+		parent := strings.Repeat("a/", depth) + "dir"
+		for _, suffix := range []string{"", "!", "/x", "/x/y", "/x/z", "0", "0/x", "//bad", ".go", "\x80"} {
+			other := parent + suffix
+			require.True(t, probeGeneratedOutputTree(parent, other), "depth=%d suffix=%q", depth, suffix)
+			require.True(t, probeGeneratedOutputTree(other, parent), "reversed depth=%d suffix=%q", depth, suffix)
+		}
+		files := []periwinkle.GeneratedFile{{Name: parent}, {Name: parent + "!"}, {Name: parent + "."}, {Name: parent + "-"}, {Name: parent + "0"}, {Name: parent + "/x"}}
+		sandbox := safedisk.NewMockSandbox("/out", safedisk.ModeReadWrite)
+		_, err := validateGeneratedPaths(t.Context(), sandbox, files)
+		assert.ErrorIs(t, err, periwinkle.ErrInvalidPath, "ancestor among adjacent names at depth=%d", depth)
+		require.NoError(t, sandbox.Close())
+	}
 }

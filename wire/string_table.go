@@ -415,11 +415,10 @@ func (t *StringTable) DescribeError(err error) error {
 //rocq:requires (!self.spilled && self.inlineLength == 0) ==> len(self.fastText) == 0 claim=P-PERF-STRINGTABLE
 //rocq:ensures self.inlineLength == 0 && !self.spilled && len(self.list) == 0 claim=P-PERF-STRINGTABLE
 func (t *StringTable) Reset() {
-	if t.spilled || t.inlineLength > 0 {
+	if t.spilled || t.inlineLength > 0 || t.rank != nil {
 		t.resetSpilled()
 	}
-	t.spillHint = 0
-	t.policy = UTF8Reject
+	t.spillHint, t.policy = 0, UTF8Reject
 }
 
 // ReleaseOversized drops oversized buffers after Reset or before the table spills.
@@ -475,10 +474,12 @@ func (t *StringTable) ReleaseIndex() {
 //rocq:requires self != nil && (!self.spilled ==> len(self.list) == 0) && (!(self.spilled && self.listSorted) ==> len(self.rank) == 0) claim=P-PERF-STRINGTABLE
 //rocq:ensures len(self.list) == 0 claim=P-PERF-STRINGTABLE
 func (t *StringTable) resetSpilled() {
+	if t.rank != nil {
+		clear(t.rank[:cap(t.rank)])
+		t.rank = nil
+	}
 	if t.spilled {
 		if t.listSorted {
-			clear(t.rank)
-			t.rank = nil
 			t.sortedKeys = nil
 		} else {
 			t.clearIndex()
@@ -547,7 +548,7 @@ func (t *StringTable) intern(text string, replaceUTF8 bool) uint32 {
 	}
 	index := t.index
 	if len(index) == 0 {
-		return t.appendSpilled(text, hash, hash&stringIndexTagMask, 0)
+		return t.internEmptyIndex(text)
 	}
 	mask := len(index) - 1
 	position := int(hash) & mask
@@ -655,6 +656,22 @@ func (t *StringTable) appendSpilled(text string, hash, tag, position uint32) uin
 	return identifier
 }
 
+// internEmptyIndex rebuilds a missing index and interns text again.
+//
+// The rebuild can pick new hash keys, so text needs a new hash. A rebuilt index always
+// has slots, so the second attempt cannot return here.
+//
+// Takes text (string) which is the non-empty string to intern.
+//
+// Returns uint32 which is the string's raw reference.
+//
+//go:noinline
+//rocq:allocates 0 except=growth claim=P-PERF-STRINGTABLE
+func (t *StringTable) internEmptyIndex(text string) uint32 {
+	t.buildIndex()
+	return t.intern(text, false)
+}
+
 // internSpilledUntagged interns a string when references exceed 24 bits.
 //
 // Takes text (string) which is the non-empty string to intern.
@@ -667,7 +684,7 @@ func (t *StringTable) appendSpilled(text string, hash, tag, position uint32) uin
 func (t *StringTable) internSpilledUntagged(text string, hash uint32) uint32 {
 	index := t.index
 	if len(index) == 0 {
-		return t.appendSpilled(text, hash, 0, 0)
+		return t.internEmptyIndex(text)
 	}
 	mask := len(index) - 1
 	position := int(hash) & mask

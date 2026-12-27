@@ -19,7 +19,10 @@
 package periwinkle
 
 import (
+	"bytes"
 	"encoding/binary"
+	"errors"
+	"math"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -57,7 +60,7 @@ func (f *checkerFixture) check(strict bool) error {
 func TestInspectValueCheckerAcceptsValidFrame(t *testing.T) {
 	t.Parallel()
 
-	fixture := newCheckerFixture(t)
+	fixture := newCheckerFixture()
 	require.NoError(t, fixture.check(false))
 	require.NoError(t, fixture.check(true))
 }
@@ -95,7 +98,7 @@ func TestInspectValueCheckerRejectsCorruptFrames(t *testing.T) {
 	for _, testCase := range testCases {
 		t.Run(testCase.name, func(t *testing.T) {
 			t.Parallel()
-			fixture := newCheckerFixture(t)
+			fixture := newCheckerFixture()
 			testCase.change(fixture.frame.Buffer)
 			require.ErrorIs(t, fixture.check(false), testCase.want)
 		})
@@ -132,7 +135,7 @@ func TestInspectValueCheckerUnionPayloads(t *testing.T) {
 	for _, testCase := range testCases {
 		t.Run(testCase.name, func(t *testing.T) {
 			t.Parallel()
-			fixture := newCheckerFixture(t)
+			fixture := newCheckerFixture()
 			fixture.frame.Buffer[checkerUnionOffset] = testCase.tag
 			putUint32(fixture.frame.Buffer, checkerUnionOffset+4, testCase.payload)
 			err := fixture.check(false)
@@ -148,7 +151,7 @@ func TestInspectValueCheckerUnionPayloads(t *testing.T) {
 func TestInspectValueCheckerOpenEnum(t *testing.T) {
 	t.Parallel()
 
-	fixture := newCheckerFixture(t)
+	fixture := newCheckerFixture()
 	fixture.definition.Enums[0].Open = true
 	fixture.frame.Buffer[1] = 7
 	require.NoError(t, fixture.check(false))
@@ -160,7 +163,7 @@ func TestInspectValueCheckerSkipsAbsentValues(t *testing.T) {
 
 	t.Run("cleared presence bit hides the value", func(t *testing.T) {
 		t.Parallel()
-		fixture := newCheckerFixture(t)
+		fixture := newCheckerFixture()
 		fixture.frame.Buffer[checkerPresenceOffset] = 0
 		putUint32(fixture.frame.Buffer, 64, 0xFFFFFFFF)
 		require.NoError(t, fixture.check(false))
@@ -168,7 +171,7 @@ func TestInspectValueCheckerSkipsAbsentValues(t *testing.T) {
 
 	t.Run("empty ranges and absent sections pass", func(t *testing.T) {
 		t.Parallel()
-		fixture := newCheckerFixture(t)
+		fixture := newCheckerFixture()
 		putUint32(fixture.frame.Buffer, 32, 0)
 		putUint32(fixture.frame.Buffer, 36, 0)
 		putUint32(fixture.frame.Buffer, 76, 0)
@@ -182,14 +185,14 @@ func TestInspectValueCheckerBounds(t *testing.T) {
 
 	t.Run("row past the buffer", func(t *testing.T) {
 		t.Parallel()
-		fixture := newCheckerFixture(t)
+		fixture := newCheckerFixture()
 		fixture.frame.Sections[1].Count = 100
 		require.ErrorIs(t, fixture.check(false), wire.ErrBoundsViolation)
 	})
 
 	t.Run("short buffer for each value kind", func(t *testing.T) {
 		t.Parallel()
-		fixture := newCheckerFixture(t)
+		fixture := newCheckerFixture()
 		checker := fixture.checker(false)
 		end := uint64(len(fixture.frame.Buffer))
 		for _, kind := range []wire.JSONKind{wire.JSONKindBool, wire.JSONKindString, wire.JSONKindRecord, wire.JSONKindSlice, wire.JSONKindEnum} {
@@ -204,7 +207,7 @@ func TestInspectValueCheckerBounds(t *testing.T) {
 
 	t.Run("descriptor indices outside the schema", func(t *testing.T) {
 		t.Parallel()
-		fixture := newCheckerFixture(t)
+		fixture := newCheckerFixture()
 		checker := fixture.checker(false)
 		require.ErrorIs(t, checker.checkUnion(9, 0), wire.ErrInvalidValue)
 		require.ErrorIs(t, checker.checkStruct(9, 0), wire.ErrInvalidValue)
@@ -248,9 +251,7 @@ func TestReadUintBitsAndWidths(t *testing.T) {
 	assert.False(t, ok)
 }
 
-func newCheckerFixture(t *testing.T) *checkerFixture {
-	t.Helper()
-
+func newCheckerFixture() *checkerFixture {
 	recordSpec := func(index uint16) wire.JSONTypeSpec {
 		return wire.JSONTypeSpec{Kind: wire.JSONKindRecord, TargetIndex: index}
 	}
@@ -354,4 +355,145 @@ func newCheckerFixture(t *testing.T) *checkerFixture {
 
 func putUint32(buffer []byte, offset int, value uint32) {
 	binary.LittleEndian.PutUint32(buffer[offset:], value)
+}
+
+func TestInspectValueCheckerEnforcesMaxSliceLengthAndStrictEmptyStart(t *testing.T) {
+	t.Parallel()
+	buf := make([]byte, 8)
+	binary.LittleEndian.PutUint32(buf[0:4], 0)
+	binary.LittleEndian.PutUint32(buf[4:8], 5)
+	spec := &wire.JSONTypeSpec{Kind: wire.JSONKindSlice, TargetSlot: 0}
+	checker := inspectValueChecker{
+		frame: wire.JSONFrame{
+			Buffer:   buf,
+			Sections: []wire.SectionMeta{{Present: true, Count: 10}},
+		},
+		maxSliceLength: 3,
+		strict:         true,
+	}
+	require.ErrorIs(t, checker.checkRange(spec, 0), wire.ErrLimitExceeded)
+
+	binary.LittleEndian.PutUint32(buf[0:4], 1)
+	binary.LittleEndian.PutUint32(buf[4:8], 0)
+	require.ErrorIs(t, checker.checkRange(spec, 0), wire.ErrNonCanonical)
+	checker.strict = false
+	require.NoError(t, checker.checkRange(spec, 0))
+}
+
+//rocq:generator *checkerFixture generateInspectFixture inputs=all
+func generateInspectFixture(mode uint8) *checkerFixture {
+	f := newCheckerFixture()
+	b := f.frame.Buffer
+	switch mode % 12 {
+	case 1:
+		b[0] = 2
+	case 2:
+		b[1] = 7
+	case 3:
+		b[7] = 1
+	case 4:
+		b[13] = 2
+	case 5:
+		b[checkerUnionOffset] = 0
+	case 6:
+		putUint32(b, 24, 0)
+	case 7:
+		putUint32(b, 36, math.MaxUint32)
+	case 8:
+		b[checkerPresenceOffset] = 3
+	case 9:
+		putUint32(b, checkerChildOffset, 3)
+	case 10:
+		b[checkerStructVectorOffset+2] = 2
+	case 11:
+		putUint32(b, checkerRefVectorOffset+4, 3)
+	}
+	return f
+}
+
+//rocq:generator *inspectValueChecker generateInspectChecker inputs=all
+func generateInspectChecker(mode uint8, strict bool) *inspectValueChecker {
+	return generateInspectFixture(mode).checker(strict)
+}
+
+//rocq:generator *wire.JSONTypeSpec generateInspectValueSpec inputs=all
+func generateInspectValueSpec(mode uint8, optional bool) *wire.JSONTypeSpec {
+	kinds := [...]wire.JSONKind{wire.JSONKindBool, wire.JSONKindEnum, wire.JSONKindStruct, wire.JSONKindArray, wire.JSONKindUnion, wire.JSONKindString, wire.JSONKindBytes, wire.JSONKindRecord, wire.JSONKindSlice, wire.JSONKindMap, wire.JSONKindValue, wire.JSONKindUnit}
+	spec := wire.JSONTypeSpec{Kind: kinds[int(mode)%len(kinds)], ArrayLen: 2, ElemStride: 1, Optional: optional}
+	if mode&0x40 != 0 {
+		spec.TargetIndex = math.MaxUint16
+	}
+	if mode&0x80 != 0 {
+		spec.TargetSlot = math.MaxUint16
+	}
+	return &spec
+}
+
+//rocq:ensures result.0 claim=P-INSPECT-JSON
+//rocq:ensures result.1 claim=P-INSPECT-JSON
+//rocq:ensures result.2 claim=P-INSPECT-JSON
+func probeInspectFrame(mode uint8, strict bool) (bool, bool, bool) {
+	f := generateInspectFixture(mode)
+	before := bytes.Clone(f.frame.Buffer)
+	err := f.check(strict)
+	var want error
+	switch mode % 12 {
+	case 1, 2, 4, 10:
+		want = wire.ErrInvalidValue
+	case 3, 5, 8:
+		want = wire.ErrNonCanonical
+	case 6, 7, 9, 11:
+		want = wire.ErrBoundsViolation
+	}
+	again := f.check(strict)
+	return errors.Is(err, want), errors.Is(again, want), bytes.Equal(f.frame.Buffer, before)
+}
+
+//rocq:cost iterations(inspectValueChecker.checkArray) <= 1 claim=P-INSPECT-JSON
+//rocq:ensures result claim=P-INSPECT-JSON
+func probeInspectEmptyArray(n uint16, malformed bool) bool {
+	checker := generateInspectChecker(0, false)
+	spec := wire.JSONTypeSpec{Kind: wire.JSONKindArray, ArrayLen: uint32(n)}
+	if malformed {
+		checker.frame.Buffer[0] = 2
+	}
+	err := checker.checkArray(&spec, 0)
+	if malformed && n > 0 {
+		return errors.Is(err, wire.ErrInvalidValue)
+	}
+	return err == nil
+}
+
+func TestInspectGeneratedFrames(t *testing.T) {
+	t.Parallel()
+	for mode := range 256 {
+		for _, strict := range []bool{false, true} {
+			correct, again, borrowed := probeInspectFrame(uint8(mode), strict)
+			assert.True(t, correct && again && borrowed, "mode=%d strict=%t first=%t second=%t borrowed=%t", mode, strict, correct, again, borrowed)
+			checker := generateInspectChecker(uint8(mode), strict)
+			spec := generateInspectValueSpec(uint8(mode), strict)
+			for _, offset := range []uint64{0, 1, 4, 12, 16, 24, 32, 119, 120, math.MaxUint64} {
+				err := checker.checkValue(spec, offset)
+				if err != nil && !errors.Is(err, wire.ErrInvalidValue) && !errors.Is(err, wire.ErrNonCanonical) && !errors.Is(err, wire.ErrBoundsViolation) {
+					assert.Failf(t, "unexpected error", "mode=%d offset=%d error=%v", mode, offset, err)
+				}
+			}
+		}
+	}
+}
+
+func TestInspectArrayChecks(t *testing.T) {
+	t.Parallel()
+	for _, n := range []uint32{0, 1, 2, 16, 65535, 65536, 1 << 31, math.MaxUint32} {
+		for _, stride := range []uint32{0, 1, 4, 8, math.MaxUint32} {
+			want := n
+			if stride == 0 && n > 0 {
+				want = 1
+			}
+			require.Equal(t, want, inspectArrayChecks(n, stride))
+		}
+		for _, bad := range []bool{false, true} {
+			require.True(t, probeInspectEmptyArray(uint16(n), bad))
+		}
+	}
 }

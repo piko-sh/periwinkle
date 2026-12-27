@@ -25,10 +25,12 @@
 // transpose16x16AVX2 transposes all full 16x16 byte tiles using AVX2 registers.
 //
 //rocq:abi go
-//rocq:premise rows_bound rows <= 0x10000
+//rocq:premise rows_bound rows <= 0x10000000
 //rocq:premise cols_bound columns <= 0x10000
 //rocq:premise output_fits output_len >= rows * columns
+//rocq:premise input_fits input_len >= rows * columns
 //rocq:premise output_no_wrap output_base + output_len >= output_base
+//rocq:premise input_no_wrap input_base + input_len >= input_base
 //rocq:preserves BP
 //rocq:writes range(output_base, output_len)
 //rocq:terminates
@@ -174,11 +176,12 @@ done:
 // transpose16x8AVX2 transposes one 8-column strip in 16-row blocks.
 //
 //rocq:abi go
-//rocq:premise rows_bound rows <= 0x10000
+//rocq:premise rows_bound rows <= 0x10000000
 //rocq:premise cols_min columns >= 8
 //rocq:premise cols_bound columns <= 0x10000
-//rocq:premise output_fits output_len >= rows * columns
+//rocq:premise output_fits output_len >= 8 * rows
 //rocq:premise output_no_wrap output_base + output_len >= output_base
+//rocq:premise input_no_wrap input_base + input_len >= input_base
 //rocq:preserves BP
 //rocq:writes range(output_base, output_len)
 //rocq:terminates
@@ -285,10 +288,12 @@ done:
 //
 //rocq:abi go
 //rocq:premise rows_min rows >= 8
-//rocq:premise rows_bound rows <= 0x10000
+//rocq:premise rows_bound rows <= 0x10000000
 //rocq:premise cols_bound columns <= 0x10000
-//rocq:premise output_fits output_len >= rows * columns
+//rocq:premise output_fits output_len >= (columns - 1) * rows + 8
+//rocq:premise input_fits input_len >= 8 * columns
 //rocq:premise output_no_wrap output_base + output_len >= output_base
+//rocq:premise input_no_wrap input_base + input_len >= input_base
 //rocq:preserves BP
 //rocq:writes range(output_base, output_len)
 //rocq:terminates
@@ -401,10 +406,12 @@ done:
 // transpose32x16AVX512 transposes all full 32x16 byte tiles using AVX-512BW registers.
 //
 //rocq:abi go
-//rocq:premise rows_bound rows <= 0x10000
+//rocq:premise rows_bound rows <= 0x10000000
 //rocq:premise cols_bound columns <= 0x10000
 //rocq:premise output_fits output_len >= rows * columns
+//rocq:premise input_fits input_len >= rows * columns
 //rocq:premise output_no_wrap output_base + output_len >= output_base
+//rocq:premise input_no_wrap input_base + input_len >= input_base
 //rocq:preserves BP
 //rocq:writes range(output_base, output_len)
 //rocq:terminates
@@ -601,10 +608,12 @@ GLOBL transposePerm32x16<>(SB), RODATA|NOPTR, $64
 //
 //rocq:abi go
 //rocq:premise rows_min rows >= 16
-//rocq:premise rows_bound rows <= 0x10000
+//rocq:premise rows_bound rows <= 0x10000000
 //rocq:premise cols_bound columns <= 0x10000
-//rocq:premise output_fits output_len >= rows * columns
+//rocq:premise output_fits output_len >= (columns - 1) * rows + 16
+//rocq:premise input_fits input_len >= 16 * columns
 //rocq:premise output_no_wrap output_base + output_len >= output_base
+//rocq:premise input_no_wrap input_base + input_len >= input_base
 //rocq:preserves BP
 //rocq:writes range(output_base, output_len)
 //rocq:terminates

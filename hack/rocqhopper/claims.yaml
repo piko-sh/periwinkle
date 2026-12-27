@@ -202,11 +202,17 @@ sections:
           into the caller's fallback, so writing through the result cannot change the defaults later calls or
           `DefaultVerifyLimits` see. Limits carrying a `Scratch` are single-goroutine and must not be shared
           between concurrent checks.
+          Already normalised input reuses its pointer even with a nil fallback. Supplying fallback storage
+          also avoids a new allocation for defaults and for input that needs normalisation.
         relations: [Eq]
         premises: [E-RH, E-GOTC]
         grades: [C, N, D, T]
         evidence:
-          tests: [TestResolveVerifyLimitsChecksDefaultsAndNonMutation]
+          files:
+            - wire/limits_storage_test.go
+          tests:
+            - TestLimitsStorage
+            - TestResolveVerifyLimitsChecksDefaultsAndNonMutation
           directives: [allocates 0, inline]
       - id: P-WIRE-CRC
         sources:
@@ -333,6 +339,60 @@ sections:
           probes: [appendJSONStringForEquivalence]
           contracts: [isSafeJSONByte, shortJSONEscape]
           notes: ["`appendJSONStringForEquivalence` compares the output with `encoding/json`"]
+      - id: P-WIRE-CHECK
+        sources:
+          - file: wire/value.go
+            symbols: [NewValueView, Value.AsTimeParts, ValueView.nodeSlice, ValueView.listRange, ValueTable.mapEntryRange, ValueView.AsString, ValueView.AsTimeParts, validValueTimeOffset]
+          - file: wire/json_value.go
+        contract: >-
+          A borrowed value has a one-based node reference. Access requires a complete node in both the
+          declared and the available storage. List and map windows must fit their backing tables. String
+          results own their data. Byte results can borrow table storage. The owned and borrowed time
+          accessors report the original nanoseconds and validated offset in seconds without creating a
+          location.
+        relations: [Eq, Refuse]
+        premises: [E-ROCQ, E-RH, E-GOTC, E-GORT]
+        grades: [K, N, T]
+        evidence:
+          files:
+            - wire/value_access_test.go
+            - wire/value_test.go
+          tests:
+            - TestValueAccessBounds
+            - TestValueStringOwnership
+            - TestValueStringAllocations
+            - TestOwnedTimeParts
+            - TestOwnedTimeCosts
+          probes:
+            - probeValueNode
+            - probeValueRanges
+            - probeOwnedTime
+          contracts:
+            - validValueTimeOffset
+      - id: P-WIRE-SLAB
+        sources:
+          - file: wire/trusted.go
+            symbols: [TrustedSlabSlices, trustedSlabSplit]
+        contract: >-
+          Given the descriptor's offset width, a present section in the frame and space for Count plus one
+          offsets are necessary and sufficient to split a trusted slab. The two slices borrow the precise
+          table and payload ranges. Failure returns two nil slices. This split checks storage bounds and
+          assumes the caller has validated the offset values.
+        relations: [Eq, Refuse]
+        premises: [E-ROCQ, E-RH, E-GOTC, E-GORT]
+        grades: [K, N, T]
+        evidence:
+          files:
+            - wire/trusted_test.go
+            - wire/value_test.go
+            - docs/pwk1.conformance.yaml
+          tests:
+            - TestTrustedWindows
+            - TestOpenTrustedDirectoryAndSlabSlices
+          probes:
+            - probeTrustedWindow
+          contracts:
+            - trustedSlabSplit
 
   - id: P-SLAB
     title: String and blob slabs
@@ -493,6 +553,26 @@ sections:
           - file: wire/blob_offsets_*.go
           - file: wire/asm_*.s
           - file: wire/scalar_vector*.go
+          - file: wire/value.go
+          - file: wire/value_convert.go
+          - file: wire/graph_layout.go
+          - file: wire/limits.go
+          - file: wire/verify_helpers.go
+          - file: wire/encode_helpers.go
+          - file: inspect_json.go
+          - file: inspect_json_values.go
+          - file: inspect_json_dynamic.go
+          - file: imports.go
+          - file: internal/parser/imports.go
+          - file: output.go
+          - file: cmd/periwinkle/diff.go
+          - file: cmd/periwinkle/inspect.go
+          - file: cmd/periwinkle/lineage.go
+          - file: internal/parser/lexer.go
+          - file: internal/parser/types.go
+          - file: wire/value_codec.go
+          - file: wire/digest/digest.go
+          - file: wire/digest/value.go
         contract: >-
           `OpenHeader`, `OpenHeaderInto`, `OpenHeaderAndVerifyChecksumInto`,
           `OpenHeaderNormalisedAndVerifyChecksumInto`, `OpenSection`, `OpenDirectory`, `Directory.Section`,
@@ -503,12 +583,32 @@ sections:
           and never panic, when the vector does not fit. `TrustedRootRecord` borrows only the first root
           record, with capacity equal to its stride. The default build of `BytesToStringPinned` also allocates
           nothing. Functions annotated for bounds check elimination retain no bounds checks.
+          The scalar parts of owned times, borrowed value range checks and graph layout checks also carry
+          zero-allocation checks. The allocation tests distinguish warmed storage, owned strings and
+          caller-provided capacity, including paths that allocate intentionally.
         relations: [Eq]
         premises: [E-RH, E-GOTC, E-GORT]
         grades: [N, C, T]
         evidence:
           files: [wire/utf8_test.go, wire/*_test.go]
           tests:
+            - TestValueStringAllocations
+            - TestOwnedTimeCosts
+            - TestValueConvertDefaultAllocations
+            - TestValueConvertListAllocations
+            - TestLimitsStorage
+            - TestLayoutCosts
+            - TestInspectWarmAppend
+            - TestInspectVectorStorage
+            - TestOutputValidationAllocations
+            - TestImportFlattenAllocations
+            - TestValueCodecWalkAllocations
+            - TestValueCodecWriterAllocations
+            - TestLexicalPositionAllocations
+            - TestPositiveIntegerAllocations
+            - TestCLIInspectionAllocations
+            - TestCLIGenerationAllocations
+            - TestCLIOptionAllocations
             - TestTrustedRootRecordBorrowsFirstRecord
             - TestVerifiedRecordPrefixAllocations
             - TestVerifiedRecordBlockPrefixStopsBeforeTail
@@ -528,6 +628,28 @@ sections:
           - file: wire/blob_writer.go
           - file: wire/utf8.go
           - file: wire/digest/digest.go
+          - file: wire/value.go
+          - file: wire/value_convert.go
+          - file: wire/graph_layout.go
+          - file: wire/verify_helpers.go
+          - file: wire/encode_helpers.go
+          - file: inspect_json.go
+          - file: inspect_json_values.go
+          - file: inspect_json_dynamic.go
+          - file: imports.go
+          - file: imports_unix.go
+          - file: internal/parser/imports.go
+          - file: output.go
+          - file: cmd/periwinkle/diff.go
+          - file: cmd/periwinkle/files.go
+          - file: cmd/periwinkle/format.go
+          - file: cmd/periwinkle/inspect.go
+          - file: cmd/periwinkle/lineage.go
+          - file: cmd/periwinkle/main.go
+          - file: internal/parser/lexer.go
+          - file: internal/parser/types.go
+          - file: wire/value_codec.go
+          - file: wire/digest/value.go
         contract: >-
           In default and safe builds, the compiler can inline `ParseHeader`, `OpenHeader`,
           `OpenHeaderAndVerifyChecksum`, `WriteFrameHeaderUnchecked`, `ResolveVerifyLimits`,
@@ -535,10 +657,14 @@ sections:
           `sortThreePrefixKeys`, `StringTable.Intern`, `StringTable.InternKey`, `StringTable.Reset`,
           `StringTable.SetSpillHint`, `ValidUTF8` and `ValidUTF8String`. `WriteFrameHeader`,
           `ParseSectionDescriptor`, `StringBytesAtFlags` and `BlobBytesAtFlags` exceed the inlining budget.
+          RocqHopper reads the compiler's own inlining report for every declaration carrying an inline
+          directive and for the callers it names, in each build its configuration lists.
         relations: [Eq]
         premises: [E-RH, E-GOTC]
         grades: [N, C]
         evidence:
+          commands:
+            - make test-rocqhopper
           directives: [inline]
           notes: ["`inline` compiler fact checks"]
       - id: P-PERF-BITSET
@@ -547,6 +673,7 @@ sections:
             symbols: [VerifyScratch.EnsureBits, bitsetWords, ensureDAGScratch, VerifyScratch.Reset]
           - file: wire/directory.go
           - file: internal/codegen/emit_verify.go
+          - file: wire/value_codec.go
         contract: >-
           `EnsureBits` accepts every `uint32` bit count and returns exactly `ceil(bitCount / 64)` cleared
           words, at most `1<<26` and so below `maxBitsetWords`. Generated verifiers pass the string slab
@@ -558,8 +685,15 @@ sections:
         premises: [E-RH, E-GORT]
         grades: [C, N, T]
         evidence:
-          files: [wire/limits.go, wire/limits_test.go]
+          probes:
+            - probeCodecBit
+          files:
+            - wire/value_codec_test.go
+            - wire/limits.go
+            - wire/limits_test.go
           tests:
+            - TestValueCodecBitsets
+            - TestValueCodecBitmapLifetime
             - TestBitsetWordsCoversEveryBitCount
             - TestVerifyScratchEnsureBitsAndReset
             - TestVerifyDirectoryLeavesRoomForStringBitset
@@ -622,11 +756,16 @@ sections:
           keys. `ReleaseIndex` drops the unused index and small entry buffers. Retained sort keys may still
           share their storage. With enough capacity, interning, sorting and writing allocate only to replace
           invalid UTF-8.
+          Reset clears retained rank storage through its full capacity and releases the rank view on both
+          spill paths.
         relations: [Eq, Refuse]
         premises: [E-RH, E-GOTC, E-GORT]
         grades: [C, N, T]
         evidence:
+          files:
+            - wire/graph_layout_test.go
           tests:
+            - TestRankRelease
             - TestStringTableFinaliseReusesIndex
             - TestStringTableGrowthReleasesOldStrings
             - TestStringRadixScratch
@@ -634,7 +773,9 @@ sections:
             - TestStringTableReuseAtRetentionLimit
             - TestStringTableWarmPathsDoNotAllocate
           generated_tests: [TestInlineStringDedupAndSpillBoundaries, Fuzz<Root>InvalidUTF8Replace]
-          probes: [probeStringTableRanksAndReset]
+          probes:
+            - probeRankRelease
+            - probeStringTableRanksAndReset
           directives: [allocates 0 except=growth via=]
       - id: P-PERF-SLABWRITER
         sources:
@@ -672,6 +813,7 @@ sections:
         sources:
           - file: wire/frame.go
           - text: "Generated `pwkWriteFrame`"
+          - file: wire/encode_helpers.go
         contract: >-
           `LayoutFrame` aligns sections and the final frame length to eight bytes. It sets each descriptor's
           `ByteOffset` and records the offset by slot. It returns `ErrLimitExceeded` for excessive section
@@ -679,12 +821,21 @@ sections:
           `WriteFrameDirectory` writes the header and descriptors. Neither function allocates.
           `GrowFrameWithBlob` can allocate a frame with a copy of the payload. It preserves the destination
           prefix and leaves the other frame bytes zeroed.
+          GrowFrameOutput refuses a frame above the version-one byte ceiling or an unrepresentable total
+          length before allocation. An existing caller prefix is separate from the frame limit.
         relations: [Eq, Refuse]
         premises: [E-RH, E-GOTC]
         grades: [C, N, T]
         evidence:
-          files: [wire/frame_test.go]
-          tests: [TestGeneratedBlobFrameGrowth, TestGeneratedFixedFrame]
+          files:
+            - wire/graph_layout_test.go
+            - wire/graph_layout_test.go
+            - wire/frame_test.go
+          tests:
+            - TestFrameGrowthLimits
+            - TestFrameSizeBoundary
+            - TestGeneratedBlobFrameGrowth
+            - TestGeneratedFixedFrame
           probes: [probeLayoutFrameContiguous]
           directives: [allocates 0]
 
@@ -907,6 +1058,45 @@ sections:
           files: [internal/schema/fingerprint.go, internal/schema/layout_test.go]
           tests: [TestSchemaIdentityMatchesWireWithoutSalt, FuzzSchemaIdentityMatchesWireWithoutSalt]
           checks: [periwinkle.lineage-oracle]
+      - id: P-SCHEMA-IMPORTS
+        sources:
+          - file: internal/parser/imports.go
+            symbols: [ValidateImportPath]
+          - file: internal/parser/parser.go
+        contract: >-
+          The import resolver checks slash-separated relative paths, accounts for root and imported input
+          under the same budgets and preserves depth limits through cached modules. A failed or cancelled
+          load cannot publish declarations. Successful flattening keeps declaration order, root selection
+          and renames. The diagnostic cap retains at most one extra failure for the omission notice.
+        relations: [Eq, Refuse]
+        premises: [E-RH, E-GOTC, E-GORT]
+        grades: [C, N, T]
+        evidence:
+          files:
+            - internal/parser/imports_internal_test.go
+            - internal/parser/import_generators_test.go
+            - internal/parser/import_graph_test.go
+          tests:
+            - TestImportRootBudget
+            - TestImportExhaustedBudget
+            - TestImportDepthThroughCachedModule
+            - TestImportLoaderFailureAndCancellation
+            - TestImportPathControls
+            - TestImportCancellationBeforeCharging
+            - TestImportGraphProbes
+            - TestImportRenamesAndRoots
+            - TestImportBudgetProbes
+            - TestImportGraphAllocations
+            - TestImportDiagnosticProbes
+            - TestImportFlattenAllocations
+          probes:
+            - probeImportRootBudget
+            - probeImportPath
+            - probeImportGraph
+            - probeImportRename
+            - probeImportBudget
+            - probeImportDiagnostics
+            - probeFlattenedDeclarations
 
   - id: P-PARSER
     title: "Lexer, parser and formatter"
@@ -915,6 +1105,8 @@ sections:
         sources:
           - file: internal/parser/*
             symbols: [ParseContext, ParseOptions]
+          - file: internal/parser/lexer.go
+          - file: internal/parser/types.go
         contract: >-
           The parser reports `ErrLimitExceeded` and `P000` for excessive input size, identifier length, token
           count, type depth, declarations, root records or fields. Invalid UTF-8 returns `ErrInvalidUTF8` and
@@ -926,12 +1118,42 @@ sections:
           even when the diagnostic list is full. A full list does not signal a resource limit. Lexing checks
           for cancellation every 256 tokens, counting comments. Formatting checks at each block. Malformed
           input must never cause a panic.
+          Lexical tests cover byte limits, Unicode positions, line endings and hexadecimal prefixes. Type
+          parsing propagates a failed qualified name and checks signed and unsigned default ranges.
         relations: [Refuse]
         premises: [E-ROCQ, E-RH, E-GOTC]
         grades: [K, X, N, I, T]
         evidence:
-          files: [internal/parser/lexer.go, internal/parser/parser_test.go]
+          probes:
+            - probeLexicalPosition
+            - probeLexicalEndings
+            - probeLexicalBase
+            - probeLexicalBudget
+            - probeNumberSuffix
+            - probeHexadecimalPrefix
+            - probeQualifiedType
+            - probePositiveDefault
+            - probeTypeBudget
+            - probeSignedDefault
+          files:
+            - internal/parser/lexer_test.go
+            - internal/parser/types_internal_test.go
+            - internal/parser/lexer.go
+            - internal/parser/parser_test.go
           tests:
+            - TestLexicalPositionAndEndings
+            - TestLexicalBase
+            - TestLexicalPositionAllocations
+            - TestLexicalTokenReceipts
+            - TestHexadecimalPrefixOffsets
+            - TestQualifiedTypeFailure
+            - TestIntegerDefaultRange
+            - TestTypeBudgetReceipts
+            - TestSignedIntegerReceipts
+            - TestPositiveIntegerAllocations
+            - TestMalformedQualifiedDiagnostic
+            - TestLexicalAttributeBudget
+            - TestContainerSeparators
             - TestIntegerLiteralsUseOneSpellingPerValue
             - TestOutOfRangeLiteralsShareOneCode
             - TestByteOrderMarkAndLoneCarriageReturnAreNamed
@@ -1115,6 +1337,9 @@ sections:
           - file: internal/codegen/emit.go
           - file: periwinkle.go
             symbols: [Generate]
+          - file: wire/verify_helpers.go
+          - file: wire/graph_layout.go
+          - file: wire/encode_helpers.go
         contract: >-
           `Generate` returns `ErrVetFailed` for schema errors. The same schema and options produce
           byte-identical, gofmt-formatted files. Generated code imports only permitted standard library
@@ -1123,7 +1348,14 @@ sections:
         premises: [E-ROCQ, E-RH, E-GOTC]
         grades: [K, X, N, I, T]
         evidence:
-          files: [internal/codegen/codegen_test.go]
+          probes:
+            - probeOwnedWindow
+          tests:
+            - TestOwnedWindow
+            - TestPackedWindow
+          files:
+            - wire/graph_layout_test.go
+            - internal/codegen/codegen_test.go
           contracts: [alignInteger]
           checks: [periwinkle.schema-corpus, periwinkle.lineage-oracle]
       - id: P-CODEGEN-GRAPH
@@ -1133,6 +1365,7 @@ sections:
           - file: wire/encode_helpers.go
           - file: internal/codegen/emit_verify_graph.go
           - file: internal/codegen/emit_verify_tree.go
+          - file: wire/graph_layout.go
         contract: >-
           Generated verifiers enforce `MaxDepth`, `MaxDAGNodes` and `MaxDAGExpandedPaths` in linear passes
           with constant stack space. Cycles and excessive diamond expansion return `ErrCycleOrDAGBomb` or
@@ -1150,6 +1383,9 @@ sections:
           `ErrInvalidValue`. The DAG walk state and its actions are internal to `wire`. A `@sorted_by` tree
           anchor always passes its key kind to `wire.TreeSpec`, so verification checks the order that `Find`
           and `LowerBound` rely on. A key type without a `wire.SortKeyKind` fails generation.
+          The shared walkers check declared section and metadata windows before access. Node and arm ranges
+          whose exclusive end is 65,536 remain representable. A nonempty tree requires a positive depth
+          budget.
         relations: [Refuse]
         premises: [E-ROCQ, E-RH, E-GOTC]
         grades: [K, X, C, T]
@@ -1167,10 +1403,18 @@ sections:
             - rocq/proofs/wire/stepDAGTopologicalSort.v
             - rocq/proofs/wire/treeNodeIndex32.v
           files:
+            - wire/graph_layout_test.go
+            - wire/graph_layout_test.go
             - internal/codegen/emit_verify_graph.go
             - internal/codegen/emit_verify_test.go
             - wire/dag_kernels_test.go
           tests:
+            - TestGraphLayout
+            - TestTreeLayout
+            - TestWalkBoundary
+            - TestGraphWideWindows
+            - TestTreeDepthBoundary
+            - TestLayoutCosts
             - TestVerifyDAGRejectsOutOfRangeEdges
             - TestVerifyTreeRejectsOutOfRangeEdges
             - TestVerifyDAGRejectsNodeCountAtFinishBit
@@ -1186,7 +1430,7 @@ sections:
           - file: wire/verify_helpers.go
             symbols: [VerifyStringRecords1, VerifyStringRecords2, VerifyStringRecords3, VerifyStringRecords4]
           - file: wire/verify_string_prefix.go
-            symbols: [boundedMaskCoversStrings]
+            symbols: [boundedMaskCoversStrings, boundedMaskHeaderValid]
           - file: internal/codegen/emit_verify_groups.go
         contract: >-
           Grouped string-record verification fails closed. A present, non-empty table whose stride is zero or
@@ -1196,8 +1440,8 @@ sections:
           an out-of-range reference nor index the string bitset out of range. The block scan with bitset
           marking gives the same bits, verdict and first-fault diagnostic as the record-order path.
         relations: [Refuse, Eq]
-        premises: [E-RH, E-GOTC]
-        grades: [N, T]
+        premises: [E-ROCQ, E-RH, E-GOTC]
+        grades: [K, N, T]
         evidence:
           tests:
             - TestBoundedMaskCoversStrings
@@ -1206,7 +1450,7 @@ sections:
             - TestMarkVerifiedStringPrefixMatchesRecordOrder
             - TestVerifyStringRecordsPrefixMatchesTail
             - TestVerifyStringRecords1Through4
-          contracts: [boundedMaskCoversStrings]
+          contracts: [boundedMaskCoversStrings, boundedMaskHeaderValid]
       - id: P-CODEGEN-PERF
         sources:
           - text: "Generated encoders, verifiers, views, decoders and lineage dispatch"
@@ -1465,6 +1709,8 @@ sections:
             symbols: [emitUnionVariantVerifyBody]
           - file: internal/codegen/emit_encode.go
             symbols: [mapEntryIsTreeEdge]
+          - file: wire/graph_layout.go
+          - file: wire/dag_verify.go
         contract: >-
           A reference to a `@tree` anchor is a tree edge exactly when its enclosing record belongs to the
           tree's SCC. This covers fields, slice elements, union arms, `[]Union` elements and map values. The
@@ -1486,6 +1732,9 @@ sections:
         grades: [T]
         evidence:
           tests:
+            - TestTreeLayout
+            - TestWalkBoundary
+            - TestTreeDepthBoundary
             - TestGeneratedTreeEdgesThroughUnionsAndMaps
             - TestGeneratedTreeOwnedClaimsFollowTheWalk
             - TestGeneratedRandomGraphSchemasRoundTrip
@@ -1519,7 +1768,7 @@ sections:
           error and no frame. A tree deeper than `MaxDepth` returns `ErrLimitExceeded`.
         relations: [Refuse]
         premises: [E-RH, E-GOTC]
-        grades: [T]
+        grades: [N, T]
         evidence:
           tests: [TestGeneratedTreeEdgesThroughUnionsAndMaps, TestWithEncodeLimitsKeepsACopyOfTheLimits]
           probes: [probeEncodeOptionsPreserveFields]
@@ -1671,6 +1920,179 @@ sections:
             - TestGenerationFileAndAggregateLimits
             - TestLineageFileAndAggregateLimits
 
+  - id: P-IMPORT
+    title: Schema loader boundaries
+    claims:
+      - id: P-IMPORT-LOADER
+        sources:
+          - file: imports.go
+            symbols: [SchemaLoader, NewRootLoader, NewMapLoader, firstInvalidPath, readSchemaFile, readSchemaBytes, readSchemaChunk]
+          - file: imports_unix.go
+          - file: cmd/periwinkle/files.go
+        contract: >-
+          Map loaders report the first invalid path in byte order and detach accepted entries from caller
+          storage. Root loaders validate relative paths and bound reads before publishing the result.
+          Oversized files, short or failing reads, cancellation and close failures never publish a partial
+          schema.
+        relations: [Eq, Refuse]
+        premises: [E-RH, E-GOTC, E-GORT, E-OS-FS]
+        grades: [C, N, T]
+        evidence:
+          files:
+            - cmd/periwinkle/files_test.go
+            - imports_internal_test.go
+          tests:
+            - TestCLIImportReceipts
+            - TestCLINilImportLoader
+            - TestCLIFileReceipts
+            - TestCLIFileFailureBoundaries
+            - TestImportLoaderBoundary
+            - TestImportLoaderFirstInvalidPath
+            - TestImportLoaderProbes
+            - TestImportReadFailure
+            - TestImportReadClosesFile
+            - TestImportLoaderAllocations
+          probes:
+            - probeImportDetachment
+            - probeInvalidImportOrder
+            - probeImportRead
+  - id: P-VALUE
+    title: Dynamic value conversion and verification
+    claims:
+      - id: P-VALUE-CONVERT
+        sources:
+          - file: wire/value_convert.go
+            symbols: [ValueFromAny, Value.ToAny, ValueView.ToAny, WithValueZeroCopy, WithValueMaxDepth, WithValueMaxNodes]
+        contract: >-
+          Conversion respects node, depth and option limits, including pointer and interface chains. Byte
+          arrays with named element types keep their numeric bytes. Primitive list fast paths agree with
+          reflective conversion on values, nil handling, custom marshalers, errors and ownership under the
+          selected options. Refusal publishes no partial conversion. Once an initial count fits, late
+          exhaustion names the first failing index or map key across native, reflected and prebuilt values.
+        relations: [Eq, Refuse]
+        premises: [E-RH, E-GOTC, E-GORT]
+        grades: [C, N, T]
+        evidence:
+          files:
+            - wire/value_convert_test.go
+            - wire/value_convert_boundaries_test.go
+            - wire/value_convert_test.go
+            - wire/value_convert_ownership_test.go
+          tests:
+            - TestValueConvertBoundaryKinds
+            - TestValueConvertCounterBound
+            - TestValueConvertCallbackPaths
+            - TestValueConvertNumericEdges
+            - TestValueConvertOptionOrder
+            - TestValueConvertListItems
+            - TestValueConvertMarshaler
+            - TestValueConvertOwnership
+            - TestValueConvertDefaultAllocations
+            - TestValueConvertTruncated
+            - TestValueConvertListAllocations
+            - TestValueConvertListOwnership
+            - TestValueConvertPrebuilt
+            - TestValueConvertLimitPaths
+          probes:
+            - probeConversionOctets
+            - probeConversionInterface
+            - probeConversionNilDepth
+            - probeConversionNumbers
+            - probeConversionTime
+            - probeConversionCallback
+            - probeConversionHops
+            - probeConversionListItems
+            - probeConversionMarshaler
+            - probeConversionPrebuilt
+            - probeConversionExhaustion
+      - id: P-VALUE-CODEC
+        sources:
+          - file: wire/value_codec.go
+            symbols: [CollectValue, ValueWriter.Reset, ValueWriter.Write, ValueVerifier.Init, ValueVerifier.VerifyRef, ValueVerifier.Finish]
+        contract: >-
+          The verifier walks each root in wire order, enforces node and map entry ownership, and rejects
+          cycles and excess depth. VerifyRef advances the blob cursor for caller-supplied roots. Finish
+          rejects unused data in strict mode and checks hidden roots for cycles and depth in compatible
+          mode. Counter and range checks precede slot use. Reset drops stored references and clears
+          reusable state.
+        relations: [Eq, Refuse]
+        premises: [E-RH, E-GOTC, E-GORT]
+        grades: [N, T]
+        evidence:
+          files:
+            - wire/value_codec_writer_test.go
+            - wire/value_codec_walk_test.go
+            - wire/value_codec_test.go
+          tests:
+            - TestValueCodecTraversal
+            - TestValueCodecCollection
+            - TestValueCodecSlotEdges
+            - TestValueCodecBitsets
+            - TestValueCodecBitmapLifetime
+            - TestValueCodecSiblingOrder
+            - TestValueCodecWalkDepth
+            - TestValueCodecWalkAllocations
+            - TestValueCodecPendingFrames
+            - TestValueCodecWriterReuse
+            - TestValueCodecWriterAllocations
+            - TestValueCodecCounterEdges
+            - TestValueCodecWriterExhaustion
+          probes:
+            - probeCodecStack
+            - probeCodecRoots
+            - probeCodecCollection
+            - probeCodecPayload
+            - probeCodecBit
+            - probeCodecSiblingOrder
+            - probeCodecSectionClaims
+            - probeWriterRelease
+            - probeWriterFrame
+            - probeCodecLookup
+
+  - id: P-INSPECT
+    title: Runtime schema inspection
+    claims:
+      - id: P-INSPECT-JSON
+        sources:
+          - file: inspect_json.go
+            symbols: [InspectJSON, AppendInspectJSON, WithInspectSalt, Schema.Identity, Schema.JSONSchema]
+          - file: inspect_json_dynamic.go
+          - file: inspect_json_values.go
+        contract: >-
+          Runtime JSON inspection observes section, row, scalar and mask bounds before reading. Repeated
+          vector slots select their first declaration in schema order. Salt and returned schema data have
+          independent ownership. For disjoint input and output buffers, successful append preserves the
+          caller prefix and observes the JSON length limit. A rejected frame yields no partial result.
+        relations: [Eq, Refuse]
+        premises: [E-RH, E-GOTC, E-GORT]
+        grades: [N, T]
+        evidence:
+          files:
+            - inspect_json_test.go
+            - inspect_json_values_test.go
+            - inspect_bounds_test.go
+            - inspect_envelope_test.go
+          tests:
+            - TestRuntimeInspectJSON
+            - TestRuntimeInspectJSONRejectsInvalidValues
+            - TestInspectReads
+            - TestInspectSections
+            - TestInspectOverflow
+            - TestInspectMaskBits
+            - TestInspectVectorSelection
+            - TestInspectVectorStorage
+            - TestInspectSlabFailure
+            - TestInspectGenerators
+            - TestInspectEnvelopeBounds
+            - TestInspectWarmAppend
+            - TestInspectSchemaOwnership
+          probes:
+            - probeInspectRead
+            - probeInspectSection
+            - probeInspectVectors
+            - probeInspectBit
+            - probeInspectSalt
+            - probeInspectEnvelope
   - id: P-FS
     title: Atomic file publication
     claims:
@@ -1679,6 +2101,12 @@ sections:
           - file: output.go
             symbols: [WriteFiles, WriteFilesContext]
           - file: cmd/periwinkle/*.go
+          - file: output_links_unix.go
+          - file: imports.go
+          - file: imports_unix.go
+          - file: cmd/periwinkle/files.go
+          - file: cmd/periwinkle/diff.go
+          - file: cmd/periwinkle/main.go
         contract: >-
           Library writes reject a nil root. Before publishing, they check the whole batch for invalid paths,
           duplicate names (including names that differ only in letter case), hard links, symbolic links and
@@ -1687,11 +2115,35 @@ sections:
           inside it or the named path's parent for other paths. Reads and `fmt -w` use the file's directory
           without creating missing parents. `generate` can create its output directory under an existing
           ancestor. Missing, refused or oversized inputs and refused output destinations exit with status 1.
+          Before publication the output plan rejects case aliases and file names used as parent
+          directories, independent of input order.
         relations: [Refuse]
         premises: [E-RH, E-OS-FS]
         grades: [N, I, T]
         evidence:
+          files:
+            - output_test.go
+            - cmd/periwinkle/files_test.go
+            - imports_internal_test.go
+            - cmd/periwinkle/files_test.go
+            - cmd/periwinkle/diff_test.go
           tests:
+            - TestOutputCaseClasses
+            - TestOutputAliasesBeforePublication
+            - TestOutputPreflightContract
+            - TestOutputClassProbes
+            - TestOutputValidationAllocations
+            - TestOutputAncestorBeforePublication
+            - TestOutputTreeModel
+            - TestImportReadClosesFile
+            - TestCLIDiffCancellation
+            - TestCLIDiffModel
+            - TestCLIDiffWriteFaults
+            - TestCLIMissingOnly
+            - TestCLIImportReceipts
+            - TestCLINilImportLoader
+            - TestCLIFileReceipts
+            - TestCLIFileFailureBoundaries
             - TestWriteFilesValidatesBatchBeforePublishing
             - TestWriteFilesRejectsNamesThatDifferOnlyInCase
             - TestSymbolicLinkPolicyDoesNotDependOnPathSpelling
@@ -1699,7 +2151,12 @@ sections:
             - TestOpenFileSandboxIsRootedAtParentDirectory
             - TestClassifyReadError
             - TestMissingInputIsBadInput
-          probes: [rhProbeWriteFilesContained]
+          probes:
+            - probeCLIDiff
+            - probeCLIMissingOnly
+            - probeCLIBoundedRead
+            - probeExcessiveFile
+            - rhProbeWriteFilesContained
           notes: ["The safedisk ownership model"]
       - id: P-FS-ATOMIC
         sources:
@@ -1717,7 +2174,11 @@ sections:
         premises: [E-RH, E-OS-FS]
         grades: [N, I, T]
         evidence:
+          files:
+            - output_test.go
           tests:
+            - TestOutputAliasesBeforePublication
+            - TestOutputAncestorBeforePublication
             - TestWriteFilesAtomicAndSecurity
             - TestWriteFilesContextCancellation
             - TestWriteFilesKeepsTheModeOfReplacedFiles
@@ -1789,8 +2250,19 @@ sections:
         premises: [E-ROCQ, E-RH, E-GOTC]
         grades: [K, N, T]
         evidence:
+          probes:
+            - probeCLILineageCaps
+            - probeRevisionNames
+          tests:
+            - TestCLILineageReadReceipts
+            - TestCLILineageInvalidRevisionCap
+            - TestCLILineageCaps
+            - TestCLILineageInputFailures
+            - TestLineageRevisionNames
           proofs: [rocq/proofs/compatibility/lineageVersionsValid.v]
           files:
+            - cmd/periwinkle/lineage_test.go
+            - cmd/periwinkle/lineage_test.go
             - lineage.go
             - lineage_test.go
             - internal/compatibility/lineage_test.go
@@ -1808,7 +2280,18 @@ sections:
         premises: [E-ROCQ, E-RH, E-OS-FS]
         grades: [K, N, I, T]
         evidence:
-          files: [cmd/periwinkle/lineage_test.go, cmd/periwinkle/lineage_unix_test.go]
+          probes:
+            - probeCLILineageOrder
+            - probeLineageInterrupted
+          tests:
+            - TestCLILineageOrder
+            - TestCLILineageInterruption
+            - TestCLILineageInputFailures
+            - TestCLILineageOpenFailures
+          files:
+            - cmd/periwinkle/lineage_test.go
+            - cmd/periwinkle/lineage_test.go
+            - cmd/periwinkle/lineage_unix_test.go
           contracts: [isRevisionLabelByte]
           notes: [The safedisk model]
 
@@ -1832,16 +2315,22 @@ sections:
               - AcquireDigesterFor
               - ReleaseDigester
           - text: "The node writers in `wire/digest/digest.go`"
+          - file: wire/digest/value.go
         contract: >-
           PWKD1 hashes the root prefix `PWKD 0x01 R`, the length-prefixed domain and a node. Links hash `PWKD
           0x01 L` and a record node. Each node starts with its kind. Lengths and counts use minimal unsigned
           LEB128. The streaming encoder matches the reference encoder across buffer boundaries. A buffer
           position outside the buffer fails the digest with an error wrapping `wire.ErrInvalidValue` instead
           of omitting input.
+          The time encoder reads the stored Unix nanoseconds and offset directly. Tests compare all encoded
+          bytes against the previous time-based path.
         relations: [Eq, Refuse]
         premises: [E-ROCQ, E-RH, E-GOTC]
         grades: [K, X, N, I, T]
         evidence:
+          files:
+            - wire/digest/digest_test.go
+            - wire/digest/value_test.go
           proofs:
             - rocq/proofs/lib/PWKD1.v
             - rocq/proofs/digest/putUvarint.v
@@ -1850,6 +2339,9 @@ sections:
             - rocq/proofs/digest/encodeIntKindMagnitude.v
             - rocq/proofs/digest/wordHasNonASCII.v
           tests:
+            - TestDigesterTimeEncoding
+            - TestDigesterHeaderBoundaries
+            - TestDigesterInvalidPosition
             - TestEncodingIsPrefixFree
             - TestDigesterMatchesReferenceEncoder
             - FuzzDigesterMatchesReferenceEncoder
@@ -1857,7 +2349,14 @@ sections:
             - TestDigesterMatchesPublishedWorkedVector
             - TestDigesterDomainSeparation
             - TestDigesterBufferStateFailsDigest
-          probes: [probeEquivPWKD1Tree, probeAcquireDigesterFor, probeUnflushedMatchesFlushedSum]
+          probes:
+            - probeTimeEncoding
+            - probeHeaderEncoding
+            - probeHeaderCounts
+            - probeInvalidPosition
+            - probeEquivPWKD1Tree
+            - probeAcquireDigesterFor
+            - probeUnflushedMatchesFlushedSum
           directives: ["equiv extern:pwkd1#tree"]
       - id: P-DIGEST-CANONICAL
         sources:
@@ -1884,14 +2383,21 @@ sections:
         premises: [E-ROCQ, E-RH, E-GOTC]
         grades: [K, N, T]
         evidence:
+          files:
+            - wire/digest/digest_test.go
           proofs: [rocq/proofs/lib/PWKD1.v]
           tests:
+            - TestDigesterScratchWindows
+            - TestDigesterTextScan
+            - TestDigesterOrderWindows
             - TestDigesterCanonicalisesFloatsButKeepsRawBits
             - TestFloatBitsCanonicaliseNegativeZeroAndNaN
             - TestSortedKeysAndSortedOrderFollowByteOrder
             - TestDigesterSumReportsInvalidInput
           generated_tests: [TestKitchenDigestIsCanonical]
           probes:
+            - probeSortedWindows
+            - probeTextScan
             - probeIntMatchesUintForNonNegative
             - probeCanonicalFloatZeroAndNaN
             - probeInvalidUTF8Error
@@ -1902,6 +2408,7 @@ sections:
           - file: wire/digest/digest.go
             symbols: [Digester, AcquireDigesterFor, ReleaseDigester]
           - text: "Generated `<Root>.DigestTo`, `<Root>View.DigestTo` and `<Root>.Digest`"
+          - file: wire/digest/value.go
         contract: >-
           With enough scratch space, `DigestTo` can hash a value or verified view without allocating. `Begin`
           clears the previous error, links and scratch reservations while retaining the depth limit. `Digest`
@@ -1913,12 +2420,21 @@ sections:
         premises: [E-RH, E-GOTC, E-GORT]
         grades: [C, N, T]
         evidence:
+          files:
+            - wire/digest/digest_test.go
+            - wire/digest/value_test.go
           tests:
+            - TestDigesterWriterAllocations
+            - TestDigesterTimeAllocations
+            - TestDigesterScalarAllocations
+            - TestDigesterResetStorage
             - TestDigesterZeroAllocations
             - TestReleaseDigesterTrimsOversizedScratch
             - TestReleaseDigesterKeepsSmallScratch
           generated_tests: [Test<Root>DigestZeroAlloc, BenchmarkDigest]
-          probes: [probeReuseIdempotenceAfterReset]
+          probes:
+            - probeResetStorage
+            - probeReuseIdempotenceAfterReset
           directives: [allocates 0]
           notes: ["`BenchmarkDigest` in the exported benchmark suite"]
       - id: P-DIGEST-OFF
@@ -1954,9 +2470,12 @@ sections:
           For the same logical value and domain, successful digests agree across the Go value, frame, verified
           view and decoded value. Frame verification errors take precedence over digest errors.
         relations: [Eq]
-        premises: [E-GOTC]
-        grades: [T]
+        premises: [E-RH, E-GOTC]
+        grades: [N, T]
         evidence:
+          files:
+            - docs/pwkd1.conformance.yaml
+          probes: [probeWriteValueView]
           generated_tests: [Fuzz<Root>DigestPaths, TestKitchenDigestPathsAgree, TestPermanentVectors]
       - id: P-DIGEST-EVOLVE
         sources:
@@ -2016,13 +2535,22 @@ sections:
         premises: [E-ROCQ, E-RH, E-GOTC, E-GORT]
         grades: [K, N, T]
         evidence:
+          files:
+            - wire/digest/digest_test.go
           proofs: [rocq/proofs/digest/normaliseMaxDepth.v]
           tests:
+            - TestDigesterWriterRejection
+            - TestDigesterScratchWindows
             - TestDigesterLinksMemoiseAndReuse
             - TestDigesterSumReportsInvalidInput
             - TestSetMaxDepthZeroRestoresTheDefault
           generated_tests: [TestDeepTreeDigest, TestDAGAndSharedIdentity]
-          probes: [probeCycleError, probeDepthLimit, probeUnbalancedLinkError]
+          probes:
+            - probeWriterRejection
+            - probeLinkFrames
+            - probeCycleError
+            - probeDepthLimit
+            - probeUnbalancedLinkError
           contracts: [RecordKey]
           notes: ["`RecordKey` is proved automatically"]
       - id: P-DIGEST-VECTORS
@@ -2062,7 +2590,6 @@ sections:
         grades: [K, C, N, T]
         evidence:
           proofs:
-            - zstd/rocq/proofs/lib/ZstdAlgebra.v
             - zstd/rocq/proofs/deltaMaskBytes.v
             - zstd/rocq/proofs/slabTableBytes.v
             - zstd/rocq/proofs/frontCodeFits.v
@@ -2100,16 +2627,14 @@ sections:
           - file: zstd/delta*.go
           - file: zstd/asm_delta_*.s
         contract: >-
-          The AVX2 and NEON implementations of byte transposition and column deltas match the Go fallback byte
-          for byte and allocate no heap memory.
+          The AVX-512BW, AVX2 and NEON implementations of byte transposition and column deltas match the Go
+          fallback byte for byte and allocate no heap memory.
         relations: [Eq]
         premises: [E-ROCQ, E-RH, E-GOTC]
         grades: [K, C, N, T]
         evidence:
           proofs:
             - zstd/rocq/proofs/lib/TileTranspose.v
-            - zstd/rocq/proofs/lib/DeltaProof.v
-            - zstd/rocq/proofs/lib/TransposeProof.v
             - zstd/rocq/proofs/swapGroups.v
             - zstd/rocq/proofs/transpose8x8Words.v
             - zstd/rocq/proofs/deltaEncodeBytesGo.v
@@ -2124,7 +2649,7 @@ sections:
             - TestDeltaSIMDMatchesPortableGoOnEdgePatterns
             - TestDeltaRoundTripDoesNotAllocate
           directives: [preserves, writes, terminates, alias, agrees, allocates 0]
-          notes: ["`goasm` `preserves`/`writes`/`terminates`/`alias` on all 9 kernels"]
+          notes: ["`goasm` `preserves`/`writes`/`terminates`/`alias` on all 13 kernels including `deltaEncodeAVX512`, `deltaDecodeAVX512`, `transpose16x32AVX512`, `transpose32x32AVX512`"]
       - id: P-ZSTD-LIFECYCLE
         sources:
           - file: zstd/codec.go
@@ -2185,7 +2710,7 @@ sections:
       - id: P-CLI-OUTPUT-PATH
         sources:
           - file: output.go
-            symbols: [ValidOutputPath]
+            symbols: [ValidOutputPath, ValidateOutputPaths]
           - file: cmd/periwinkle/files.go
             symbols: [validateGeneratedRelativePath]
         contract: >-
@@ -2198,7 +2723,17 @@ sections:
         premises: [E-RH, E-OS-FS]
         grades: [N, T]
         evidence:
-          tests: [FuzzGeneratedFilePath, TestWriteFilesInSandboxMock, TestRegeneratePreservesExistingFileMode]
+          files:
+            - output_test.go
+            - cmd/periwinkle/files_test.go
+          tests:
+            - TestGeneratedOutputRejectsAliases
+            - TestOutputCaseClasses
+            - TestGeneratedOutputRejectsAncestor
+            - TestGeneratedOutputTreeModel
+            - FuzzGeneratedFilePath
+            - TestWriteFilesInSandboxMock
+            - TestRegeneratePreservesExistingFileMode
           contracts: [validateGeneratedRelativePath]
       - id: P-CLI-EXIT
         sources:
@@ -2207,6 +2742,11 @@ sections:
           - file: cmd/periwinkle/generate.go
           - file: cmd/periwinkle/lineage.go
             symbols: [reportLineageDiagnostics, checkPreservedRevisions]
+          - file: cmd/periwinkle/files.go
+          - file: cmd/periwinkle/flags.go
+          - file: cmd/periwinkle/format.go
+          - file: cmd/periwinkle/inspect.go
+          - file: cmd/periwinkle/diff.go
         contract: >-
           `periwinkle` exits with 0 on success, 1 for diagnostics, failed checks and rejected inputs or
           outputs, 2 for usage errors and 3 for cancellation and operational failures. A missing, refused,
@@ -2214,11 +2754,48 @@ sections:
           the library while vetting or comparing a lineage gives 3, not 1. `--check` and `--diff` report every
           stale or missing file, including an existing file too large to read, and a diff for a missing file
           starts from `/dev/null`.
+          Interrupted diagnostics preserve a failure status, including when a writer returns a short count.
+          Tests cover missing process arguments and exact input budgets.
         relations: [EqClass]
         premises: [E-RH, E-OS-FS]
         grades: [N, T]
         evidence:
+          probes:
+            - probeInputLimits
+            - probeCommandExit
+            - probeCLISurface
+            - probeCLICancelledClassification
+            - probeOutputReceipt
+            - probeInputReceipt
+            - probeLineageDiagnosticExit
+            - probePreservedExit
+          files:
+            - cmd/periwinkle/files_test.go
+            - cmd/periwinkle/flags_test.go
+            - cmd/periwinkle/generate_test.go
+            - cmd/periwinkle/format_test.go
+            - cmd/periwinkle/lineage_test.go
+            - cmd/periwinkle/diff_test.go
+            - cmd/periwinkle/inspect_test.go
           tests:
+            - TestCLIOutputCancellation
+            - TestCLIFormatWriteFaults
+            - TestCLIFlagReceipts
+            - TestCLISurface
+            - TestCLIGenerationAllocations
+            - TestCLIStaleCancellation
+            - TestCLIClassificationCancellation
+            - TestCLIGenerationWriteFaults
+            - TestCLIOutputReceipts
+            - TestCLIInputReceipts
+            - TestCLIExactEntryBudget
+            - TestCLIOptionAllocations
+            - TestEmptyProcessArguments
+            - TestLineageExitCancellation
+            - TestLineageExitContract
+            - TestCLIDiffWriteFaults
+            - TestCLIInspectionWriteFault
+            - TestCLICancelledGenerationReport
             - TestClassifyReadError
             - TestGenerateOutputErrorsAreInputErrors
             - TestSymbolicLinkPolicyDoesNotDependOnPathSpelling
@@ -2236,9 +2813,22 @@ sections:
           directory and slabs but not record contents.
         relations: [EqClass]
         premises: [E-RH, E-GOTC]
-        grades: [T]
+        grades: [N, T]
         evidence:
+          probes:
+            - probeInspectionLimits
+            - probeInspectionTables
+            - probeInspectionTruncation
+          files:
+            - cmd/periwinkle/inspect_test.go
           tests:
+            - TestCLIInspectionControls
+            - TestCLIInspectionAllocations
+            - TestCLIInspectionSchemaSlots
+            - TestCLIInspectionTruncation
+            - TestCLIInspectionDirectoryLimits
+            - TestCLIInspectionWriteFault
+            - TestCLIInspectionRootMultiplicity
             - FuzzVerifyWireForInspectMatchesWire
             - TestVerifyWireForInspectUnknownSectionKind
             - TestInspectSubcommandValidAndCorrupted

@@ -25,6 +25,7 @@
 // wordMasksNEON checks bounds and zero words across full 96-byte blocks.
 //
 //rocq:abi go
+//rocq:premise table_no_wrap table_base + table_len >= table_base
 //rocq:preserves R28 R29
 //rocq:writes none
 //rocq:terminates

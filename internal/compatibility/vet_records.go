@@ -616,23 +616,7 @@ func checkRecordEpochs(state *vetState, record *schema.RecordDeclaration) {
 //
 // Returns bool which reports whether an explicit presence bit is needed.
 func fieldNeedsBitmask(state *vetState, field *schema.FieldDeclaration) bool {
-	if !field.Type.Optional {
-		return false
-	}
-	switch field.Type.Kind {
-	case schema.TypeScalar, schema.TypeArray:
-		return true
-	case schema.TypeString:
-		return field.Nullable
-	case schema.TypeNamed:
-		if _, ok := state.enums[field.Type.Name]; ok {
-			return true
-		}
-		_, ok := state.structNames[field.Type.Name]
-		return ok
-	default:
-		return false
-	}
+	return schema.FieldNeedsBitmask(state.schema, field)
 }
 
 // checkRecordSortedBy enforces P032 and P035 on a record's @sorted_by annotation.

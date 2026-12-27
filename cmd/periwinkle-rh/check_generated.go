@@ -379,7 +379,13 @@ func (o *generatedOptions) runChecker(ctx context.Context, environment cli.Env, 
 	}
 	command.Dir = run.directory
 	command.Env = append(command.Environ(), "GOWORK=off", "GOTOOLCHAIN=local")
-	output, runErr := periwinkleinstrument.RunCommand(ctx, command, environment.Stderr)
+	var output []byte
+	var runErr error
+	if o.certify {
+		output, runErr = periwinkleinstrument.RunCertifiedReport(ctx, command, environment.Stderr, len(run.names))
+	} else {
+		output, runErr = periwinkleinstrument.RunCommand(ctx, command, environment.Stderr)
+	}
 	if runErr != nil {
 		runErr = classifyRunError(ctx, runErr)
 	}

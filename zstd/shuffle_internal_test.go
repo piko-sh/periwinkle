@@ -20,11 +20,15 @@ package zstd
 
 import (
 	"bytes"
+	"encoding/binary"
 	"math/rand/v2"
+	"runtime"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"piko.sh/periwinkle/wire"
 )
 
 func linearRampColumn() []byte {
@@ -81,4 +85,43 @@ func TestShouldDeltaColumnDoesNotAllocate(t *testing.T) {
 		_ = shouldDeltaColumn(ramp)
 	})
 	assert.Zero(t, allocs, "shouldDeltaColumn allocated")
+}
+
+func TestShuffledRestoreRejectsTruncatedHugeFrameWithoutPreallocating(t *testing.T) {
+	const declaredSectionBytes = 32 << 20
+	const stride = 16
+	const recordCount = declaredSectionBytes / stride
+	const headerSize = wire.HeaderSize
+	const directoryEnd = headerSize + wire.SectionDescriptorSize
+	const totalLength = directoryEnd + declaredSectionBytes
+
+	raw := make([]byte, directoryEnd+8)
+	copy(raw[:4], shuffledMagic)
+	binary.LittleEndian.PutUint16(raw[4:], 1)
+	binary.LittleEndian.PutUint16(raw[6:], 0)
+	binary.LittleEndian.PutUint32(raw[8:], totalLength)
+	binary.LittleEndian.PutUint16(raw[12:], 1)
+	binary.LittleEndian.PutUint16(raw[14:], 2)
+
+	descriptor := raw[headerSize:directoryEnd]
+	descriptor[0] = wire.SectionKindRecordTable
+	descriptor[1] = 0
+	binary.LittleEndian.PutUint16(descriptor[2:], 2)
+	binary.LittleEndian.PutUint32(descriptor[4:], directoryEnd)
+	binary.LittleEndian.PutUint32(descriptor[8:], recordCount)
+	binary.LittleEndian.PutUint32(descriptor[12:], stride)
+
+	limits := wire.DefaultVerifyLimits(wire.WithMaxBytes(64 << 20))
+	codec, err := NewShuffled(&limits)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, codec.Close()) }()
+
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	out, err := codec.restore(nil, raw)
+	runtime.ReadMemStats(&after)
+
+	require.ErrorIs(t, err, wire.ErrTruncated)
+	require.Nil(t, out)
+	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(1<<20), "the declared frame must not be allocated")
 }

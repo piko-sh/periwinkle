@@ -51,6 +51,9 @@ const (
 	// exitInternal signals cancellation or an operational failure.
 	exitInternal = 3
 
+	// schemaInputOptionCount allows a file limit, an import loader and a total limit.
+	schemaInputOptionCount = 3
+
 	// compatibilityArgumentCount counts the paths in a comparison.
 	compatibilityArgumentCount = 2
 
@@ -84,6 +87,11 @@ type checkedWriter struct {
 //
 // Returns int which counts bytes accepted by the destination.
 // Returns error which reports the first failure, including a short write.
+//
+//rocq:ensures 0 <= result.0 && result.0 <= len(data) claim=P-CLI-EXIT
+//rocq:ensures result.1 == nil ==> result.0 == len(data) claim=P-CLI-EXIT
+//rocq:ensures result.1 != nil ==> self.err != nil claim=P-CLI-EXIT
+//rocq:requires self != nil && (self.err != nil || self.destination != nil) claim=P-CLI-EXIT
 func (w *checkedWriter) Write(data []byte) (int, error) {
 	if w.err != nil {
 		return 0, w.err
@@ -92,17 +100,26 @@ func (w *checkedWriter) Write(data []byte) (int, error) {
 	if err == nil && count != len(data) {
 		err = io.ErrShortWrite
 	}
+	if count < 0 || count > len(data) {
+		count = 0
+	}
 	if err != nil {
 		w.err = err
-		w.cancel(err)
+		if w.cancel != nil {
+			w.cancel(err)
+		}
 	}
 	return count, err
 }
 
 // main executes the Periwinkle CLI and terminates with the resulting exit code.
 func main() {
+	arguments := os.Args
+	if len(arguments) > 0 {
+		arguments = arguments[1:]
+	}
 	input := processInput{Reader: os.Stdin, interrupt: exitOnInterrupt}
-	os.Exit(run(os.Args[1:], input, os.Stdout, os.Stderr))
+	os.Exit(run(arguments, input, os.Stdout, os.Stderr))
 }
 
 // exitOnInterrupt reports the cause and ends the process when a signal arrives during a
@@ -122,6 +139,9 @@ func exitOnInterrupt(cause error) {
 // Takes stderr (io.Writer) which receives diagnostics.
 //
 // Returns int which gives the command exit status.
+//
+//rocq:ensures exitSuccess <= result && result <= exitInternal claim=P-CLI-EXIT
+//rocq:ensures len(arguments)==0 ==> result == exitUsage || result == exitInternal claim=P-CLI-EXIT
 func run(arguments []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if runtime.GOARCH == "wasm" {
 		return runContext(context.Background(), arguments, stdin, stdout, stderr)
@@ -141,6 +161,9 @@ func run(arguments []string, stdin io.Reader, stdout, stderr io.Writer) int {
 // Takes stderr (io.Writer) which receives diagnostics.
 //
 // Returns int which gives the command exit status.
+//
+//rocq:requires ctx != nil claim=P-CLI-EXIT
+//rocq:ensures exitSuccess <= result && result <= exitInternal claim=P-CLI-EXIT
 func runContext(ctx context.Context, arguments []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if stdin == nil {
 		stdin = bytes.NewReader(nil)
@@ -174,6 +197,10 @@ func runContext(ctx context.Context, arguments []string, stdin io.Reader, stdout
 // Takes stderr (io.Writer) which receives diagnostics.
 //
 // Returns int which gives the command exit status.
+//
+//rocq:requires ctx != nil && stdin != nil && stdout != nil && stderr != nil claim=P-CLI-EXIT
+//rocq:ensures exitSuccess <= result && result <= exitInternal claim=P-CLI-EXIT
+//rocq:ensures len(arguments) == 0 ==> result == exitUsage claim=P-CLI-EXIT
 func dispatch(ctx context.Context, arguments []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	//rocq:meter name=cli_dispatch
 	if len(arguments) == 0 {
@@ -207,6 +234,8 @@ func dispatch(ctx context.Context, arguments []string, stdin io.Reader, stdout, 
 // writeUsage prints the top-level CLI command summary to writer.
 //
 // Takes writer (io.Writer) which receives the output.
+//
+//rocq:requires writer != nil claim=P-CLI-EXIT
 func writeUsage(writer io.Writer) {
 	fmt.Fprintln(writer, "Usage: periwinkle <command> [flags] [args]")
 	fmt.Fprintln(writer, "")
@@ -226,6 +255,10 @@ func writeUsage(writer io.Writer) {
 // Takes stderr (io.Writer) which receives diagnostics.
 //
 // Returns int which gives the command exit status.
+//
+//rocq:requires stdout != nil && stderr != nil claim=P-CLI-EXIT
+//rocq:ensures result == exitSuccess || result == exitUsage claim=P-CLI-EXIT
+//rocq:ensures len(arguments) == 0 ==> result == exitSuccess claim=P-CLI-EXIT
 func runVersion(arguments []string, stdout, stderr io.Writer) int {
 	flagSet := flag.NewFlagSet("version", flag.ContinueOnError)
 	flagSet.SetOutput(stderr)
@@ -252,6 +285,9 @@ func runVersion(arguments []string, stdout, stderr io.Writer) int {
 // Takes stderr (io.Writer) which receives diagnostics.
 //
 // Returns int which gives the command exit status.
+//
+//rocq:requires ctx != nil && stderr != nil claim=P-CLI-EXIT
+//rocq:ensures exitSuccess <= result && result <= exitInternal claim=P-CLI-EXIT
 func runVet(ctx context.Context, arguments []string, stderr io.Writer) int {
 	var options lineageOptions
 	var isLineage bool
@@ -287,6 +323,8 @@ func runVet(ctx context.Context, arguments []string, stderr io.Writer) int {
 // Takes stderr (io.Writer) which receives diagnostics.
 //
 // Returns int which gives the command exit status.
+//
+//rocq:requires ctx != nil && stderr != nil && len(paths) > 0 claim=P-CLI-EXIT
 func dispatchVetPaths(ctx context.Context, paths []string, options lineageOptions, stderr io.Writer) int {
 	directoryCount, statErr := countDirectoryPaths(ctx, options.rootDirectory, paths)
 	if statErr != nil {
@@ -324,6 +362,9 @@ func dispatchVetPaths(ctx context.Context, paths []string, options lineageOption
 // Takes stderr (io.Writer) which receives diagnostics.
 //
 // Returns int which gives the command exit status.
+//
+//rocq:requires ctx != nil && stderr != nil claim=P-CLI-EXIT
+//rocq:ensures exitSuccess <= result && result <= exitInternal claim=P-CLI-EXIT
 func runCompatibility(ctx context.Context, arguments []string, stderr io.Writer) int {
 	var options lineageOptions
 	var isLineage bool
@@ -358,6 +399,8 @@ func runCompatibility(ctx context.Context, arguments []string, stderr io.Writer)
 // Takes stderr (io.Writer) which receives diagnostics.
 //
 // Returns int which gives the command exit status.
+//
+//rocq:requires ctx != nil && stderr != nil && (len(paths) == 1 || len(paths) == compatibilityArgumentCount) claim=P-CLI-EXIT
 func dispatchCompatibilityPaths(ctx context.Context, paths []string, options lineageOptions, stderr io.Writer) int {
 	directoryCount, statErr := countDirectoryPaths(ctx, options.rootDirectory, paths)
 	if statErr != nil {
@@ -420,6 +463,8 @@ func dispatchCompatibilityPaths(ctx context.Context, paths []string, options lin
 //
 // Returns *periwinkle.Schema which contains the parsed schema on success.
 // Returns int which gives the command exit status.
+//
+//rocq:requires ctx != nil && stderr != nil claim=P-CLI-EXIT
 func loadSchema(ctx context.Context,
 	command string,
 	rootDirectory string,
@@ -454,7 +499,10 @@ func loadSchema(ctx context.Context,
 			return nil, exitInternal
 		}
 		fmt.Fprintln(stderr, err.Error())
-		return nil, exitFailure
+		if _, ok := errors.AsType[*periwinkle.ParseError](err); ok {
+			return nil, exitFailure
+		}
+		return nil, classifyReadError(err)
 	}
 	return parsed, exitSuccess
 }
@@ -470,6 +518,8 @@ func loadSchema(ctx context.Context,
 //
 // Returns *periwinkle.Schema which contains the validated schema on success.
 // Returns int which gives the command exit status.
+//
+//rocq:requires ctx != nil && stderr != nil claim=P-CLI-EXIT
 func loadAndVetSchema(ctx context.Context,
 	command string,
 	rootDirectory string,
@@ -487,6 +537,9 @@ func loadAndVetSchema(ctx context.Context,
 		return nil, exitInternal
 	}
 	if printDiagnostics(ctx, diagnostics, stderr) {
+		if ctx.Err() != nil {
+			return nil, exitInternal
+		}
 		return nil, exitFailure
 	}
 	return parsed, exitSuccess
@@ -506,6 +559,8 @@ func loadAndVetSchema(ctx context.Context,
 //
 // Returns []periwinkle.ParseOption which limits source bytes and configures import
 // loading.
+//
+//rocq:requires entryBytes >= 0 claim=P-CLI-EXIT
 func schemaParseOptionsWithImports(
 	rootDirectory string,
 	entryDirectory string,
@@ -513,7 +568,8 @@ func schemaParseOptionsWithImports(
 	entryBytes int64,
 	remaining *int64,
 ) []periwinkle.ParseOption {
-	options := schemaParseOptions(maxBytes)
+	options := make([]periwinkle.ParseOption, 0, schemaInputOptionCount)
+	options = append(options, schemaParseOptions(maxBytes)...)
 	importRoot := entryDirectory
 	if rootDirectory != "" {
 		importRoot = currentDirectory
@@ -525,8 +581,8 @@ func schemaParseOptionsWithImports(
 		maxFileBytes:  maxBytes,
 	}
 	options = append(options, periwinkle.WithImportLoader(loader))
-	if remaining != nil && *remaining > 0 {
-		totalCap := min(*remaining+entryBytes, int64(math.MaxInt))
+	if remaining != nil {
+		totalCap := entryBytes + min(*remaining, int64(math.MaxInt)-entryBytes)
 		options = append(options, periwinkle.WithMaxTotalSchemaBytes(int(totalCap)))
 	}
 	return options
@@ -553,12 +609,17 @@ func schemaParseOptions(maxBytes int64) []periwinkle.ParseOption {
 //
 //rocq:nopanic claim=P-FS-CONFINED,P-CLI-EXIT
 //rocq:ensures result == exitFailure || result == exitInternal claim=P-FS-CONFINED,P-CLI-EXIT
-func classifyReadError(err error) int {
+func classifyReadError(err error) (code int) {
+	defer func() {
+		if recover() != nil {
+			code = exitInternal
+		}
+	}()
 	switch {
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 		return exitInternal
 	case errors.Is(err, errInputTooLarge),
-		errors.Is(err, fs.ErrNotExist),
+		onlyFileError(err, fs.ErrNotExist),
 		errors.Is(err, fs.ErrPermission),
 		errors.Is(err, errNotRegularFile),
 		errors.Is(err, errNotDirectory),

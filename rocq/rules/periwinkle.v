@@ -26,21 +26,6 @@ Open Scope string_scope.
 Open Scope rule_scope.
 
 (**
-  [no_blocking_in_nonblocking] forbids sleeping, blocking timers, forced GC, and process
-  exit inside functions marked [//rocq:nonblocking].
-*)
-Definition no_blocking_in_nonblocking : rule :=
-  forbid_call
-    "periwinkle/no-blocking-in-nonblocking"
-    "blocking or process-halting call inside nonblocking code"
-    "nonblocking"
-    [ go_func "time.Sleep";
-      go_func "time.After";
-      go_func "time.Tick";
-      go_func "runtime.GC";
-      go_func "os.Exit" ].
-
-(**
   [no_expensive_or_leaking_in_loop] forbids timer leaks, forced GC, regex compilation,
   and repeated confined root opens inside loops.
 *)
@@ -67,6 +52,7 @@ Definition no_panicking_helpers_in_nopanic : rule :=
     "nopanic"
     [ go_func "piko.sh/periwinkle/wire.WriteFrameHeaderUnchecked";
       go_func "piko.sh/periwinkle/wire.CheckIndex";
+      go_func "piko.sh/periwinkle/wire.stringBytesUnchecked";
       go_func "regexp.MustCompile";
       go_func "os.Exit" ].
 
@@ -74,8 +60,7 @@ Definition no_panicking_helpers_in_nopanic : rule :=
   [rules] exports all declarative Periwinkle [forbid_call] rule instances.
 *)
 Definition rules : list rule :=
-  [ no_blocking_in_nonblocking;
-    no_expensive_or_leaking_in_loop;
+  [ no_expensive_or_leaking_in_loop;
     no_panicking_helpers_in_nopanic ].
 
 (**

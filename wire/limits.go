@@ -478,15 +478,16 @@ type dagArrays struct {
 //rocq:requires fallback != nil claim=P-WIRE-PHASE0
 //rocq:nopanic claim=P-WIRE-PHASE0
 //rocq:ensures limits == nil ==> result == fallback claim=P-WIRE-LIMITS-SHARE
+//rocq:ensures result == limits || result == fallback claim=P-WIRE-LIMITS-SHARE
 func ResolveVerifyLimits(limits, fallback *VerifyLimits) *VerifyLimits {
+	if limits != nil {
+		return resolveNonNilVerifyLimits(limits, fallback)
+	}
 	if fallback == nil {
 		fallback = new(VerifyLimits)
 	}
-	if limits == nil {
-		*fallback = standardVerifyLimits
-		return fallback
-	}
-	return resolveNonNilVerifyLimits(limits, fallback)
+	*fallback = standardVerifyLimits
+	return fallback
 }
 
 // DefaultVerifyLimits applies options to the standard verification settings.
@@ -902,18 +903,22 @@ func bitsetWords(bitCount uint32) int {
 // resolveNonNilVerifyLimits reuses normalised limits or stores a copy in fallback.
 //
 // Takes limits (*VerifyLimits) which supplies non-nil settings.
-// Takes fallback (*VerifyLimits) which supplies non-nil storage for a normalised copy.
+// Takes fallback (*VerifyLimits) which supplies optional storage for a normalised copy.
 //
-// Returns *VerifyLimits which points to limits if already normalised or fallback
-// otherwise.
+// Returns *VerifyLimits which points to limits if already normalised. Only a new
+// copy without supplied storage needs an allocation.
 //
 //go:noinline
 //rocq:allocates 0 claim=P-PERF-ZEROALLOC
 //rocq:requires limits != nil && fallback != nil claim=P-WIRE-PHASE0
 //rocq:nopanic claim=P-WIRE-PHASE0
+//rocq:ensures result == limits || result == fallback claim=P-WIRE-LIMITS-SHARE
 func resolveNonNilVerifyLimits(limits, fallback *VerifyLimits) *VerifyLimits {
 	if limits.isNormalised() {
 		return limits
+	}
+	if fallback == nil {
+		return new(limits.normalised())
 	}
 	*fallback = limits.normalised()
 	return fallback

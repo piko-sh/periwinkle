@@ -23,7 +23,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"slices"
 	"sync"
 
 	"piko.sh/periwinkle/internal/codegen"
@@ -79,6 +78,8 @@ type inspectConfig struct {
 // Takes salt ([]byte) which must match the bytes passed to wire.WithFingerprintSalt.
 //
 // Returns InspectOption which stores a copy of the salt if it fits.
+//
+//rocq:inline claim=P-PERF-INLINE
 func WithInspectSalt(salt []byte) InspectOption {
 	if len(salt) > MaxInspectSaltBytes {
 		return func(configuration *inspectConfig) {
@@ -104,6 +105,9 @@ type inspectRootEntry struct {
 
 	// jsonIndex is the index in jsonSchema.Records.
 	jsonIndex uint16
+
+	// recursive reports whether this root participates in a cyclic component.
+	recursive bool
 }
 
 // schemaInspectState lazily caches immutable runtime inspection descriptors for one
@@ -137,6 +141,8 @@ type schemaInspectState struct {
 // ensureBuilt builds the immutable runtime inspection tables for definition once.
 //
 // Takes definition (*schema.Schema) which supplies the resolved schema layout.
+//
+//rocq:requires self != nil && definition != nil claim=P-INSPECT-JSON
 func (c *schemaInspectState) ensureBuilt(definition *schema.Schema) {
 	c.once.Do(func() {
 		jsonSchema, recordIndices, err := codegen.BuildJSONSchema(definition, "")
@@ -154,6 +160,7 @@ func (c *schemaInspectState) ensureBuilt(definition *schema.Schema) {
 					sectionID: root.SectionID,
 					slot:      root.Slot,
 					jsonIndex: jsonIndex,
+					recursive: root.InCyclicSCC,
 				})
 			}
 		}
@@ -175,14 +182,18 @@ func (c *schemaInspectState) ensureBuilt(definition *schema.Schema) {
 //
 // Returns inspectRootEntry which holds the root's slot and JSON record index.
 // Returns bool which reports whether a declared root matched.
+//
+//rocq:requires self != nil claim=P-INSPECT-JSON
+//rocq:allocates 0 claim=P-PERF-ZEROALLOC
+//rocq:inline callers=openInspectFrame claim=P-PERF-INLINE
+//rocq:codegen boundschecks == 0 claim=P-PERF-ZEROALLOC
 func (c *schemaInspectState) findRoot(rootSectionID uint16) (inspectRootEntry, bool) {
-	index := slices.IndexFunc(c.roots, func(entry inspectRootEntry) bool {
-		return entry.sectionID == rootSectionID
-	})
-	if index < 0 {
-		return inspectRootEntry{sectionID: 0, slot: 0, jsonIndex: 0}, false
+	for _, entry := range c.roots {
+		if entry.sectionID == rootSectionID {
+			return entry, true
+		}
 	}
-	return c.roots[index], true
+	return inspectRootEntry{}, false
 }
 
 // inspectSlab holds verified slab slices and metadata for runtime JSON rendering.
@@ -209,6 +220,8 @@ type inspectSlab struct {
 // Returns SchemaIdentity which holds the expected header fields.
 // Returns error which is ErrNilSchema for a nil or uninitialised schema or wraps
 // ErrInspectSaltTooLong for a salt longer than MaxInspectSaltBytes.
+//
+//rocq:ensures len(salt) > MaxInspectSaltBytes ==> result.1 != nil claim=P-INSPECT-JSON
 func (s *Schema) Identity(salt []byte) (SchemaIdentity, error) {
 	if s == nil || s.definition == nil {
 		return SchemaIdentity{CompatibilityID: 0, Fingerprint: [FingerprintSize]byte{}}, ErrNilSchema
@@ -229,6 +242,8 @@ func (s *Schema) Identity(salt []byte) (SchemaIdentity, error) {
 //
 // Returns wire.JSONSchema which describes every record, struct, union and enum in s.
 // Returns error which is ErrNilSchema for a nil schema or reports an unresolved layout.
+//
+//rocq:ensures self == nil ==> result.1 != nil claim=P-INSPECT-JSON
 func (s *Schema) JSONSchema() (wire.JSONSchema, error) {
 	if s == nil || s.definition == nil {
 		return wire.JSONSchema{}, ErrNilSchema
@@ -263,6 +278,9 @@ func (s *Schema) JSONSchema() (wire.JSONSchema, error) {
 //
 // Returns []byte which holds the JSON envelope, or nil on error.
 // Returns error which reports a schema, salt, frame or JSON rendering failure.
+//
+//rocq:inline claim=P-PERF-INLINE
+//rocq:ensures result.1 != nil ==> len(result.0) == 0 claim=P-INSPECT-JSON
 func InspectJSON(parsedSchema *Schema, frame []byte, limits *wire.VerifyLimits, maxJSONBytes int, options ...InspectOption) ([]byte, error) {
 	return AppendInspectJSON(nil, parsedSchema, frame, limits, maxJSONBytes, options...)
 }
@@ -284,6 +302,10 @@ func InspectJSON(parsedSchema *Schema, frame []byte, limits *wire.VerifyLimits, 
 // Returns []byte which holds the prefix and JSON envelope, or nil on error.
 // Returns error which reports the same schema, salt, frame and limit failures as
 // InspectJSON.
+//
+//rocq:ensures result.1 != nil ==> len(result.0) == 0 claim=P-INSPECT-JSON
+//rocq:ensures result.1 == nil ==> len(result.0) >= len(destination) claim=P-INSPECT-JSON
+//rocq:ensures result.1 == nil && maxJSONBytes > 0 ==> len(result.0) - len(destination) <= maxJSONBytes claim=P-INSPECT-JSON
 func AppendInspectJSON(
 	destination []byte,
 	parsedSchema *Schema,
@@ -356,12 +378,20 @@ func AppendInspectJSON(
 // Returns error which wraps ErrInspectSaltTooLong when the salt exceeds MaxInspectSaltBytes.
 //
 //go:noinline
+//rocq:ensures result.1 != nil ==> len(result.0) == 0 claim=P-INSPECT-JSON
+//rocq:ensures len(result.0) <= MaxInspectSaltBytes claim=P-INSPECT-JSON
 func resolveInspectSalt(options []InspectOption) ([]byte, error) {
-	var configuration inspectConfig
+	var configuration *inspectConfig
 	for _, option := range options {
 		if option != nil {
-			option(&configuration)
+			if configuration == nil {
+				configuration = &inspectConfig{}
+			}
+			option(configuration)
 		}
+	}
+	if configuration == nil {
+		return nil, nil
 	}
 	if configuration.saltTooLong {
 		return nil, fmt.Errorf("%w: limit %d bytes", ErrInspectSaltTooLong, MaxInspectSaltBytes)
@@ -382,6 +412,9 @@ func resolveInspectSalt(options []InspectOption) ([]byte, error) {
 //
 // Returns []byte which contains destination followed by the envelope on success.
 // Returns error which reports JSON budget, depth or bounds failures.
+//
+//rocq:requires state != nil && jsonFrame != nil && header != nil claim=P-INSPECT-JSON
+//rocq:requires maxJSONBytes > 0 claim=P-INSPECT-JSON
 func appendInspectEnvelope(
 	destination []byte,
 	state *schemaInspectState,
@@ -413,6 +446,9 @@ func appendInspectEnvelope(
 // newSchemaInspectState allocates an empty lazy inspection cache for a Schema.
 //
 // Returns *schemaInspectState which initialises on first runtime JSON inspection.
+//
+//rocq:inline callers=AppendInspectJSON claim=P-PERF-INLINE
+//rocq:ensures result != nil claim=P-INSPECT-JSON
 func newSchemaInspectState() *schemaInspectState {
 	return &schemaInspectState{
 		err:          nil,
@@ -439,6 +475,8 @@ func newSchemaInspectState() *schemaInspectState {
 // Returns wire.Header which holds the verified header.
 // Returns inspectRootEntry which identifies the matched root record.
 // Returns error which reports header, identity, root or directory failures.
+//
+//rocq:requires definition != nil && state != nil && activeLimits != nil claim=P-INSPECT-JSON
 func openInspectFrame(
 	definition *schema.Schema,
 	state *schemaInspectState,
@@ -449,20 +487,23 @@ func openInspectFrame(
 ) (wire.Header, inspectRootEntry, error) {
 	var header wire.Header
 	if err := wire.OpenHeaderNormalisedAndVerifyChecksumInto(frame, activeLimits, &header); err != nil {
-		return wire.Header{}, inspectRootEntry{sectionID: 0, slot: 0, jsonIndex: 0}, err
+		return wire.Header{}, inspectRootEntry{}, err
 	}
 	if err := checkInspectSchemaIdentity(definition, &header, activeLimits, salt); err != nil {
-		return wire.Header{}, inspectRootEntry{sectionID: 0, slot: 0, jsonIndex: 0}, err
+		return wire.Header{}, inspectRootEntry{}, err
 	}
 	root, ok := state.findRoot(header.RootSectionID)
 	if !ok {
-		return wire.Header{}, inspectRootEntry{sectionID: 0, slot: 0, jsonIndex: 0}, wire.ErrInvalidDirectory
+		return wire.Header{}, inspectRootEntry{}, wire.ErrInvalidDirectory
 	}
 	if err := wire.VerifyDirectory(frame, header.SectionCount, activeLimits, state.sectionSpecs, sections, nil); err != nil {
-		return wire.Header{}, inspectRootEntry{sectionID: 0, slot: 0, jsonIndex: 0}, err
+		return wire.Header{}, inspectRootEntry{}, err
 	}
 	if int(root.slot) >= len(sections) || !sections[root.slot].Present || sections[root.slot].Count == 0 {
-		return wire.Header{}, inspectRootEntry{sectionID: 0, slot: 0, jsonIndex: 0}, wire.ErrInvalidDirectory
+		return wire.Header{}, inspectRootEntry{}, wire.ErrInvalidDirectory
+	}
+	if !root.recursive && sections[root.slot].Count != 1 {
+		return wire.Header{}, inspectRootEntry{}, wire.ErrNonCanonical
 	}
 	return header, root, nil
 }
@@ -478,6 +519,8 @@ func openInspectFrame(
 // Takes salt ([]byte) which selects the salted identity when non-empty.
 //
 // Returns error which is wire.ErrSchemaMismatch when a required field differs.
+//
+//rocq:requires definition != nil && header != nil && activeLimits != nil claim=P-INSPECT-JSON
 func checkInspectSchemaIdentity(definition *schema.Schema, header *wire.Header, activeLimits *wire.VerifyLimits, salt []byte) error {
 	expectedFingerprint, expectedCompatibility := schemaIdentity(definition, salt)
 	if header.SchemaCompatibilityID != expectedCompatibility {
@@ -497,6 +540,8 @@ func checkInspectSchemaIdentity(definition *schema.Schema, header *wire.Header, 
 //
 // Returns [FingerprintSize]byte which holds the expected fingerprint.
 // Returns uint64 which holds the expected compatibility ID.
+//
+//rocq:requires definition != nil claim=P-INSPECT-JSON
 func schemaIdentity(definition *schema.Schema, salt []byte) ([FingerprintSize]byte, uint64) {
 	if len(salt) == 0 {
 		return definition.Fingerprint, definition.CompatibilityID
@@ -514,6 +559,8 @@ func schemaIdentity(definition *schema.Schema, salt []byte) ([FingerprintSize]by
 // Takes destination (*wire.JSONFrame) which receives the verified slab slices.
 //
 // Returns error which reports string or blob slab verification failures.
+//
+//rocq:requires state != nil && activeLimits != nil && destination != nil claim=P-INSPECT-JSON
 func populateInspectJSONSlabs(
 	state *schemaInspectState,
 	frame []byte,
@@ -525,14 +572,14 @@ func populateInspectJSONSlabs(
 	if err != nil {
 		return err
 	}
-	destination.StringOffsets = stringSlab.offsets
-	destination.StringData = stringSlab.data
-	destination.StringCount = stringSlab.count
-	destination.StringOffsets16 = stringSlab.offsets16
 	blobSlab, err := verifyInspectSlab(state.blobSlot, frame, sections, activeLimits, false)
 	if err != nil {
 		return err
 	}
+	destination.StringOffsets = stringSlab.offsets
+	destination.StringData = stringSlab.data
+	destination.StringCount = stringSlab.count
+	destination.StringOffsets16 = stringSlab.offsets16
 	destination.BlobOffsets = blobSlab.offsets
 	destination.BlobData = blobSlab.data
 	destination.BlobCount = blobSlab.count
@@ -550,6 +597,9 @@ func populateInspectJSONSlabs(
 //
 // Returns inspectSlab which holds the verified slab slices and entry metadata.
 // Returns error which reports slab verification failure.
+//
+//rocq:requires activeLimits != nil claim=P-INSPECT-JSON
+//rocq:ensures slot < 0 || slot >= len(sections) ==> result.1 == nil claim=P-INSPECT-JSON
 func verifyInspectSlab(
 	slot int,
 	frame []byte,
@@ -564,7 +614,11 @@ func verifyInspectSlab(
 	if !meta.Present {
 		return inspectSlab{offsets: nil, data: nil, count: 0, offsets16: false}, nil
 	}
-	raw := frame[uint64(meta.Offset) : uint64(meta.Offset)+uint64(meta.ByteLength)]
+	end := uint64(meta.Offset) + uint64(meta.ByteLength)
+	if end > uint64(len(frame)) {
+		return inspectSlab{}, wire.ErrBoundsViolation
+	}
+	raw := frame[meta.Offset:end]
 	var err error
 	if isString {
 		err = wire.VerifyStringSlab(raw, meta.Count, meta.Flags, activeLimits)
@@ -590,6 +644,12 @@ func verifyInspectSlab(
 // Takes offsets16 (bool) which selects 2-byte offsets instead of 4-byte offsets.
 //
 // Returns uint64 which gives the byte length of the (count + 1) offsets.
+//
+//rocq:inline callers=verifyInspectSlab claim=P-PERF-INLINE
+//rocq:allocates 0 claim=P-PERF-ZEROALLOC
+//rocq:nopanic claim=P-INSPECT-JSON
+//rocq:ensures offsets16 ==> result == (uint64(count) + 1) * 2 claim=P-INSPECT-JSON
+//rocq:ensures !offsets16 ==> result == (uint64(count) + 1) * 4 claim=P-INSPECT-JSON
 func slabOffsetsByteLength(count uint32, offsets16 bool) uint64 {
 	const (
 		width16 uint64 = 2

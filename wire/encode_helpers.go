@@ -137,21 +137,21 @@ func (g *DAGEncodeGraph) ReleaseOversized(maxCap int, released *bool) {
 // Takes need (uint64) which counts the frame bytes to append.
 //
 // Returns []byte which holds the prefix and zeroed frame space on success.
-// Returns error which is ErrLimitExceeded when start or need exceeds int bounds.
+// Returns error which is ErrLimitExceeded for an invalid prefix, an oversized v1 frame
+// or an int overflow.
 //
 //go:noinline
+//rocq:generator uint64 generateFrameGrowth
 //rocq:borrows dst claim=P-CODEGEN-DET
 //rocq:ensures start < 0 || start > len(dst) ==> result.1 != nil claim=P-CODEGEN-DET
+//rocq:ensures need > MaxWireBytesV1 ==> result.0 == nil && result.1 != nil claim=P-CODEGEN-DET
+//rocq:ensures result.1 != nil ==> result.0 == nil claim=P-CODEGEN-DET
 //rocq:ensures result.1 == nil ==> uint64(len(result.0)) == uint64(start) + need claim=P-CODEGEN-DET
 func GrowFrameOutput(dst []byte, start int, need uint64) ([]byte, error) {
-	if start < 0 || start > len(dst) {
+	total, ok := frameGrowthSize(len(dst), start, need)
+	if !ok {
 		return nil, ErrLimitExceeded
 	}
-	maxAdd := uint64(math.MaxInt) - uint64(start)
-	if need > maxAdd {
-		return nil, ErrLimitExceeded
-	}
-	total := start + int(min(need, math.MaxInt))
 	capacity := total
 	if cap(dst) <= math.MaxInt/2 && cap(dst)*2 > capacity {
 		capacity = cap(dst) * 2
@@ -159,6 +159,30 @@ func GrowFrameOutput(dst []byte, start int, need uint64) ([]byte, error) {
 	grown := make([]byte, total, capacity)
 	copy(grown, dst[:start])
 	return grown, nil
+}
+
+// frameGrowthSize returns the output length after a frame is added at start.
+//
+// The wire limit applies to the frame alone and not to the prefix before it.
+//
+// Takes length (int) which counts the bytes already in the output.
+// Takes start (int) which gives the position of the frame, at most length.
+// Takes need (uint64) which counts the frame bytes to append.
+//
+// Returns int which is start plus need, or zero if the frame does not fit.
+// Returns bool which reports whether the frame meets the wire limit and fits in an int.
+//
+//rocq:allocates 0 claim=P-PERF-ZEROALLOC
+//rocq:inline callers=GrowFrameOutput claim=P-PERF-INLINE
+//rocq:nopanic claim=P-CODEGEN-DET
+//rocq:ensures result.1 ==> start >= 0 && start <= length && need <= MaxWireBytesV1 claim=P-CODEGEN-DET
+//rocq:ensures result.1 ==> uint64(result.0) == uint64(start)+need && result.0 >= start claim=P-CODEGEN-DET
+//rocq:ensures !result.1 ==> result.0 == 0 claim=P-CODEGEN-DET
+func frameGrowthSize(length, start int, need uint64) (int, bool) {
+	if start < 0 || start > length || need > MaxWireBytesV1 || need > uint64(math.MaxInt)-uint64(start) {
+		return 0, false
+	}
+	return start + int(min(need, math.MaxInt)), true
 }
 
 // SaltedHeaderIDs computes the salted schema fingerprint and compatibility ID.

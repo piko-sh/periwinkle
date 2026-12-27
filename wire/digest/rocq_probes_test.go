@@ -24,6 +24,7 @@ import (
 	"errors"
 	"math"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -419,7 +420,7 @@ func probeEquivPWKD1(
 	return output, nil
 }
 
-//rocq:equiv extern:pwkd1#tree compare=err-class claim=P-DIGEST-VECTORS
+//rocq:equiv extern:pwkd1#tree compare=err-class claim=P-DIGEST-VECTORS,P-DIGEST-ENCODE
 func probeEquivPWKD1Tree(
 	domain []byte,
 	ops []byte,
@@ -557,6 +558,111 @@ func probeEquivPWKD1Tree(
 	return output, nil
 }
 
+func buildProbeDynamicValue(
+	kindPick uint8,
+	flag bool,
+	signedValue int64,
+	unsignedValue uint64,
+	floatBits uint64,
+	offsetRaw int32,
+	text string,
+	payload []byte,
+) wire.Value {
+	switch kindPick % 10 {
+	case 0:
+		return wire.NullValue()
+	case 1:
+		return wire.BoolValue(flag)
+	case 2:
+		return wire.IntValue(signedValue)
+	case 3:
+		return wire.UintValue(unsignedValue)
+	case 4:
+		return wire.FloatValue(math.Float64frombits(floatBits))
+	case 5:
+		return wire.StringValue(text)
+	case 6:
+		return wire.BytesValue(payload)
+	case 7:
+		offset := offsetRaw % (wire.MaxValueTimeOffset + 1)
+		return wire.TimeValue(time.Unix(0, signedValue).In(time.FixedZone("", int(offset))))
+	case 8:
+		return wire.ListValue(
+			wire.NullValue(),
+			wire.BoolValue(flag),
+			wire.IntValue(signedValue),
+			wire.UintValue(unsignedValue),
+			wire.StringValue(text),
+		)
+	default:
+		entries := map[string]wire.Value{
+			"a": wire.NullValue(),
+			"b": wire.IntValue(signedValue),
+			"c": wire.BytesValue(payload),
+		}
+		if text != "" {
+			entries[text] = wire.BoolValue(flag)
+		}
+		return wire.MapValue(entries)
+	}
+}
+
+func probeWriteValueOwned(
+	kindPick uint8,
+	flag bool,
+	signedValue int64,
+	unsignedValue uint64,
+	floatBits uint64,
+	offsetRaw int32,
+	text string,
+	payload []byte,
+	depthLimit uint8,
+) ([]byte, error) {
+	value := buildProbeDynamicValue(kindPick, flag, signedValue, unsignedValue, floatBits, offsetRaw, text, payload)
+	maxDepth := uint32(depthLimit%4) + 1
+	d := AcquireDigesterFor([]byte("pwkd1.value"), maxDepth)
+	defer ReleaseDigester(d)
+	WriteValue(d, value, 1)
+	sum, err := d.Sum()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]byte, len(sum))
+	copy(out, sum[:])
+	return out, nil
+}
+
+//rocq:equiv probeWriteValueOwned compare=err-class claim=P-DIGEST-PATHS
+func probeWriteValueView(
+	kindPick uint8,
+	flag bool,
+	signedValue int64,
+	unsignedValue uint64,
+	floatBits uint64,
+	offsetRaw int32,
+	text string,
+	payload []byte,
+	depthLimit uint8,
+) ([]byte, error) {
+	value := buildProbeDynamicValue(kindPick, flag, signedValue, unsignedValue, floatBits, offsetRaw, text, payload)
+	maxDepth := uint32(depthLimit%4) + 1
+	table, ref, err := buildDigestTestValue(value)
+	if err != nil {
+		return nil, err
+	}
+	view := wire.NewValueView(&table, ref)
+	d := AcquireDigesterFor([]byte("pwkd1.value"), maxDepth)
+	defer ReleaseDigester(d)
+	WriteValueView(d, view, 1)
+	sum, err := d.Sum()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]byte, len(sum))
+	copy(out, sum[:])
+	return out, nil
+}
+
 func TestRocqProbes(t *testing.T) {
 	t.Parallel()
 
@@ -618,4 +724,17 @@ func TestRocqProbes(t *testing.T) {
 	require.ErrorIs(t, err, ErrDepth)
 	_, err = probeEquivPWKD1Tree([]byte("dom"), nil, 0, 0, 0, 0, "ok", nil, 0, 5)
 	require.ErrorIs(t, err, ErrDuplicateKey)
+
+	for kindPick := range uint8(10) {
+		for depthLimit := range uint8(3) {
+			ownedSum, ownedErr := probeWriteValueOwned(kindPick, true, -17, 99, math.Float64bits(math.Copysign(0, -1)), 3600, "k", []byte{1, 2}, depthLimit)
+			viewSum, viewErr := probeWriteValueView(kindPick, true, -17, 99, math.Float64bits(math.Copysign(0, -1)), 3600, "k", []byte{1, 2}, depthLimit)
+			if ownedErr != nil {
+				require.Error(t, viewErr)
+			} else {
+				require.NoError(t, viewErr)
+				require.Equal(t, ownedSum, viewSum, "kind=%d depth=%d", kindPick, depthLimit)
+			}
+		}
+	}
 }

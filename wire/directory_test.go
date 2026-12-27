@@ -552,3 +552,22 @@ func BenchmarkVerifyDirectory(b *testing.B) {
 		benchmarkCondition = VerifyDirectory(frame, uint16(len(descriptors)), &limits, specs, sections, nil) == nil
 	}
 }
+
+func TestRecordTableStrideLimitPrecedesEpochMismatch(t *testing.T) {
+	t.Parallel()
+	limits := DefaultVerifyLimits(WithMaxRecordStride(16))
+	var total uint64
+	check := directoryCheck{
+		limits:       &limits,
+		totalRecords: &total,
+		directoryEntry: directoryEntry{
+			kind:         SectionKindRecordTable,
+			id:           2,
+			recordStride: 24,
+			recordCount:  1,
+			byteLength:   24,
+		},
+	}
+	spec := SectionSpec{ID: 2, Kind: SectionKindRecordTable, Stride: 32, Strides: []uint32{16, 32}}
+	require.ErrorIs(t, check.recordTable(&spec), ErrLimitExceeded)
+}

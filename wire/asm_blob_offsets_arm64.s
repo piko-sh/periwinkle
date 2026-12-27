@@ -25,6 +25,7 @@
 // blobOffsetsNEON checks offset order and entry lengths in eight lanes.
 //
 //rocq:abi go
+//rocq:premise offsets_no_wrap offsets_base + offsets_len >= offsets_base
 //rocq:preserves R28 R29
 //rocq:writes none
 //rocq:terminates
@@ -63,6 +64,7 @@ invalid:
 // blobOffsets16NEON checks 16-bit offset order and entry lengths in sixteen lanes.
 //
 //rocq:abi go
+//rocq:premise offsets_no_wrap offsets_base + offsets_len >= offsets_base
 //rocq:preserves R28 R29
 //rocq:writes none
 //rocq:terminates

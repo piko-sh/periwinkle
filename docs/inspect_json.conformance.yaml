@@ -1,0 +1,76 @@
+schema: rh.conformance/1
+policy: INSPECTJSON
+title: Runtime JSON inspection salt, slice limit, and root multiplicity rules
+
+sources:
+  inspect:
+    title: "AppendInspectJSON and WithInspectSalt doc comments"
+    code: inspect_json.go
+
+flows:
+  inspectCheck:
+    enter: a scenario selecting salt length, slice limit violation, or multi-record non-recursive root
+    leave: whether AppendInspectJSON accepted the frame and the sentinel error class
+    takes:
+      scenario: text
+    gives:
+      accepted: bool
+      errClass: text
+
+inputs:
+  validBasic: {scenario: "valid"}
+  saltTooLong: {scenario: "salt-too-long"}
+  sliceOverLimit: {scenario: "slice-over-limit"}
+  multiRecordRoot: {scenario: "multi-record-root"}
+
+rules:
+  - id: salt-length-limit
+    level: must
+    flow: inspectCheck
+    from: {source: inspect}
+    quote: "A salt longer than MaxInspectSaltBytes makes inspection fail with ErrInspectSaltTooLong."
+    reading: Supplying a salt longer than MaxInspectSaltBytes fails AppendInspectJSON with ErrInspectSaltTooLong.
+    when: scenario == "salt-too-long"
+    then:
+      - accepted == false
+      - errClass == "ErrInspectSaltTooLong"
+    always: [saltTooLong]
+    controls:
+      - {input: validBasic, gives: {accepted: true, errClass: ""}}
+    must-refuse:
+      - {input: saltTooLong, gives: {accepted: true, errClass: "ErrInspectSaltTooLong"}}
+      - {input: saltTooLong, gives: {accepted: false, errClass: "ErrSchemaMismatch"}}
+
+  - id: slice-limit-enforced
+    level: must
+    flow: inspectCheck
+    from: {source: inspect}
+    quote: "An empty salt selects the unsalted identity."
+    reading: AppendInspectJSON enforces MaxSliceLength on slice headers and rejects oversized slices with ErrLimitExceeded.
+    when: scenario == "slice-over-limit"
+    then:
+      - accepted == false
+      - errClass == "ErrLimitExceeded"
+    always: [sliceOverLimit]
+    controls:
+      - {input: validBasic, gives: {accepted: true, errClass: ""}}
+    must-refuse:
+      - {input: sliceOverLimit, gives: {accepted: true, errClass: "ErrLimitExceeded"}}
+      - {input: sliceOverLimit, gives: {accepted: false, errClass: ""}}
+
+  - id: non-recursive-root-single
+    level: must
+    flow: inspectCheck
+    from: {source: inspect}
+    quote: "An empty salt selects the unsalted identity."
+    reading: AppendInspectJSON rejects a non-recursive root table whose record count is not 1 with ErrNonCanonical.
+    when: scenario == "multi-record-root"
+    then:
+      - accepted == false
+      - errClass == "ErrNonCanonical"
+    always: [multiRecordRoot]
+    controls:
+      - {input: validBasic, gives: {accepted: true, errClass: ""}}
+    must-refuse:
+      - {input: multiRecordRoot, gives: {accepted: true, errClass: "ErrNonCanonical"}}
+      - {input: multiRecordRoot, gives: {accepted: false, errClass: ""}}

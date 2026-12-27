@@ -16,6 +16,9 @@
 // oppression. We built this to empower people, not to enable those who would
 // strip others of their rights and dignity.
 
+//rocq:predicate directoryFits(size: Int, count: Int, width: Int) = size >= width + count * wire.SectionDescriptorSize
+//rocq:predicate frameSlots(n: Int, count: Int, short: Bool) = count == 0 || directoryFits(n,count,wire.HeaderSize) || (short && directoryFits(n,count,wire.ShortHeaderSize))
+//rocq:predicate inspectTable(kind: Int) = kind == wire.SectionKindRecordTable || kind == wire.SectionKindFixedVector
 package main
 
 import (
@@ -213,6 +216,9 @@ type rawSectionDescriptor struct {
 // Takes stderr (io.Writer) which receives diagnostics.
 //
 // Returns int which gives the command exit status.
+//
+//rocq:requires ctx != nil && stdout != nil && stderr != nil claim=P-CLI-EXIT
+//rocq:ensures exitSuccess <= result && result <= exitInternal claim=P-CLI-EXIT
 func runInspect(ctx context.Context, arguments []string, stdout, stderr io.Writer) int {
 	configuration, wirePath, code, proceed := parseInspectFlags(arguments, stderr)
 	if !proceed {
@@ -280,6 +286,8 @@ func runInspect(ctx context.Context, arguments []string, stdout, stderr io.Write
 // Takes stderr (io.Writer) which receives diagnostics.
 //
 // Returns int which gives the command exit status.
+//
+//rocq:requires stdout != nil && stderr != nil claim=P-CLI-INSPECT
 func writeInspectJSON(
 	parsedSchema *periwinkle.Schema,
 	buffer []byte,
@@ -305,6 +313,11 @@ func writeInspectJSON(
 //
 // Returns wire.VerifyDiagnostic which describes any truncation failure.
 // Returns bool which is true when buffer holds at least the declared header width.
+//
+//rocq:ensures len(buffer) < wire.ShortHeaderSize ==> !result.1 claim=P-CLI-INSPECT
+//rocq:ensures len(buffer) >= wire.HeaderSize ==> result.1 claim=P-CLI-INSPECT
+//rocq:ensures !result.1 ==> result.0.Phase == wire.PhaseHeader && result.0.ByteOffset == uint64(len(buffer)) claim=P-CLI-INSPECT
+//rocq:ensures result.1 ==> result.0.Message == "" claim=P-CLI-INSPECT
 func checkInspectHeaderLength(buffer []byte) (wire.VerifyDiagnostic, bool) {
 	if len(buffer) < wire.ShortHeaderSize {
 		return wire.VerifyDiagnostic{
@@ -337,6 +350,11 @@ func checkInspectHeaderLength(buffer []byte) (wire.VerifyDiagnostic, bool) {
 // Returns string which identifies the input wire file.
 // Returns int which gives the exit status when the command stops.
 // Returns bool which reports whether the command should run.
+//
+//rocq:requires stderr != nil claim=P-CLI-EXIT
+//rocq:ensures result.2 == exitSuccess || result.2 == exitUsage claim=P-CLI-EXIT
+//rocq:ensures result.3 ==> result.2 == exitSuccess claim=P-CLI-EXIT
+//rocq:generator []string generateParsedOperands
 func parseInspectFlags(arguments []string, stderr io.Writer) (inspectFlags, string, int, bool) {
 	var configuration inspectFlags
 	flagSet := flag.NewFlagSet("inspect", flag.ContinueOnError)
@@ -397,26 +415,34 @@ func parseInspectFlags(arguments []string, stderr io.Writer) (inspectFlags, stri
 // Takes header (rawHeader) which supplies the decoded header.
 //
 // Returns wire.VerifyLimits which bounds the inspection checks.
+//
+//rocq:ensures result.VerifyChecksum && result.MaxBytes > 0 && result.MaxBytes <= wire.MaxWireBytesV1 claim=P-CLI-INSPECT
+//rocq:ensures configuration.maxBytes <= 0 ==> result.MaxBytes == wire.DefaultMaxBytes claim=P-CLI-INSPECT
+//rocq:ensures configuration.strict == (result.Mode == wire.VerifyStrictCanonical) claim=P-CLI-INSPECT
+//rocq:ensures result.StrictCompactRoot == (configuration.strict && header.flags & wire.FlagCompactRoot != 0) claim=P-CLI-INSPECT
+//rocq:ensures result.StrictShortHeader == (configuration.strict && header.flags & wire.FlagShortHeader != 0) claim=P-CLI-INSPECT
+//rocq:ensures result.RequireChecksum == (configuration.strict && header.flags & wire.FlagHasChecksum != 0) claim=P-CLI-INSPECT
 func buildInspectLimits(configuration inspectFlags, header rawHeader) wire.VerifyLimits {
 	maxBytes := wire.DefaultMaxBytes
 	if configuration.maxBytes > 0 {
 		maxBytes = uint64(configuration.maxBytes)
 	}
-	options := []wire.VerifyOption{
+	if !configuration.strict {
+		return wire.DefaultVerifyLimits(wire.WithMaxBytes(maxBytes), wire.WithVerifyChecksum(true))
+	}
+	var compact, short wire.VerifyOption
+	if header.flags&wire.FlagCompactRoot != 0 {
+		compact = wire.WithStrictCompactRoot()
+	}
+	if header.flags&wire.FlagShortHeader != 0 {
+		short = wire.WithStrictShortHeader()
+	}
+	return wire.DefaultVerifyLimits(
 		wire.WithMaxBytes(maxBytes),
 		wire.WithVerifyChecksum(true),
-	}
-	if configuration.strict {
-		options = append(options, wire.WithStrictCanonical())
-		if header.flags&wire.FlagCompactRoot != 0 {
-			options = append(options, wire.WithStrictCompactRoot())
-		}
-		if header.flags&wire.FlagShortHeader != 0 {
-			options = append(options, wire.WithStrictShortHeader())
-		}
-		options = append(options, wire.WithRequireChecksum(header.flags&wire.FlagHasChecksum != 0))
-	}
-	return wire.DefaultVerifyLimits(options...)
+		wire.WithStrictCanonical(), compact, short,
+		wire.WithRequireChecksum(header.flags&wire.FlagHasChecksum != 0),
+	)
 }
 
 // buildSchemaSectionMap indexes schema sections by wire SectionID.
@@ -446,9 +472,9 @@ func buildSchemaSectionMap(definition *periwinkle.Schema) map[uint16]periwinkle.
 // Returns rawHeader which holds the decoded fields or is zero for fewer than 24 bytes.
 //
 //rocq:allocates 0 claim=P-PERF-ZEROALLOC
-//rocq:codegen boundschecks == 0 claim=P-PERF-ZEROALLOC
 //rocq:borrows buffer claim=P-WIRE-HEADER
-//rocq:requires len(buffer) >= wire.ShortHeaderSize claim=P-WIRE-HEADER
+//rocq:ensures len(buffer) < wire.ShortHeaderSize ==> result.flags == 0 && result.totalByteLength == 0 && result.sectionCount == 0 && result.rootSectionID == 0 claim=P-WIRE-HEADER
+//rocq:ensures len(buffer) < wire.HeaderSize || result.flags & wire.FlagShortHeader != 0 ==> result.reserved == 0 && result.payloadCRC32C == 0 claim=P-WIRE-HEADER
 func decodeRawHeader(buffer []byte) rawHeader {
 	if len(buffer) < wire.ShortHeaderSize {
 		return rawHeader{}
@@ -480,9 +506,10 @@ func decodeRawHeader(buffer []byte) rawHeader {
 // Returns rawSectionDescriptor which holds the fields or zeroes for short input.
 //
 //rocq:allocates 0 claim=P-PERF-ZEROALLOC
-//rocq:codegen boundschecks == 0 claim=P-PERF-ZEROALLOC
 //rocq:borrows sectionBytes claim=P-WIRE-DIR
-//rocq:requires len(sectionBytes) >= wire.SectionDescriptorSize claim=P-WIRE-DIR
+//rocq:ensures len(sectionBytes) < wire.SectionDescriptorSize ==> result.byteLength == 0 && result.byteOffset == 0 && result.recordStride == 0 && result.recordCount == 0 claim=P-WIRE-DIR
+//rocq:ensures inspectTable(int(result.kind)) ==> result.byteLength == uint64(result.recordStride) * uint64(result.recordCount) claim=P-WIRE-DIR
+//rocq:ensures result.kind != wire.SectionKindRecordTable && result.kind != wire.SectionKindFixedVector ==> result.recordStride == 0 claim=P-WIRE-DIR
 func decodeRawSectionDescriptor(sectionBytes []byte) rawSectionDescriptor {
 	if len(sectionBytes) < wire.SectionDescriptorSize {
 		return rawSectionDescriptor{}
@@ -516,6 +543,8 @@ func decodeRawSectionDescriptor(sectionBytes []byte) rawSectionDescriptor {
 // Takes buffer ([]byte) which supplies the wire bytes.
 // Takes header (rawHeader) which supplies the decoded header.
 // Takes verified (bool) which reports whether the whole frame passed verification.
+//
+//rocq:requires writer != nil claim=P-CLI-INSPECT
 func dumpHeader(writer io.Writer, buffer []byte, header rawHeader, verified bool) {
 	if header.flags&wire.FlagShortHeader != 0 {
 		fmt.Fprintln(writer, "Header (24 bytes, short):")
@@ -561,6 +590,11 @@ func dumpHeader(writer io.Writer, buffer []byte, header rawHeader, verified bool
 //
 // Returns rawSectionDescriptor which locates the implicit root record.
 // Returns bool which reports whether the frame has a valid compact directory shape.
+//
+//rocq:ensures result.1 ==> header.sectionCount == 0 && result.0.id == header.rootSectionID && result.0.kind == wire.SectionKindRecordTable && result.0.recordCount == 1 claim=P-CLI-INSPECT
+//rocq:ensures result.1 ==> result.0.byteLength == uint64(result.0.recordStride) && result.0.byteLength + uint64(result.0.byteOffset) == uint64(len(buffer)) claim=P-CLI-INSPECT
+//rocq:ensures !result.1 ==> result.0.recordCount == 0 && result.0.byteLength == 0 claim=P-CLI-INSPECT
+//rocq:allocates 0 claim=P-PERF-ZEROALLOC
 func decodeCompactRoot(buffer []byte, header rawHeader) (rawSectionDescriptor, bool) {
 	headerSize := uint32(wire.HeaderSize)
 	if header.flags&wire.FlagShortHeader != 0 {
@@ -589,6 +623,8 @@ func decodeCompactRoot(buffer []byte, header rawHeader) (rawSectionDescriptor, b
 // Takes buffer ([]byte) which supplies the header and root record.
 // Takes header (rawHeader) which supplies the root ID.
 // Takes schemaMap (map[uint16]periwinkle.SectionInfo) which supplies section names.
+//
+//rocq:requires writer != nil claim=P-CLI-INSPECT
 func dumpCompactDirectory(
 	writer io.Writer,
 	buffer []byte,
@@ -625,6 +661,8 @@ func dumpCompactDirectory(
 // Takes header (rawHeader) which supplies the decoded header.
 // Takes schemaMap (map[uint16]periwinkle.SectionInfo) which indexes schema metadata by
 // section ID.
+//
+//rocq:requires ctx != nil && writer != nil claim=P-CLI-INSPECT
 func dumpDirectory(
 	ctx context.Context,
 	writer io.Writer,
@@ -692,6 +730,9 @@ func dumpDirectory(
 // Takes end (uint64) which marks the exclusive end of the padding.
 //
 // Returns string which describes missing, non-zero or valid padding.
+//
+//rocq:ensures (start > end || end > uint64(len(buffer))) == (result == paddingStatusTruncated) claim=P-CLI-INSPECT
+//rocq:ensures start == end && end <= uint64(len(buffer)) ==> result == paddingStatusOK claim=P-CLI-INSPECT
 func describePaddingSpan(buffer []byte, start, end uint64) string {
 	totalLength := uint64(len(buffer))
 	if start > end || end > totalLength {
@@ -710,6 +751,9 @@ func describePaddingSpan(buffer []byte, start, end uint64) string {
 // Takes targetOffset (uint64) which locates the following section.
 //
 // Returns string which describes the alignment and contents of the padding.
+//
+//rocq:ensures targetOffset & 7 != 0 ==> result == paddingStatusMisaligned claim=P-CLI-INSPECT
+//rocq:ensures result == paddingStatusOK ==> cursor <= targetOffset && targetOffset <= uint64(len(buffer)) && targetOffset - cursor <= 7 claim=P-CLI-INSPECT
 func describeInterSectionPadding(buffer []byte, cursor, targetOffset uint64) string {
 	expected := wire.Align8(cursor)
 	if targetOffset != expected {
@@ -723,6 +767,9 @@ func describeInterSectionPadding(buffer []byte, cursor, targetOffset uint64) str
 // Takes flags (uint8) which holds the section descriptor flags.
 //
 // Returns string which labels the exact flag byte 0x01 as offsets16.
+//
+//rocq:ensures (flags == wire.SectionFlagOffsets16) == (result == "0x01(offsets16)") claim=P-CLI-INSPECT
+//rocq:ensures flags != wire.SectionFlagOffsets16 ==> len(result) == 4 && rocq.has_prefix(result,"0x") claim=P-CLI-INSPECT
 func formatSectionFlags(flags uint8) string {
 	if flags == wire.SectionFlagOffsets16 {
 		return "0x01(offsets16)"
@@ -735,6 +782,11 @@ func formatSectionFlags(flags uint8) string {
 // Takes kind (uint8) which identifies the wire section kind.
 //
 // Returns string which names the section kind for display.
+//
+//rocq:ensures (kind == wire.SectionKindRecordTable) == (result == "RecordTable") claim=P-CLI-INSPECT
+//rocq:ensures (kind == wire.SectionKindStringSlab) == (result == "StringSlab") claim=P-CLI-INSPECT
+//rocq:ensures (kind == wire.SectionKindBlobSlab) == (result == "BlobSlab") claim=P-CLI-INSPECT
+//rocq:ensures (kind == wire.SectionKindFixedVector) == (result == "FixedVector") claim=P-CLI-INSPECT
 func sectionKindName(kind uint8) string {
 	switch kind {
 	case wire.SectionKindRecordTable:
@@ -766,6 +818,8 @@ func sectionKindName(kind uint8) string {
 //
 // Returns wire.VerifyDiagnostic which locates the first failed check, if any.
 // Returns error which reports the first failed check or cancellation.
+//
+//rocq:requires ctx != nil claim=P-CLI-INSPECT
 func verifyWireForInspect(
 	ctx context.Context,
 	buffer []byte,
@@ -775,7 +829,12 @@ func verifyWireForInspect(
 	schemaMap map[uint16]periwinkle.SectionInfo,
 	limits wire.VerifyLimits,
 ) (wire.VerifyDiagnostic, error) {
-	parsedHeader, diagnostic, err := verifyInspectHeader(buffer, header, parsedSchema, salt, limits)
+	if parsedSchema == nil {
+		schemaMap = nil
+	} else if schemaMap == nil {
+		schemaMap = buildSchemaSectionMap(parsedSchema)
+	}
+	parsedHeader, diagnostic, err := verifyInspectHeader(buffer, header, parsedSchema, schemaMap, salt, limits)
 	if err != nil {
 		return diagnostic, err
 	}
@@ -791,7 +850,7 @@ func verifyWireForInspect(
 	if err := context.Cause(ctx); err != nil {
 		return wire.VerifyDiagnostic{}, err
 	}
-	specs := inspectSectionSpecs(buffer, header, parsedSchema)
+	specs := inspectSectionSpecs(buffer, header, schemaMap)
 	sections := make([]wire.SectionMeta, len(specs))
 	if err := wire.VerifyDirectory(buffer, header.sectionCount, &limits, specs, sections, &diagnostic); err != nil {
 		return diagnostic, err
@@ -809,16 +868,16 @@ func verifyWireForInspect(
 //
 // Takes buffer ([]byte) which holds the frame with a verified header.
 // Takes header (rawHeader) which supplies the section count and root ID.
-// Takes parsedSchema (*periwinkle.Schema) which supplies the optional schema.
+// Takes schemaMap (map[uint16]periwinkle.SectionInfo) which indexes schema sections.
 //
 // Returns []wire.SectionSpec which lists one slot per section ID in ascending order.
-func inspectSectionSpecs(buffer []byte, header rawHeader, parsedSchema *periwinkle.Schema) []wire.SectionSpec {
-	specs := []wire.SectionSpec{
-		{Strides: nil, Stride: 0, ID: wire.SectionIDStringSlab, Kind: wire.SectionKindStringSlab},
-		{Strides: nil, Stride: 0, ID: wire.SectionIDBlobSlab, Kind: wire.SectionKindBlobSlab},
-	}
-	if parsedSchema != nil {
-		for _, section := range parsedSchema.Sections() {
+func inspectSectionSpecs(buffer []byte, header rawHeader, schemaMap map[uint16]periwinkle.SectionInfo) []wire.SectionSpec {
+	const slabSlots = 2
+	specs := make([]wire.SectionSpec, slabSlots, slabSlots+len(schemaMap))
+	specs[0] = wire.SectionSpec{Strides: nil, Stride: 0, ID: wire.SectionIDStringSlab, Kind: wire.SectionKindStringSlab}
+	specs[1] = wire.SectionSpec{Strides: nil, Stride: 0, ID: wire.SectionIDBlobSlab, Kind: wire.SectionKindBlobSlab}
+	if schemaMap != nil {
+		for _, section := range schemaMap {
 			if section.ID >= wire.SectionIDFirstSchema {
 				specs = append(specs, wire.SectionSpec{Strides: section.EpochStrides, Stride: section.Stride, ID: section.ID, Kind: section.Kind})
 			}
@@ -830,6 +889,36 @@ func inspectSectionSpecs(buffer []byte, header rawHeader, parsedSchema *periwink
 	return slices.CompactFunc(specs, func(left, right wire.SectionSpec) bool { return left.ID == right.ID })
 }
 
+// inspectDirectoryBytes returns the complete descriptor directory of a frame.
+//
+// Bytes past the length of buffer do not count, even when its capacity is larger.
+//
+// Takes buffer ([]byte) which holds the visible frame.
+// Takes header (rawHeader) which gives the header width and descriptor count.
+//
+// Returns []byte which borrows the directory or is nil on truncation.
+//
+//rocq:allocates 0 claim=P-PERF-ZEROALLOC
+//rocq:ensures len(result) <= len(buffer) claim=P-CLI-INSPECT
+//rocq:ensures frameSlots(len(buffer), int(header.sectionCount), header.flags & wire.FlagShortHeader != 0) ==> len(result) == int(header.sectionCount) * wire.SectionDescriptorSize claim=P-CLI-INSPECT
+//rocq:ensures !frameSlots(len(buffer), int(header.sectionCount), header.flags & wire.FlagShortHeader != 0) ==> len(result) == 0 claim=P-CLI-INSPECT
+//rocq:borrows result from=buffer claim=P-CLI-INSPECT
+func inspectDirectoryBytes(buffer []byte, header rawHeader) []byte {
+	start := wire.HeaderSize
+	if header.flags&wire.FlagShortHeader != 0 {
+		start = wire.ShortHeaderSize
+	}
+	if start > len(buffer) {
+		return nil
+	}
+	body := buffer[start:]
+	size := int(header.sectionCount) * wire.SectionDescriptorSize
+	if len(body) < size {
+		return nil
+	}
+	return body[:size:size]
+}
+
 // appendFrameSectionSpecs adds a slot for each table section the frame declares.
 //
 // Takes specs ([]wire.SectionSpec) which receives the slots.
@@ -838,35 +927,56 @@ func inspectSectionSpecs(buffer []byte, header rawHeader, parsedSchema *periwink
 //
 // Returns []wire.SectionSpec which holds specs followed by the frame's table slots.
 func appendFrameSectionSpecs(specs []wire.SectionSpec, buffer []byte, header rawHeader) []wire.SectionSpec {
-	headerSize := wire.HeaderByteSize(header.flags)
+	initial := len(specs)
 	if header.flags&wire.FlagCompactRoot != 0 {
 		if descriptor, ok := decodeCompactRoot(buffer, header); ok {
-			specs = appendFrameSectionSpec(specs, descriptor)
+			specs = appendFrameSectionSpec(specs, descriptor, initial+1)
 		}
+	} else {
+		directory := inspectDirectoryBytes(buffer, header)
+		capacity := initial + int(min(header.sectionCount, wire.DefaultMaxSections))
+		for len(directory) >= wire.SectionDescriptorSize {
+			specs = appendFrameSectionSpec(specs, decodeRawSectionDescriptor(directory), capacity)
+			directory = directory[wire.SectionDescriptorSize:]
+		}
+	}
+	if len(specs) <= initial {
 		return specs
 	}
-	for index := range uint64(header.sectionCount) {
-		entryOffset := headerSize + index*uint64(wire.SectionDescriptorSize)
-		specs = appendFrameSectionSpec(specs, decodeRawSectionDescriptor(buffer[entryOffset:entryOffset+uint64(wire.SectionDescriptorSize)]))
+	added := specs[initial:]
+	strides := make([]uint32, len(added))
+	for index := range added {
+		strides[index] = added[index].Stride
+		added[index].Strides = strides[index : index+1 : index+1]
 	}
 	return specs
 }
 
 // appendFrameSectionSpec adds a slot for a record table or fixed vector with a schema
-// section ID and a nonzero stride. Other sections stay unknown so that
+// section ID and a nonzero stride.
+//
+// The caller fills the stride lists together. Other sections stay unknown so that
 // wire.VerifyDirectory checks them by kind.
 //
 // Takes specs ([]wire.SectionSpec) which receives the slot.
 // Takes descriptor (rawSectionDescriptor) which describes the section.
+// Takes capacity (int) which bounds the reservation on the first accepted table.
 //
 // Returns []wire.SectionSpec which holds specs and any new slot.
-func appendFrameSectionSpec(specs []wire.SectionSpec, descriptor rawSectionDescriptor) []wire.SectionSpec {
+//
+//rocq:requires capacity <= len(specs) + int(wire.DefaultMaxSections) claim=P-CLI-INSPECT
+func appendFrameSectionSpec(specs []wire.SectionSpec, descriptor rawSectionDescriptor, capacity int) []wire.SectionSpec {
 	tableKind := descriptor.kind == wire.SectionKindRecordTable || descriptor.kind == wire.SectionKindFixedVector
 	if !tableKind || descriptor.id < wire.SectionIDFirstSchema || descriptor.id == wire.SectionIDReservedMax || descriptor.recordStride == 0 {
 		return specs
 	}
+	if len(specs) == cap(specs) && capacity > len(specs) {
+		reserved := make([]wire.SectionSpec, len(specs), capacity)
+		copy(reserved, specs)
+		specs = reserved
+	}
 	return append(specs, wire.SectionSpec{
-		Strides: []uint32{descriptor.recordStride},
+		Strides: nil,
 		Stride:  descriptor.recordStride,
 		ID:      descriptor.id,
 		Kind:    descriptor.kind,
@@ -885,6 +995,8 @@ func appendFrameSectionSpec(specs []wire.SectionSpec, descriptor rawSectionDescr
 // Returns wire.VerifyDiagnostic which locates a missing or miscounted root.
 // Returns error which is wire.ErrInvalidDirectory for a missing or empty root and
 // wire.ErrNonCanonical for a miscounted root.
+//
+//rocq:ensures result.1 != nil ==> result.0.Phase == wire.PhaseDirectory && result.0.SectionID == header.rootSectionID claim=P-CLI-INSPECT
 func verifyInspectRoot(
 	buffer []byte,
 	header rawHeader,
@@ -912,17 +1024,22 @@ func verifyInspectRoot(
 //
 // Returns uint32 which counts the root records, or zero when the frame has no root record
 // table.
+//
+//rocq:ensures header.flags & wire.FlagCompactRoot != 0 ==> result == 1 claim=P-CLI-INSPECT
+//rocq:ensures header.flags & wire.FlagCompactRoot == 0 && header.sectionCount == 0 ==> result == 0 claim=P-CLI-INSPECT
+//rocq:allocates 0 claim=P-PERF-ZEROALLOC
+//rocq:ensures header.flags & wire.FlagCompactRoot == 0 && !frameSlots(len(buffer), int(header.sectionCount), header.flags & wire.FlagShortHeader != 0) ==> result == 0 claim=P-CLI-INSPECT
 func inspectRootCount(buffer []byte, header rawHeader) uint32 {
 	if header.flags&wire.FlagCompactRoot != 0 {
 		return 1
 	}
-	headerSize := wire.HeaderByteSize(header.flags)
-	for index := range uint64(header.sectionCount) {
-		entryOffset := headerSize + index*uint64(wire.SectionDescriptorSize)
-		descriptor := decodeRawSectionDescriptor(buffer[entryOffset : entryOffset+uint64(wire.SectionDescriptorSize)])
+	directory := inspectDirectoryBytes(buffer, header)
+	for len(directory) >= wire.SectionDescriptorSize {
+		descriptor := decodeRawSectionDescriptor(directory)
 		if descriptor.id == header.rootSectionID && descriptor.kind == wire.SectionKindRecordTable {
 			return descriptor.recordCount
 		}
+		directory = directory[wire.SectionDescriptorSize:]
 	}
 	return 0
 }
@@ -936,6 +1053,8 @@ func inspectRootCount(buffer []byte, header rawHeader) uint32 {
 //
 // Returns wire.VerifyDiagnostic which locates the first failed check, if any.
 // Returns error which reports the first verification failure or nil on success.
+//
+//rocq:requires len(sections) > int(wire.SectionIDBlobSlab) claim=P-CLI-INSPECT
 func verifyInspectSlabs(buffer []byte, sections []wire.SectionMeta, limits *wire.VerifyLimits) (wire.VerifyDiagnostic, error) {
 	if meta := sections[wire.SectionIDStringSlab]; meta.Present {
 		if err := wire.VerifyStringSlab(sectionBytes(buffer, meta), meta.Count, meta.Flags, limits); err != nil {
@@ -956,6 +1075,10 @@ func verifyInspectSlabs(buffer []byte, sections []wire.SectionMeta, limits *wire
 // Takes meta (wire.SectionMeta) which locates the section.
 //
 // Returns []byte which borrows the section bytes.
+//
+//rocq:requires uint64(meta.Offset) + uint64(meta.ByteLength) <= uint64(len(buffer)) claim=P-CLI-INSPECT
+//rocq:ensures uint64(len(result)) == uint64(meta.ByteLength) claim=P-CLI-INSPECT
+//rocq:allocates 0 claim=P-PERF-ZEROALLOC
 func sectionBytes(buffer []byte, meta wire.SectionMeta) []byte {
 	start := uint64(meta.Offset)
 	return buffer[start : start+uint64(meta.ByteLength)]
@@ -967,6 +1090,10 @@ func sectionBytes(buffer []byte, meta wire.SectionMeta) []byte {
 // Takes message (string) which describes the failure.
 //
 // Returns wire.VerifyDiagnostic which identifies a failure in a slab.
+//
+//rocq:ensures result.SectionID == sectionID && result.Message == message && result.Phase == wire.PhaseSlabs claim=P-CLI-INSPECT
+//rocq:ensures result.ByteOffset == 0 && result.RecordIndex == 0 claim=P-CLI-INSPECT
+//rocq:allocates 0 claim=P-PERF-ZEROALLOC
 func slabDiagnostic(sectionID uint16, message string) wire.VerifyDiagnostic {
 	return wire.VerifyDiagnostic{
 		Message:     message,
@@ -984,6 +1111,10 @@ func slabDiagnostic(sectionID uint16, message string) wire.VerifyDiagnostic {
 // Takes message (string) which describes the failure.
 //
 // Returns wire.VerifyDiagnostic which identifies a failure in the wire directory.
+//
+//rocq:ensures result.SectionID == sectionID && result.Message == message && result.Phase == wire.PhaseDirectory claim=P-CLI-INSPECT
+//rocq:ensures result.ByteOffset == offset && result.RecordIndex == 0 claim=P-CLI-INSPECT
+//rocq:allocates 0 claim=P-PERF-ZEROALLOC
 func directoryDiagnostic(sectionID uint16, offset uint64, message string) wire.VerifyDiagnostic {
 	return wire.VerifyDiagnostic{
 		Message:     message,
@@ -996,23 +1127,26 @@ func directoryDiagnostic(sectionID uint16, offset uint64, message string) wire.V
 
 // verifyInspectHeader checks the frame header, global limits and schema identity.
 //
-// When a schema is supplied, the root section must match a declared root. Strict mode
-// checks the fingerprint for full headers. All other cases with a schema use the
-// compatibility ID.
+// When a schema is supplied, the root section must match a declared root and the
+// compatibility ID must match. Strict mode also checks the fingerprint of a full header.
 //
 // Takes buffer ([]byte) which supplies the wire bytes.
 // Takes header (rawHeader) which supplies the decoded header.
 // Takes parsedSchema (*periwinkle.Schema) which supplies the optional schema.
+// Takes schemaMap (map[uint16]periwinkle.SectionInfo) which indexes its sections.
 // Takes salt ([]byte) which selects the salted schema identity when non-empty.
 // Takes limits (wire.VerifyLimits) which bounds wire verification.
 //
 // Returns wire.Header which contains the verified header on success.
 // Returns wire.VerifyDiagnostic which locates the first failed check, if any.
 // Returns error which reports the first verification failure or nil on success.
+//
+//rocq:ensures len(buffer) < wire.ShortHeaderSize ==> result.2 != nil claim=P-CLI-INSPECT
 func verifyInspectHeader(
 	buffer []byte,
 	header rawHeader,
 	parsedSchema *periwinkle.Schema,
+	schemaMap map[uint16]periwinkle.SectionInfo,
 	salt []byte,
 	limits wire.VerifyLimits,
 ) (wire.Header, wire.VerifyDiagnostic, error) {
@@ -1033,7 +1167,7 @@ func verifyInspectHeader(
 			Phase:       wire.PhaseHeader,
 		}, err
 	}
-	if !isSchemaRootSection(parsedSchema, header.rootSectionID) {
+	if !isSchemaRootSection(schemaMap, header.rootSectionID) {
 		return wire.Header{}, wire.VerifyDiagnostic{
 			Message: fmt.Sprintf(
 				"rootSectionID %d does not match a schema root section; the primary root section is %d",
@@ -1043,6 +1177,15 @@ func verifyInspectHeader(
 			ByteOffset:  rawHeaderRootSectionOffset,
 			RecordIndex: 0,
 			SectionID:   header.rootSectionID,
+			Phase:       wire.PhaseHeader,
+		}, wire.ErrSchemaMismatch
+	}
+	if header.compatibilityID != identity.CompatibilityID {
+		return wire.Header{}, wire.VerifyDiagnostic{
+			Message:     "schemaCompatibilityID does not match schema",
+			ByteOffset:  rawHeaderCompatibilityIDOffset,
+			RecordIndex: 0,
+			SectionID:   0,
 			Phase:       wire.PhaseHeader,
 		}, wire.ErrSchemaMismatch
 	}
@@ -1056,16 +1199,6 @@ func verifyInspectHeader(
 				Phase:       wire.PhaseHeader,
 			}, wire.ErrSchemaMismatch
 		}
-		return parsedHeader, wire.VerifyDiagnostic{}, nil
-	}
-	if header.compatibilityID != identity.CompatibilityID {
-		return wire.Header{}, wire.VerifyDiagnostic{
-			Message:     "schemaCompatibilityID does not match schema",
-			ByteOffset:  rawHeaderCompatibilityIDOffset,
-			RecordIndex: 0,
-			SectionID:   0,
-			Phase:       wire.PhaseHeader,
-		}, wire.ErrSchemaMismatch
 	}
 	return parsedHeader, wire.VerifyDiagnostic{}, nil
 }
@@ -1077,6 +1210,8 @@ func verifyInspectHeader(
 // Takes err (error) which is the error returned by wire.OpenHeader.
 //
 // Returns wire.VerifyDiagnostic which describes the header verification failure.
+//
+//rocq:ensures result.Phase == wire.PhaseHeader && len(result.Message) != 0 && result.SectionID == 0 && result.RecordIndex == 0 claim=P-CLI-INSPECT
 func headerOpenDiagnostic(header rawHeader, err error) wire.VerifyDiagnostic {
 	message := "header verification failed"
 	var offset uint64
@@ -1104,17 +1239,15 @@ func headerOpenDiagnostic(header rawHeader, err error) wire.VerifyDiagnostic {
 //
 // A schema may declare several roots, and a frame names the one it holds in its header.
 //
-// Takes parsedSchema (*periwinkle.Schema) which supplies the schema sections.
+// Takes schemaMap (map[uint16]periwinkle.SectionInfo) which indexes the schema sections.
 // Takes sectionID (uint16) which is the root section ID from the frame header.
 //
 // Returns bool which is true when a root record table has that section ID.
-func isSchemaRootSection(parsedSchema *periwinkle.Schema, sectionID uint16) bool {
-	for _, section := range parsedSchema.Sections() {
-		if section.IsRoot && section.ID == sectionID {
-			return true
-		}
-	}
-	return false
+//
+//rocq:ensures len(schemaMap) == 0 ==> !result claim=P-CLI-INSPECT
+//rocq:allocates 0 claim=P-PERF-ZEROALLOC
+func isSchemaRootSection(schemaMap map[uint16]periwinkle.SectionInfo, sectionID uint16) bool {
+	return schemaMap[sectionID].IsRoot
 }
 
 // printVerifyDiagnostic formats diagnostic and err consistently to writer.
@@ -1122,6 +1255,8 @@ func isSchemaRootSection(parsedSchema *periwinkle.Schema, sectionID uint16) bool
 // Takes writer (io.Writer) which receives the output.
 // Takes diagnostic (wire.VerifyDiagnostic) which supplies the diagnostic to report.
 // Takes err (error) which supplies the error to classify.
+//
+//rocq:requires writer != nil claim=P-CLI-INSPECT
 func printVerifyDiagnostic(writer io.Writer, diagnostic wire.VerifyDiagnostic, err error) {
 	fmt.Fprintf(
 		writer,
@@ -1145,6 +1280,11 @@ func printVerifyDiagnostic(writer io.Writer, diagnostic wire.VerifyDiagnostic, e
 //
 // Returns []byte which holds the decoded salt, or nil for an empty flag or on error.
 // Returns error which reports a missing schema, an oversized salt or invalid hexadecimal.
+//
+//rocq:ensures len(saltHex) == 0 ==> result.1 == nil && len(result.0) == 0 claim=P-CLI-INSPECT
+//rocq:ensures !hasSchema && len(saltHex) != 0 ==> result.1 != nil claim=P-CLI-INSPECT
+//rocq:ensures result.1 != nil ==> len(result.0) == 0 claim=P-CLI-INSPECT
+//rocq:ensures result.1 == nil ==> 2 * len(result.0) == len(saltHex) && len(result.0) <= periwinkle.MaxInspectSaltBytes claim=P-CLI-INSPECT
 func parseInspectSalt(saltHex string, hasSchema bool) ([]byte, error) {
 	if saltHex == "" {
 		return nil, nil

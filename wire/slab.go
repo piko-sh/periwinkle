@@ -841,6 +841,7 @@ func verifyBlobSlabTail(offsets []byte, dataLength, maxEntryBytes uint64, previo
 //rocq:cost meter(string_slab_entry) <= len(offsets) / 4 + 1 claim=P-SLAB-STRING
 //rocq:ensures len(offsets) < slabEntrySize && len(data) != 0 ==> result != nil claim=P-SLAB-STRING
 //rocq:ensures len(offsets) < slabEntrySize && len(data) == 0 ==> result == nil claim=P-SLAB-STRING
+//rocq:generator params=offsets,data generateStringEntries
 func verifyStringSlabEntries(
 	offsets []byte,
 	data []byte,
@@ -966,6 +967,7 @@ func verifyPackedStringSlab32(
 //rocq:no-narrowing claim=P-SLAB-STRING
 //rocq:borrows offsets claim=P-SLAB-STRING
 //rocq:borrows data claim=P-SLAB-STRING
+//rocq:generator params=offsets,data,maxEntryBytes,offsetsChecked generatePackedOffsets16
 func verifyPackedStringSlab16(
 	offsets, data []byte,
 	skipSplitCheck bool,
@@ -1003,6 +1005,9 @@ func verifyPackedStringSlab16(
 //
 //rocq:allocates 0 claim=P-PERF-ZEROALLOC
 //rocq:no-narrowing claim=P-SLAB-STRING
+//rocq:requires len(data) >= stringSlabKeyBytes claim=P-SLAB-STRING
+//rocq:requires state.start <= state.end && state.end <= uint64(len(data)) claim=P-SLAB-STRING
+//rocq:generator params=remaining,data,state generatePackedLoop32
 func verifyPackedStringSlab32Loop(
 	remaining, data []byte,
 	skipSplitCheck bool,
@@ -1047,6 +1052,12 @@ func verifyPackedStringSlab32Loop(
 //
 //rocq:allocates 0 claim=P-PERF-ZEROALLOC
 //rocq:no-narrowing claim=P-SLAB-STRING
+//rocq:requires len(data) >= stringSlabKeyBytes claim=P-SLAB-STRING
+//rocq:requires state.start <= state.end && state.end <= uint64(len(data)) claim=P-SLAB-STRING
+//rocq:requires len(remaining)%2 == 0 claim=P-SLAB-STRING
+//rocq:requires len(remaining) < 2 || state.end < uint64(remaining[0])+256*uint64(remaining[1]) claim=P-SLAB-STRING
+//rocq:requires forall i in [0,len(remaining)/2): slabEndsWithin16(remaining,2*i,len(data)) && (i == 0 || slabOrdered16(remaining,2*i)) claim=P-SLAB-STRING
+//rocq:generator params=remaining,data,state generateCheckedSlab
 func verifyPackedStringSlab16CheckedASCII(
 	remaining, data []byte,
 	state packedSlabState,
@@ -1079,6 +1090,9 @@ func verifyPackedStringSlab16CheckedASCII(
 //
 //rocq:allocates 0 claim=P-PERF-ZEROALLOC
 //rocq:no-narrowing claim=P-SLAB-STRING
+//rocq:requires len(data) >= stringSlabKeyBytes claim=P-SLAB-STRING
+//rocq:requires state.start <= state.end && state.end <= uint64(len(data)) claim=P-SLAB-STRING
+//rocq:generator params=remaining,data,state generatePackedLoop16
 func verifyPackedStringSlab16Loop(
 	remaining, data []byte,
 	skipSplitCheck bool,
@@ -1212,6 +1226,10 @@ func slabOffsetStep(offsets16 bool) int {
 //
 //rocq:inline claim=P-PERF-INLINE
 //rocq:allocates 0 claim=P-PERF-ZEROALLOC
+//rocq:requires previousStart <= previousEnd && previousEnd <= currentEnd && currentEnd <= uint64(len(data)) claim=P-SLAB-STRING
+//rocq:nopanic claim=P-SLAB-STRING
+//rocq:ensures previousKey < currentKey ==> result claim=P-SLAB-STRING
+//rocq:ensures previousKey > currentKey ==> !result claim=P-SLAB-STRING
 func packedKeysOrdered(
 	data []byte,
 	previousStart, previousEnd, currentEnd uint64,
@@ -1239,6 +1257,7 @@ func packedKeysOrdered(
 //rocq:ensures previousEnd-previousStart <= 8 || currentEnd-previousEnd <= 8 ==> result == (previousEnd-previousStart < currentEnd-previousEnd) claim=P-SLAB-STRING
 //rocq:ensures previousEnd-previousStart > 8 && currentEnd-previousEnd > 8 && old(data[previousStart+8]) < old(data[previousEnd+8]) ==> result claim=P-SLAB-STRING
 //rocq:ensures previousEnd-previousStart > 8 && currentEnd-previousEnd > 8 && old(data[previousStart+8]) > old(data[previousEnd+8]) ==> !result claim=P-SLAB-STRING
+//rocq:generator params=data,previousStart,previousEnd,currentEnd generateEqualKeyPair
 //rocq:proof rocq/proofs/wire/packedEqualKeyAscending.v#packedEqualKeyAscending_contract
 func packedEqualKeyAscending(data []byte, previousStart, previousEnd, currentEnd uint64) bool {
 	previousLength := previousEnd - previousStart
@@ -1305,6 +1324,9 @@ func packedFirstKey(data []byte, end, dataLength uint64) uint64 {
 
 // verifyPackedStringSlabTail checks entries that start in the last seven bytes.
 //
+// The offsets count from the start of the whole data slice. If no complete offset
+// remains, the final coverage check still rejects unused bytes of any length.
+//
 // Takes offsets ([]byte) which holds the remaining little-endian end offsets.
 // Takes data ([]byte) which holds the slab's string bytes.
 // Takes offsets16 (bool) which selects 16-bit offsets if true or 32-bit offsets if false.
@@ -1319,7 +1341,9 @@ func packedFirstKey(data []byte, end, dataLength uint64) uint64 {
 //rocq:no-narrowing claim=P-SLAB-STRING
 //rocq:borrows offsets claim=P-SLAB-STRING
 //rocq:borrows data claim=P-SLAB-STRING
-//rocq:requires len(data) < stringSlabKeyBytes claim=P-SLAB-STRING
+//rocq:requires state.start <= state.end && state.end <= uint64(len(data)) claim=P-SLAB-STRING
+//rocq:requires uint64(len(data))-state.end < stringSlabKeyBytes || len(offsets) < 2 || (!offsets16 && len(offsets) < 4) claim=P-SLAB-STRING
+//rocq:generator params=offsets,data,offsets16,state generateTailSlab
 func verifyPackedStringSlabTail(
 	offsets, data []byte,
 	offsets16, skipSplitCheck bool,

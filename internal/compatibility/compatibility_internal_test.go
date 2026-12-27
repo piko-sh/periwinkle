@@ -27,6 +27,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"piko.sh/periwinkle/internal/parser"
 	"piko.sh/periwinkle/internal/schema"
 )
 
@@ -93,4 +94,76 @@ func TestStoppedResultsReportTheCause(t *testing.T) {
 	require.Equal(t, schema.CodeLimit, diagnostics[0].Code)
 	require.Equal(t, schema.SeverityError, diagnostics[0].Severity)
 	require.Contains(t, diagnostics[0].Message, cause.Error())
+}
+
+func parseResolvedSchema(t *testing.T, source string) *schema.Schema {
+	t.Helper()
+	parsed, err := parser.Parse("schema.pwk", []byte(source))
+	require.NoError(t, err, "the schema must parse")
+	diagnostics, err := schema.ResolveContext(t.Context(), parsed)
+	require.NoError(t, err, "the schema must resolve")
+	require.Empty(t, diagnostics, "the schema must resolve without findings")
+	return parsed
+}
+
+func TestMovedValueSectionsAreIncompatible(t *testing.T) {
+	t.Parallel()
+	published := parseResolvedSchema(t, `package vshift
+
+schema vshift
+
+@root
+type Doc record {
+	Meta value
+}
+`)
+	proposed := parseResolvedSchema(t, `package vshift
+
+schema vshift
+
+@root
+type Doc record {
+	Meta  value
+	Extra ?Extra @since(1)
+}
+
+@id(3)
+type Extra record {
+	ID uint64
+}
+`)
+	require.NotEqual(t, published.ValueNodeSectionID, proposed.ValueNodeSectionID, "the explicit ID must move the value sections")
+	require.Equal(t, published.CompatibilityID, proposed.CompatibilityID, "a later epoch must keep the compatibility ID")
+	issues := Check(published, proposed)
+	require.Len(t, issues, 1, "only the moved sections must be reported")
+	require.Equal(t, schema.CodeFieldChanged, issues[0].Code)
+	require.Equal(t, "value", issues[0].Subject)
+}
+
+func TestUndeprecatedFieldIsIncompatible(t *testing.T) {
+	t.Parallel()
+	published := parseResolvedSchema(t, `package undep
+
+schema undep
+
+@root
+type Doc record {
+	ID  uint64
+	Old uint32 @deprecated
+}
+`)
+	proposed := parseResolvedSchema(t, `package undep
+
+schema undep
+
+@root
+type Doc record {
+	ID  uint64
+	Old uint32
+}
+`)
+	issues := Check(published, proposed)
+	require.Len(t, issues, 1, "only the restored field must be reported")
+	require.Equal(t, schema.CodeFieldChanged, issues[0].Code)
+	require.Equal(t, "Doc.Old", issues[0].Subject)
 }

@@ -49,6 +49,8 @@ func transposeSIMD(output, input []byte, rows, columns int) bool {
 	}
 	if useAVX512BW && rows >= simdWideTileWidth && columns >= simdTileWidth {
 		transposeSIMDAVX512(output, input, rows, columns)
+	} else if useAVX512BW && rows >= simdTileWidth && columns >= simdWideTileWidth {
+		transposeSIMDAVX512Band16(output, input, rows, columns)
 	} else {
 		transposeSIMDAVX2(output, input, rows, columns)
 	}
@@ -113,6 +115,41 @@ func transposeSIMDAVX512(output, input []byte, rows, columns int) {
 		transposeTileStrip(output, input, rows, columns, fullRows32, fullCols32, fullCols16)
 		transposeTileStrip(output, input, rows, columns, fullRows32+tileWidth, fullCols32, fullCols16)
 	}
+	if remCols >= tileWidth {
+		transpose16x8AVX2(output[fullCols16*rows:], input[fullCols16:], rows, columns)
+	}
+	remRows := rows - fullRows16
+	if remRows >= tileWidth {
+		transpose8x16AVX2(output[fullRows16:], input[fullRows16*columns:], rows, columns)
+	}
+	if remRows >= tileWidth && remCols >= tileWidth {
+		transposeTile[[0]byte, [0]byte](
+			output[fullCols16*rows+fullRows16:],
+			input[fullRows16*columns+fullCols16:],
+			rows, columns,
+		)
+	}
+}
+
+// transposeSIMDAVX512Band16 transposes a matrix of 16 to 31 rows and 32 or more columns.
+//
+// It uses AVX-512BW for the main 16x32 blocks and AVX2 or 8x8 tiles for the rest.
+//
+// Takes output ([]byte) which receives the column-major transposed bytes.
+// Takes input ([]byte) which supplies the row-major matrix in separate storage.
+// Takes rows (int) which counts the input rows.
+// Takes columns (int) which counts the bytes in each input row.
+//
+//rocq:allocates 0 claim=P-ZSTD-SIMD
+func transposeSIMDAVX512Band16(output, input []byte, rows, columns int) {
+	fullRows16 := rows &^ (simdTileWidth - 1)
+	fullCols32 := columns &^ (simdWideTileWidth - 1)
+	fullCols16 := columns &^ (simdTileWidth - 1)
+	remCols := columns - fullCols16
+
+	transpose16x32AVX512(output, input, rows, columns)
+	transposeTileStrip(output, input, rows, columns, 0, fullCols32, fullCols16)
+	transposeTileStrip(output, input, rows, columns, tileWidth, fullCols32, fullCols16)
 	if remCols >= tileWidth {
 		transpose16x8AVX2(output[fullCols16*rows:], input[fullCols16:], rows, columns)
 	}

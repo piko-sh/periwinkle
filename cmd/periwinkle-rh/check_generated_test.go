@@ -102,6 +102,35 @@ func TestCheckGeneratedReports(t *testing.T) {
 	require.FileExists(t, marker)
 }
 
+func TestCheckGeneratedBatchReport(t *testing.T) {
+	if testing.Short() {
+		t.Skip("publishes a report larger than 64 MiB")
+	}
+	const ordinaryMiB = 64
+	root, reports := commandTree(t), t.TempDir()
+	_, claims, ok := strings.Cut(validReport, "[")
+	require.True(t, ok)
+	report := strings.TrimSuffix(validReport, "]}") + "," + strings.ReplaceAll(claims, "i18n", "lineage_fixture")
+	produce := func(ctx context.Context, _ string, arguments ...string) *exec.Cmd {
+		assert.Contains(t, arguments, "--certify")
+		space := strings.Repeat(" ", 1<<20)
+		pieces := make([]io.Reader, 0, ordinaryMiB+1)
+		for range ordinaryMiB {
+			pieces = append(pieces, strings.NewReader(space))
+		}
+		command := exec.CommandContext(ctx, "cat")
+		command.Stdin = io.MultiReader(append(pieces, strings.NewReader(report))...)
+		return command
+	}
+	var diagnostic bytes.Buffer
+	environment := cli.Env{Name: binaryName, Stdout: io.Discard, Stderr: &diagnostic}
+	args := []string{"--root", root, "--stage-dir", t.TempDir(), "--batch", "--certify", "--reports-dir", reports}
+	require.Equal(t, cli.ExitClean, runCheckGenerated(t.Context(), environment, args, produce), diagnostic.String())
+	info, err := os.Stat(filepath.Join(reports, batchReportName))
+	require.NoError(t, err)
+	require.Equal(t, int64((ordinaryMiB<<20)+len(report)), info.Size())
+}
+
 func TestCheckGeneratedFailures(t *testing.T) {
 	t.Parallel()
 	root, stage := commandTree(t), t.TempDir()

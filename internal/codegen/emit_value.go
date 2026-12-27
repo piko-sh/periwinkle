@@ -195,7 +195,7 @@ func (e *emitter) emitValueSliceAccessors(
 
 // emitValueVerifierInit emits the wire.ValueVerifier setup after slab checks.
 func (e *emitter) emitValueVerifierInit() {
-	if !e.schema.UsesValue {
+	if !e.rootUsesValue() {
 		return
 	}
 	nodeSlot := e.slotConstant(&e.schema.Sections[e.schema.ValueNodeSlot])
@@ -215,14 +215,7 @@ func (e *emitter) emitValueVerifierInit() {
 	stringOffsetsID := identifier("pwkValueStringOffsets")
 	stringDataID := identifier("pwkValueStringData")
 	stringOffsets16ID := identifier("pwkValueStringOffsets16")
-	e.add(set(stringMetaID, token.DEFINE, indexed(sectionsID, identifier(stringSlot))))
-	e.add(local(token.VAR, stringOffsetsID.Name, byteSliceType()))
-	e.add(local(token.VAR, stringDataID.Name, byteSliceType()))
-	e.add(local(token.VAR, stringOffsets16ID.Name, boolID))
-	e.begin(when(selector(stringMetaID, symbolPresent)))
-	e.add(set(stringOffsets16ID, token.ASSIGN, binaryExpression(binaryExpression(selector(stringMetaID, metaFlags), token.AND, wireSectionFlagOffsets16), token.NEQ, integer(0))))
-	e.add(multiSet(expressions(stringOffsetsID, stringDataID, blankID), token.ASSIGN, invoke(selector(wireID, "TrustedSlabSlices"), bufferID, stringMetaID, stringOffsets16ID)))
-	e.end()
+	e.emitValueStringSlabSetup(stringSlot, stringMetaID, stringOffsetsID, stringDataID, stringOffsets16ID)
 
 	var seenArgument ast.Expr = nilID
 	if e.rootHasStrings() {
@@ -250,6 +243,42 @@ func (e *emitter) emitValueVerifierInit() {
 	))
 }
 
+// emitValueStringSlabSetup emits the string slab slices that the value verifier reads.
+//
+// The generated code returns a verification failure when the slab cannot be split. The
+// slices stay nil when the frame has no string slab.
+//
+// Takes stringSlot (string) which names the section slot constant.
+// Takes stringMetaID (*ast.Ident) which names the section metadata variable.
+// Takes stringOffsetsID (*ast.Ident) which names the offset table variable.
+// Takes stringDataID (*ast.Ident) which names the string bytes variable.
+// Takes stringOffsets16ID (*ast.Ident) which names the 16-bit offset flag variable.
+func (e *emitter) emitValueStringSlabSetup(stringSlot string, stringMetaID, stringOffsetsID, stringDataID, stringOffsets16ID *ast.Ident) {
+	stringOKID := identifier("pwkValueStringOK")
+	e.add(set(stringMetaID, token.DEFINE, indexed(sectionsID, identifier(stringSlot))))
+	e.add(local(token.VAR, stringOffsetsID.Name, byteSliceType()))
+	e.add(local(token.VAR, stringDataID.Name, byteSliceType()))
+	e.add(local(token.VAR, stringOffsets16ID.Name, boolID))
+	e.add(local(token.VAR, stringOKID.Name, boolID))
+	e.begin(when(selector(stringMetaID, symbolPresent)))
+	e.add(set(stringOffsets16ID, token.ASSIGN, binaryExpression(binaryExpression(selector(stringMetaID, metaFlags), token.AND, wireSectionFlagOffsets16), token.NEQ, integer(0))))
+	e.add(multiSet(expressions(stringOffsetsID, stringDataID, stringOKID), token.ASSIGN, invoke(selector(wireID, "TrustedSlabSlices"), bufferID, stringMetaID, stringOffsets16ID)))
+	e.add(ifStatement(
+		nil,
+		unary(token.NOT, stringOKID),
+		blockOf(giveBack(verificationFailure(
+			wirePhaseRecords,
+			integer(e.schema.ValueNodeSectionID),
+			integer(0),
+			integer(0),
+			quoted("dynamic value string slab invalid"),
+			selector(wireID, "ErrBoundsViolation"),
+		))),
+		nil,
+	))
+	e.end()
+}
+
 // emitValueSectionSlice extracts one present dynamic value section slice from buffer.
 //
 // Takes slot (string) which names the section slot constant.
@@ -270,7 +299,7 @@ func (e *emitter) emitValueSectionSlice(slot string, metaID, sliceID *ast.Ident)
 // emitValueVerifierFinish checks for hidden cycles or depth violations in unvisited
 // dynamic value nodes after all records are verified.
 func (e *emitter) emitValueVerifierFinish() {
-	if !e.schema.UsesValue {
+	if !e.rootUsesValue() {
 		return
 	}
 	e.add(ifStatement(

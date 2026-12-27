@@ -359,7 +359,7 @@ func (e *emitter) sectionInScope(section *schema.ResolvedSection) bool {
 	switch section.Kind {
 	case wire.SectionKindRecordTable:
 		if section.RecordIndex < 0 {
-			return e.schema.UsesValue && (section.SectionID == e.schema.ValueNodeSectionID || section.SectionID == e.schema.ValueMapSectionID)
+			return e.rootUsesValue() && (section.SectionID == e.schema.ValueNodeSectionID || section.SectionID == e.schema.ValueMapSectionID)
 		}
 		return section.RecordIndex < len(e.scopeMarks) && e.scopeMarks[section.RecordIndex] == e.scopeStamp
 	case wire.SectionKindFixedVector:
@@ -392,6 +392,16 @@ func (e *emitter) rootHasBlobs() bool {
 		return e.hasBlob
 	}
 	return e.hasBlob && e.reach.hasBlobs
+}
+
+// rootUsesValue checks whether the selected root reaches any dynamic value field.
+//
+// Returns bool which covers the entire schema when no root is selected.
+func (e *emitter) rootUsesValue() bool {
+	if e.scopeStamp == 0 || e.reach == nil {
+		return e.schema.UsesValue
+	}
+	return e.schema.UsesValue && e.reach.hasValues
 }
 
 // fixedLeafView checks whether the root view needs only its record bytes.

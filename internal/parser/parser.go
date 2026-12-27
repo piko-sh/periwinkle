@@ -217,6 +217,9 @@ type parsedFile struct {
 
 	// declarations preserves declaration order and formatting details.
 	declarations []declarationTrivia
+
+	// tokenCount counts scanned tokens in this source file.
+	tokenCount int
 }
 
 // recordFieldModifiers collects optional same-line trailing modifiers on a record field.
@@ -292,6 +295,7 @@ func (p *parser) parseFile(ctx context.Context) *parsedFile {
 		imports:        nil,
 		eofComments:    nil,
 		declarations:   nil,
+		tokenCount:     0,
 	}
 
 	p.parseHeader(ctx, file)
@@ -1168,6 +1172,11 @@ func (p *parser) expectToken(ctx context.Context, kind tokenKind) (int, bool) {
 // Takes position (schema.Position) which locates the input in the source.
 //
 // Returns bool which reports whether another declaration fits the limit.
+//
+//rocq:generator params=self,position generateCountParser
+//rocq:ensures result == (old(self.declarationCount) < self.options.MaxDeclarations) claim=P-PARSER-LIMITS
+//rocq:ensures result ==> self.declarationCount == old(self.declarationCount) + 1 claim=P-PARSER-LIMITS
+//rocq:ensures !result ==> self.limitExceeded && self.declarationCount == old(self.declarationCount) claim=P-PARSER-LIMITS
 func (p *parser) countDeclaration(position schema.Position) bool {
 	if p.declarationCount >= p.options.MaxDeclarations {
 		p.addLimitError(position, fmt.Sprintf("declaration count exceeds limit %d", p.options.MaxDeclarations))
@@ -1184,6 +1193,9 @@ func (p *parser) countDeclaration(position schema.Position) bool {
 // Takes position (schema.Position) which locates the record in the source.
 //
 // Returns bool which reports whether another root fits the limit.
+//
+//rocq:ensures result == (roots < self.options.MaxRoots) claim=P-PARSER-LIMITS
+//rocq:ensures !result ==> self.limitExceeded claim=P-PARSER-LIMITS
 func (p *parser) countRoot(roots int, position schema.Position) bool {
 	if roots >= p.options.MaxRoots {
 		p.addLimitError(position, fmt.Sprintf("root record count exceeds limit %d", p.options.MaxRoots))
@@ -1197,6 +1209,11 @@ func (p *parser) countRoot(roots int, position schema.Position) bool {
 // Takes position (schema.Position) which locates the input in the source.
 //
 // Returns bool which reports whether another item fits the limit.
+//
+//rocq:generator params=self,position generateCountParser
+//rocq:ensures result == (old(self.fieldCount) < self.options.MaxFields) claim=P-PARSER-LIMITS
+//rocq:ensures result ==> self.fieldCount == old(self.fieldCount) + 1 claim=P-PARSER-LIMITS
+//rocq:ensures !result ==> self.limitExceeded && self.fieldCount == old(self.fieldCount) claim=P-PARSER-LIMITS
 func (p *parser) countField(position schema.Position) bool {
 	if p.fieldCount >= p.options.MaxFields {
 		p.addLimitError(position, fmt.Sprintf("field and variant count exceeds limit %d", p.options.MaxFields))
@@ -1248,6 +1265,10 @@ func (p *parser) addNumericError(position schema.Position, message string) {
 //
 // Takes position (schema.Position) which locates the input in the source.
 // Takes message (string) which describes the failure.
+//
+//rocq:generator params=self,position generateLimitParser
+//rocq:requires self != nil && self.lexer != nil claim=P-PARSER-LIMITS
+//rocq:ensures self.limitExceeded claim=P-PARSER-LIMITS
 func (p *parser) addLimitError(position schema.Position, message string) {
 	if p.limitExceeded {
 		return
@@ -1341,13 +1362,20 @@ func Parse(filename string, source []byte) (*schema.Schema, error) {
 //
 // Returns *schema.Schema which holds the parsed schema before layout resolution.
 // Returns error which reports invalid input, exceeded limits or cancellation.
+//
+//rocq:requires ctx != nil claim=P-PARSER-LIMITS
+//rocq:ensures options.MaxSchemaBytes > 0 && len(source) > options.MaxSchemaBytes ==> result.1 != nil claim=P-PARSER-LIMITS
+//rocq:ensures options.MaxTotalSchemaBytes > 0 && len(source) > options.MaxTotalSchemaBytes ==> result.1 != nil claim=P-PARSER-LIMITS,P-SCHEMA-IMPORTS
 func ParseContext(ctx context.Context, filename string, source []byte, options ParseOptions) (*schema.Schema, error) {
 	configuration := options.normalised()
+	if len(source) <= configuration.MaxSchemaBytes && len(source) > configuration.MaxTotalSchemaBytes {
+		configuration.MaxSchemaBytes = configuration.MaxTotalSchemaBytes
+	}
 	file, err := parseInternal(ctx, filename, source, configuration)
 	if err != nil {
 		return nil, err
 	}
-	if err := resolveSchemaImports(ctx, filename, file.schema, len(source), configuration); err != nil {
+	if err := resolveSchemaImports(ctx, filename, file.schema, len(source), file.tokenCount, configuration); err != nil {
 		return nil, err
 	}
 	return file.schema, nil
@@ -1418,6 +1446,7 @@ func parseInternal(ctx context.Context, filename string, source []byte, configur
 
 	file.schema.MaxDiagnostics = configuration.MaxDiagnostics
 	file.schema.Limits = configuration.workLimits()
+	file.tokenCount = schemaLexer.tokenCount
 	return file, nil
 }
 

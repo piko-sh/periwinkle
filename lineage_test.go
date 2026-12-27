@@ -359,13 +359,14 @@ func TestLineageSnapshotsSchemaHandles(t *testing.T) {
 func TestVetLineageWithDigestReportsReusedFieldIDs(t *testing.T) {
 	t.Parallel()
 	directory := filepath.Join("internal", "codegen", "testdata", "lineages", "billing_event")
-	var revisions []periwinkle.LineageRevision
-	for version, name := range []string{"v1_init.pwk", "v2_money_retype.pwk", "v3_account_rename.pwk"} {
+	files := [...]string{"v1_init.pwk", "v2_money_retype.pwk", "v3_account_rename.pwk"}
+	revisions := make([]periwinkle.LineageRevision, len(files))
+	for version, name := range files {
 		source, err := os.ReadFile(filepath.Join(directory, name))
 		require.NoError(t, err)
 		parsed, err := periwinkle.ParseNamed(name, source)
 		require.NoError(t, err)
-		revisions = append(revisions, periwinkle.LineageRevision{Version: uint32(version + 1), Schema: parsed})
+		revisions[version] = periwinkle.LineageRevision{Version: uint32(version + 1), Schema: parsed}
 	}
 	lineage, err := periwinkle.NewLineage(revisions)
 	require.NoError(t, err)

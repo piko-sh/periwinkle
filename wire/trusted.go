@@ -93,7 +93,7 @@ func trustedRootRecordScan(buffer, directory []byte, count int, sectionID uint16
 		raw := (*[SectionDescriptorSize]byte)(directory)
 		if binary.LittleEndian.Uint16(raw[descriptorIDOffset:]) == sectionID {
 			stride := binary.LittleEndian.Uint32(raw[descriptorLengthOrStrideOffset:])
-			if raw[descriptorKindOffset] != SectionKindRecordTable || stride == 0 || stride < minimumStride ||
+			if raw[descriptorKindOffset] != SectionKindRecordTable || stride == 0 || stride&recordStrideAlignmentMask != 0 || stride < minimumStride ||
 				binary.LittleEndian.Uint32(raw[descriptorRecordCountOffset:]) == 0 {
 				return nil, ErrInvalidDirectory
 			}
@@ -174,6 +174,29 @@ func OpenTrustedDirectory(buffer []byte, specs []SectionSpec, rootSectionID uint
 	return header, nil
 }
 
+// trustedSlabSplit computes the byte length of a slab's offset table.
+//
+// Takes byteLength (uint32) which counts the bytes of the whole slab.
+// Takes count (uint32) which gives the number of slab entries.
+// Takes offsets16 (bool) which reports whether the slab uses 16-bit offsets.
+//
+// Returns offsetsBytes (uint64) which counts the bytes of the offset table.
+// Returns ok (bool) which reports whether the table fits in byteLength.
+//
+//rocq:inline callers=TrustedSlabSlices claim=P-PERF-INLINE
+//rocq:allocates 0 claim=P-PERF-ZEROALLOC
+//rocq:nopanic claim=P-WIRE-SLAB
+//rocq:ensures offsets16 ==> result.0 == (uint64(count) + 1) * slabEntrySize16 claim=P-WIRE-SLAB
+//rocq:ensures !offsets16 ==> result.0 == (uint64(count) + 1) * slabEntrySize claim=P-WIRE-SLAB
+//rocq:ensures result.1 == (result.0 <= uint64(byteLength)) claim=P-WIRE-SLAB
+func trustedSlabSplit(byteLength, count uint32, offsets16 bool) (offsetsBytes uint64, ok bool) {
+	offsetsBytes = (uint64(count) + 1) * slabEntrySize
+	if offsets16 {
+		offsetsBytes >>= 1
+	}
+	return offsetsBytes, offsetsBytes <= uint64(byteLength)
+}
+
 // TrustedSlabSlices slices a string or blob slab into its offset table and payload data
 // after checking bounds against buffer.
 //
@@ -189,22 +212,19 @@ func OpenTrustedDirectory(buffer []byte, specs []SectionSpec, rootSectionID uint
 //rocq:inline claim=P-PERF-INLINE
 //rocq:allocates 0 claim=P-PERF-ZEROALLOC
 //rocq:nopanic claim=P-WIRE-SLAB
+//rocq:ensures !result.2 ==> len(result.0) == 0 && len(result.1) == 0 claim=P-WIRE-SLAB
+//rocq:ensures result.2 ==> meta.Present && len(result.0) + len(result.1) <= len(buffer) claim=P-WIRE-SLAB
+//rocq:ensures result.2 ==> uint64(len(result.0)) + uint64(len(result.1)) == uint64(meta.ByteLength) claim=P-WIRE-SLAB
+//rocq:ensures result.2 && offsets16 ==> uint64(len(result.0)) == (uint64(meta.Count) + 1) * slabEntrySize16 claim=P-WIRE-SLAB
+//rocq:ensures result.2 && !offsets16 ==> uint64(len(result.0)) == (uint64(meta.Count) + 1) * slabEntrySize claim=P-WIRE-SLAB
 func TrustedSlabSlices(buffer []byte, meta SectionMeta, offsets16 bool) (offsets, data []byte, ok bool) {
-	start := uint64(meta.Offset)
-	end := start + uint64(meta.ByteLength)
-	if !meta.Present || end > uint64(len(buffer)) {
+	offsetsBytes, valid := trustedSlabSplit(meta.ByteLength, meta.Count, offsets16)
+	end := uint64(meta.Offset) + uint64(meta.ByteLength)
+	if !meta.Present || !valid || end > uint64(len(buffer)) {
 		return nil, nil, false
 	}
-	step := slabEntrySize
-	if offsets16 {
-		step = slabEntrySize16
-	}
-	offsetsBytes := (uint64(meta.Count) + 1) * step
-	if offsetsBytes > uint64(meta.ByteLength) {
-		return nil, nil, false
-	}
-	split := start + offsetsBytes
-	return buffer[start:split], buffer[split:end], true
+	slab := buffer[meta.Offset:end:end]
+	return slab[:offsetsBytes:offsetsBytes], slab[offsetsBytes:], true
 }
 
 // parseTrustedHeader reads header fields and checks only the lengths and rootSectionID.

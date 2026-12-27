@@ -465,6 +465,10 @@ func TestRocqProbesRoot(t *testing.T) {
 	got, ok := crashStore.Get("sample")
 	require.True(t, ok)
 	require.Equal(t, []byte("pwk-content"), got)
+	require.NoError(t, crashStore.Put("sample", []byte("pwk-content-updated")))
+	got, ok = crashStore.Get("sample")
+	require.True(t, ok)
+	require.Equal(t, []byte("pwk-content-updated"), got)
 }
 
 type rhCrashWriteFilesStore struct {
@@ -476,6 +480,10 @@ func openRHCrashWriteFilesStore(directory string) (*rhCrashWriteFilesStore, erro
 	if err != nil {
 		return nil, err
 	}
+	if err := root.Mkdir("sub", 0o755); err != nil && !os.IsExist(err) {
+		_ = root.Close()
+		return nil, err
+	}
 	return &rhCrashWriteFilesStore{root: root}, nil
 }
 
@@ -484,7 +492,10 @@ func (s *rhCrashWriteFilesStore) Put(key string, value []byte) error {
 	if len(value) > DefaultMaxGeneratedFileBytes {
 		return ErrGeneratedOutputLimit
 	}
-	return WriteFiles(s.root, []GeneratedFile{{Name: key + ".pwk.go", Content: value}})
+	return WriteFiles(s.root, []GeneratedFile{
+		{Name: "sub/" + key + "_aux.pwk.go", Content: value},
+		{Name: key + ".pwk.go", Content: value},
+	})
 }
 
 func (s *rhCrashWriteFilesStore) Get(key string) ([]byte, bool) {

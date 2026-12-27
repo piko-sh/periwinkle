@@ -987,3 +987,23 @@ func TestStringTableSetSpillHint(t *testing.T) {
 		require.Equal(t, uint32(maxRetainedStringTableEntries), table.spillHint)
 	})
 }
+
+func TestStringTableRebuildsMissingIndex(t *testing.T) {
+	t.Parallel()
+	for _, untagged := range []bool{false, true} {
+		var table StringTable
+		var references []uint32
+		for index := range 20 {
+			references = append(references, table.Intern("s"+strconv.Itoa(index)))
+		}
+		table.index = nil
+		if untagged {
+			reference := table.internSpilledUntagged("s7", indexHash("s7", &table.hashKeys))
+			require.Equal(t, references[7], reference, "a rebuilt index must find known strings")
+		}
+		require.Equal(t, uint32(21), table.Intern("fresh"), "untagged %t", untagged)
+		for index, reference := range references {
+			require.Equal(t, reference, table.Intern("s"+strconv.Itoa(index)), "a rebuilt index changed a reference")
+		}
+	}
+}

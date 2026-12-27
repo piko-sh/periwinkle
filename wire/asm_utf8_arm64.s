@@ -25,6 +25,8 @@
 // utf8ValidateNEON validates UTF-8 bytes and reports whether all bytes are ASCII.
 //
 //rocq:abi go
+//rocq:premise data_min data_len >= 16
+//rocq:premise data_no_wrap data_base + data_len >= data_base
 //rocq:preserves R28 R29
 //rocq:writes none
 //rocq:terminates

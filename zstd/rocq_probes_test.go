@@ -30,6 +30,7 @@ import (
 )
 
 //rocq:agrees reference=linux/amd64@default claim=P-ZSTD-SIMD
+//rocq:inverse probeDeltaDecodeBytes claim=P-ZSTD-SIMD
 func probeDeltaEncodeBytes(input []byte) []byte {
 	data := append([]byte(nil), input...)
 	deltaEncodeBytes(data)
@@ -77,6 +78,41 @@ func probeTranspose(input []byte, rows, columns int) []byte {
 	if len(input) < total {
 		return nil
 	}
+	output := make([]byte, total)
+	transpose(output, input[:total], rows, columns)
+	return output
+}
+
+func generateTransposeStripArgs(seed byte, shapePick uint8) ([]byte, int, int) {
+	shapes := [][2]int{
+		{16, 32},
+		{16, 48},
+		{24, 32},
+		{32, 32},
+		{48, 32},
+		{49, 35},
+		{64, 24},
+		{64, 32},
+		{17, 33},
+		{33, 17},
+	}
+	shape := shapes[int(shapePick)%len(shapes)]
+	rows, columns := shape[0], shape[1]
+	total := rows * columns
+	input := make([]byte, total)
+	for index := range input {
+		input[index] = seed ^ byte(index*29+index>>2)
+	}
+	return input, rows, columns
+}
+
+//rocq:generator params=input,rows,columns generateTransposeStripArgs
+//rocq:agrees reference=linux/amd64@default claim=P-ZSTD-SIMD
+func probeTransposeStrip(input []byte, rows, columns int) []byte {
+	if rows <= 0 || columns <= 0 || len(input) < rows*columns {
+		return nil
+	}
+	total := rows * columns
 	output := make([]byte, total)
 	transpose(output, input[:total], rows, columns)
 	return output
@@ -457,6 +493,13 @@ func TestRocqProbes(t *testing.T) {
 	matrix := []byte{1, 2, 3, 4, 5, 6}
 	want := []byte{1, 4, 2, 5, 3, 6}
 	require.Equal(t, want, probeTranspose(matrix, 2, 3), "transpose")
+	for shapePick := range uint8(10) {
+		input, rows, cols := generateTransposeStripArgs(0x5c, shapePick)
+		got := probeTransposeStrip(input, rows, cols)
+		ref := make([]byte, rows*cols)
+		transposeGo(ref, input, rows, cols)
+		require.Equal(t, ref, got, "transpose strip shapePick=%d (%dx%d)", shapePick, rows, cols)
+	}
 	for _, columns := range []uint16{0, 1, 3, 7, 15, 23, 31, 63, 127, 255, 511} {
 		require.True(t, probeTransposeInvolution(0x3c, 19, columns), "transpose involution failed for columns=%d", columns+1)
 	}

@@ -87,26 +87,31 @@ func validateUTF8Pure(data []byte) (valid, allASCII bool) {
 //rocq:ensures 0 <= result.0 && result.0 <= len(data) claim=P-SLAB-STRING
 //rocq:ensures result.1 ==> (forall i in [0, len(data)): old(data[i]) < 128) claim=P-SLAB-STRING
 func isAllASCIIPure(data []byte) (index int, allASCII bool) {
-	for index+utf8ASCIIBlockBytes <= len(data) {
-		first := binary.LittleEndian.Uint64(data[index:])
-		second := binary.LittleEndian.Uint64(data[index+utf8ASCIIWordBytes:])
-		third := binary.LittleEndian.Uint64(data[index+utf8ASCIIThirdWordOffset:])
-		fourth := binary.LittleEndian.Uint64(data[index+utf8ASCIIFourthWordOffset:])
+	remaining := data
+	for len(remaining) >= utf8ASCIIBlockBytes {
+		block := (*[utf8ASCIIBlockBytes]byte)(remaining)
+		first := binary.LittleEndian.Uint64(block[0:])
+		second := binary.LittleEndian.Uint64(block[utf8ASCIIWordBytes:])
+		third := binary.LittleEndian.Uint64(block[utf8ASCIIThirdWordOffset:])
+		fourth := binary.LittleEndian.Uint64(block[utf8ASCIIFourthWordOffset:])
 		if (first|second|third|fourth)&utf8ASCIIWordMask != 0 {
 			return index, false
 		}
+		remaining = remaining[utf8ASCIIBlockBytes:]
 		index += utf8ASCIIBlockBytes
 	}
-	for index+utf8ASCIIWordBytes <= len(data) {
-		if binary.LittleEndian.Uint64(data[index:])&utf8ASCIIWordMask != 0 {
+	for len(remaining) >= utf8ASCIIWordBytes {
+		if binary.LittleEndian.Uint64(remaining)&utf8ASCIIWordMask != 0 {
 			return index, false
 		}
+		remaining = remaining[utf8ASCIIWordBytes:]
 		index += utf8ASCIIWordBytes
 	}
-	for ; index < len(data); index++ {
-		if data[index] >= utf8.RuneSelf {
+	for _, value := range remaining {
+		if value >= utf8.RuneSelf {
 			return index, false
 		}
+		index++
 	}
 	return index, true
 }

@@ -1,0 +1,105 @@
+schema: rh.conformance/1
+policy: PWKD1
+title: PWKD1 logical digest value parity and cross-walker MaxDepth agreement
+
+sources:
+  pwkd1:
+    title: "PWKD1 logical digests reference"
+    copy: reference/pwkd1.md
+    sections: ["Encoding", "Recursion and sharing"]
+
+flows:
+  valueParity:
+    enter: a dynamic value kind selector, scalar/time/string fields, and whether to use negative zero
+    leave: whether owned WriteValue and borrowed WriteValueView refused or produced matching digests
+    takes:
+      kind: int
+      flag: bool
+      signed: int
+      negZero: bool
+      offset: int
+      text: text
+    gives:
+      ownedRefused: bool
+      viewRefused: bool
+      ownedHex: text
+      viewHex: text
+
+  nullMapDepth:
+    enter: a MaxDepth limit from 1 to 4 with a map containing a null entry at depth MaxDepth
+    leave: acceptance observations from CollectValue, ValueVerifier, DecodeWithLimits, WriteValueView, and JSON rendering
+    takes:
+      maxDepth: int
+    gives:
+      collectAccepted: bool
+      verifyAccepted: bool
+      decodeAccepted: bool
+      digestAccepted: bool
+      jsonAccepted: bool
+
+inputs:
+  valNull: {kind: 0, flag: false, signed: 0, negZero: false, offset: 0, text: ""}
+  valNegZero: {kind: 4, flag: false, signed: 0, negZero: true, offset: 0, text: ""}
+  valTimeUTC: {kind: 7, flag: false, signed: 123456, negZero: false, offset: 0, text: ""}
+  valTimeOffset: {kind: 7, flag: false, signed: 123456, negZero: false, offset: 3600, text: ""}
+  valMapNull: {kind: 9, flag: true, signed: -7, negZero: false, offset: 0, text: "alpha"}
+  valInvalidUTF8: {kind: 5, flag: false, signed: 0, negZero: false, offset: 0, text: {hex: "ff61"}}
+  depth1: {maxDepth: 1}
+  depth2: {maxDepth: 2}
+  depth3: {maxDepth: 3}
+
+rules:
+  - id: owned-view-parity
+    level: must
+    flow: valueParity
+    from: {source: pwkd1, section: "Encoding"}
+    quote: "Negative zero hashes as zero and every NaN as one NaN."
+    reading: Owned WriteValue and borrowed WriteValueView agree on acceptance and exact SHA-256 digest bytes across all Value kinds, canonical floats, timestamps, and maps.
+    when: kind >= 0 && kind <= 9
+    then:
+      - ownedRefused == viewRefused
+      - ownedHex == viewHex
+    always: [valNull, valNegZero, valTimeUTC, valTimeOffset, valMapNull, valInvalidUTF8]
+    controls:
+      - {input: valInvalidUTF8, gives: {ownedRefused: true, viewRefused: true, ownedHex: "", viewHex: ""}}
+    must-refuse:
+      - {input: valNegZero, gives: {ownedRefused: false, viewRefused: true, ownedHex: "aa", viewHex: "aa"}}
+      - {input: valNegZero, gives: {ownedRefused: false, viewRefused: false, ownedHex: "aa", viewHex: "bb"}}
+
+  - id: invalid-utf8-refused
+    level: must
+    flow: valueParity
+    from: {source: pwkd1, section: "Encoding"}
+    quote: "Invalid UTF-8 has no digest (`digest.ErrInvalidUTF8`)."
+    reading: Invalid UTF-8 strings are refused by both owned and borrowed value digest paths.
+    when: kind == 5 && length(text) >= 1 && text[0] == 255
+    then:
+      - ownedRefused == true
+      - viewRefused == true
+    always: [valInvalidUTF8]
+    controls:
+      - {input: valNull, gives: {ownedRefused: false, viewRefused: false, ownedHex: "6fece81dd2af22b213ef6d892461a99ba30a082048490ebc33a4a36d471b3fee", viewHex: "6fece81dd2af22b213ef6d892461a99ba30a082048490ebc33a4a36d471b3fee"}}
+    must-refuse:
+      - {input: valInvalidUTF8, gives: {ownedRefused: false, viewRefused: true, ownedHex: "", viewHex: ""}}
+      - {input: valInvalidUTF8, gives: {ownedRefused: true, viewRefused: false, ownedHex: "", viewHex: ""}}
+
+  - id: null-map-depth-parity
+    level: must
+    flow: nullMapDepth
+    from: {source: pwkd1, section: "Recursion and sharing"}
+    quote: "The frame function uses the verification limit."
+    reading: A map containing a null entry at depth MaxDepth is accepted consistently by CollectValue, ValueVerifier, DecodeWithLimits, WriteValueView, and JSON rendering.
+    when: maxDepth >= 1 && maxDepth <= 4
+    then:
+      - collectAccepted == true
+      - verifyAccepted == true
+      - decodeAccepted == true
+      - digestAccepted == true
+      - jsonAccepted == true
+    always: [depth1, depth2, depth3]
+    must-refuse:
+      - {input: depth1, gives: {collectAccepted: false, verifyAccepted: true, decodeAccepted: true, digestAccepted: true, jsonAccepted: true}}
+      - {input: depth1, gives: {collectAccepted: true, verifyAccepted: false, decodeAccepted: true, digestAccepted: true, jsonAccepted: true}}
+      - {input: depth1, gives: {collectAccepted: true, verifyAccepted: true, decodeAccepted: false, digestAccepted: true, jsonAccepted: true}}
+      - {input: depth1, gives: {collectAccepted: true, verifyAccepted: true, decodeAccepted: true, digestAccepted: false, jsonAccepted: true}}
+      - {input: depth1, gives: {collectAccepted: true, verifyAccepted: true, decodeAccepted: true, digestAccepted: true, jsonAccepted: false}}

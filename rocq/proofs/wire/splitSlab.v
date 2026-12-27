@@ -81,8 +81,9 @@ Proof.
     split; [| exact I].
     rh_open_entry_fn body exported_entry.
     rh_unpack_pre splitSlab_pre.
-    rh_split_slice_reg.
-    all: repeat first [rh_step_one | rh_step_alloc].
+    rh_prepare_owned_slice.
+    all: rh_note_owned_header.
+    all: repeat first [rh_step_slice_entry | rh_step_one | rh_step_alloc].
     all: cbn [GoEffects.ret_post GoEffects.arity GoEffects.spec_post
               EntryHeap.with_entry];
       split; [rh_values_match_close |];
@@ -113,10 +114,13 @@ Proof.
   destruct splitSlab_all as (Hholds & Hnopanic & _).
   split; [| split; [| split]].
   - intros args heap results finalHeap Hpre Hrun.
+    apply rh_decided_guard; [apply Z_lt_dec |].
     exact (proj1 (Hholds args heap results finalHeap Hpre Hrun)).
   - intros args heap results finalHeap Hpre Hrun.
+    apply rh_decided_guard; [apply Z.eq_dec |].
     exact (proj1 (proj2 (Hholds args heap results finalHeap Hpre Hrun))).
   - intros args heap results finalHeap Hpre Hrun.
+    apply rh_decided_guard; [apply Z.eq_dec |].
     exact (proj2 (proj2 (Hholds args heap results finalHeap Hpre Hrun))).
   - exact Hnopanic.
 Qed.

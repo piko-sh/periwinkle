@@ -39,7 +39,8 @@ const (
 	// DefaultMaxSchemaBytes caps one schema source at 16 MiB.
 	DefaultMaxSchemaBytes = parser.DefaultMaxSchemaBytes
 
-	// DefaultMaxTokens caps one schema at one million tokens, counting comments.
+	// DefaultMaxTokens caps the entry file and all its imports together at one million
+	// tokens, counting comments.
 	DefaultMaxTokens = parser.DefaultMaxTokens
 
 	// DefaultMaxTypeDepth caps type expression and struct nesting at 32 levels.
@@ -211,7 +212,8 @@ func WithMaxSchemaBytes(limit int) ParseOption {
 	}
 }
 
-// WithMaxTokens limits tokens and comments per schema.
+// WithMaxTokens limits the combined tokens and comments of the entry file and all its
+// imports.
 //
 // Takes limit (int) which uses DefaultMaxTokens when non-positive.
 //

@@ -446,7 +446,7 @@ func (e *emitter) verifyCursorArguments(address bool) []ast.Expr {
 		result = append(result, cursorArgument(sharedCursorID, e.rootUsesSharedCursor()))
 	}
 	if e.schema.UsesValue {
-		result = append(result, cursorArgument(valueVerifierID, true))
+		result = append(result, cursorArgument(valueVerifierID, e.rootUsesValue()))
 	}
 	return result
 }

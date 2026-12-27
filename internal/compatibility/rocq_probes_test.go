@@ -330,6 +330,50 @@ func hasCompatibilityCode(errors []CompatibilityError, code string) bool {
 	return false
 }
 
+func generateEvolvedSchemaPair(basePick, mutationPick uint8) (*schema.Schema, *schema.Schema, bool) {
+	oldSchema := buildProbeValidSchema(basePick)
+	newSchema := buildProbeValidSchema(basePick)
+	switch mutationPick % 4 {
+	case 0:
+		nextEpoch := uint32(1)
+		if basePick%3 == 1 {
+			nextEpoch = 2
+		}
+		newSchema.Records[0].Fields = append(newSchema.Records[0].Fields, schema.FieldDeclaration{
+			Name:  "AddedNote",
+			Type:  schema.TypeExpression{Kind: schema.TypeString},
+			Since: nextEpoch,
+		})
+		return oldSchema, newSchema, true
+	case 1:
+		newSchema.Records[0].Fields[1].Deprecated = true
+		return oldSchema, newSchema, true
+	case 2:
+		oldSchema.Records[0].Fields[1].Deprecated = true
+		return oldSchema, newSchema, false
+	default:
+		newSchema.Records[0].Fields = append(newSchema.Records[0].Fields, schema.FieldDeclaration{
+			Name:  "BreakingField",
+			Type:  schema.TypeExpression{Kind: schema.TypeScalar, Scalar: schema.ScalarU32},
+			Since: 0,
+		})
+		return oldSchema, newSchema, false
+	}
+}
+
+//rocq:generator params=oldSchema,newSchema,wantCompatible generateEvolvedSchemaPair
+//rocq:ensures result claim=P-COMPAT-EVOLVE
+func rhProbeCoupledSchemaEvolution(oldSchema, newSchema *schema.Schema, wantCompatible bool) bool {
+	if oldSchema == nil || newSchema == nil {
+		return true
+	}
+	errs := Check(oldSchema, newSchema)
+	if wantCompatible {
+		return len(errs) == 0
+	}
+	return len(errs) > 0
+}
+
 func TestRocqProbesCompatibility(t *testing.T) {
 	for pick := range uint8(3) {
 		require.True(t, rhProbeOptimalStructWireSize(pick), "optimal pick=%d", pick)
@@ -344,6 +388,11 @@ func TestRocqProbesCompatibility(t *testing.T) {
 		for mutationPick := range uint8(7) {
 			require.True(t, rhProbeCheckCompatibilityReflexive(schemaPick, mutationPick),
 				"schemaPick=%d mutationPick=%d", schemaPick, mutationPick)
+		}
+		for mutationPick := range uint8(4) {
+			oldSchema, newSchema, wantCompat := generateEvolvedSchemaPair(schemaPick, mutationPick)
+			require.True(t, rhProbeCoupledSchemaEvolution(oldSchema, newSchema, wantCompat),
+				"coupled evolution schemaPick=%d mutationPick=%d", schemaPick, mutationPick)
 		}
 	}
 }

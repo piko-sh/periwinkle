@@ -35,6 +35,8 @@ import (
 // Takes activeLimits (*wire.VerifyLimits) which supplies normalised verification limits.
 //
 // Returns error which reports the first invalid value, reference, limit or padding error.
+//
+//rocq:requires definition != nil && jsonSchema != nil && frame != nil && activeLimits != nil claim=P-INSPECT-JSON
 func verifyInspectValues(
 	definition *schema.Schema,
 	jsonSchema *wire.JSONSchema,
@@ -47,11 +49,12 @@ func verifyInspectValues(
 		return verifyInspectValuesWithDynamic(definition, jsonSchema, buffer, frame, vectors, activeLimits)
 	}
 	checker := inspectValueChecker{
-		definition: definition,
-		jsonSchema: jsonSchema,
-		frame:      *frame,
-		verifier:   nil,
-		strict:     activeLimits.Mode == wire.VerifyStrictCanonical,
+		definition:     definition,
+		jsonSchema:     jsonSchema,
+		frame:          *frame,
+		verifier:       nil,
+		maxSliceLength: activeLimits.MaxSliceLength,
+		strict:         activeLimits.Mode == wire.VerifyStrictCanonical,
 	}
 	return checker.checkFrame(vectors)
 }
@@ -68,6 +71,8 @@ func verifyInspectValues(
 // Takes activeLimits (*wire.VerifyLimits) which supplies caller-configured limits.
 //
 // Returns error which reports any malformed value table, record, vector or limit error.
+//
+//rocq:requires definition != nil && jsonSchema != nil && frame != nil && activeLimits != nil claim=P-INSPECT-JSON
 func verifyInspectValuesWithDynamic(
 	definition *schema.Schema,
 	jsonSchema *wire.JSONSchema,
@@ -106,11 +111,12 @@ func verifyInspectValuesWithDynamic(
 		return err
 	}
 	checker := inspectValueChecker{
-		definition: definition,
-		jsonSchema: jsonSchema,
-		frame:      *frame,
-		verifier:   &verifier,
-		strict:     activeLimits.Mode == wire.VerifyStrictCanonical,
+		definition:     definition,
+		jsonSchema:     jsonSchema,
+		frame:          *frame,
+		verifier:       &verifier,
+		maxSliceLength: activeLimits.MaxSliceLength,
+		strict:         activeLimits.Mode == wire.VerifyStrictCanonical,
 	}
 	if err := checker.checkFrame(vectors); err != nil {
 		return err
@@ -123,6 +129,9 @@ func verifyInspectValuesWithDynamic(
 // Takes reference (uint32) which is 0 for null or a 1-based node reference.
 //
 // Returns error which reports an invalid reference, cycle, blob order or depth error.
+//
+//rocq:requires self != nil claim=P-INSPECT-JSON
+//rocq:ensures reference == 0 ==> result == nil claim=P-INSPECT-JSON
 func (c *inspectValueChecker) checkDynamicValue(reference uint32) error {
 	if reference == 0 {
 		return nil
@@ -143,16 +152,23 @@ func (c *inspectValueChecker) checkDynamicValue(reference uint32) error {
 // Returns []byte which aliases buffer, or nil for an absent or empty section.
 // Returns uint32 which counts the elements, or zero for an absent or empty section.
 // Returns error which is wire.ErrBoundsViolation when the section extends past buffer.
+//
+//rocq:inline callers=verifyInspectValuesWithDynamic claim=P-PERF-INLINE
+//rocq:allocates 0 claim=P-PERF-ZEROALLOC
+//rocq:borrows result.0 from=buffer claim=P-INSPECT-JSON
+//rocq:ensures result.2 != nil ==> len(result.0) == 0 && result.1 == 0 claim=P-INSPECT-JSON
+//rocq:ensures int(slot) >= len(sections) ==> len(result.0) == 0 && result.2 == nil claim=P-INSPECT-JSON
+//rocq:ensures len(result.0) <= len(buffer) claim=P-INSPECT-JSON
 func inspectSectionSlice(buffer []byte, sections []wire.SectionMeta, slot uint16) ([]byte, uint32, error) {
 	if int(slot) >= len(sections) {
 		return nil, 0, nil
 	}
 	meta := sections[slot]
-	if !meta.Present || meta.ByteLength == 0 {
+	if !meta.Present || meta.ByteLength == 0 && meta.Count == 0 {
 		return nil, 0, nil
 	}
 	end := uint64(meta.Offset) + uint64(meta.ByteLength)
-	if end > uint64(len(buffer)) {
+	if end > uint64(len(buffer)) || meta.ByteLength == 0 {
 		return nil, 0, wire.ErrBoundsViolation
 	}
 	return buffer[meta.Offset:end], meta.Count, nil

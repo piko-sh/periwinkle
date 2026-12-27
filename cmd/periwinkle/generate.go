@@ -27,6 +27,7 @@ import (
 	"io"
 	"io/fs"
 	"math"
+	"math/bits"
 	"strings"
 
 	"piko.sh/safedisk"
@@ -35,6 +36,9 @@ import (
 )
 
 const (
+	// generatedBaseOptions counts the fixed options before surface overrides.
+	generatedBaseOptions = 7
+
 	// generateErrorFormat reports a generate failure with the command prefix.
 	generateErrorFormat = "periwinkle generate: %v\n"
 
@@ -102,6 +106,10 @@ const (
 
 	// explicitAccessors records an explicit --accessors flag.
 	explicitAccessors
+
+	// explicitSurfaceLimit is one bit past the last surface flag. Keep it last so that every
+	// flag above stays below it.
+	explicitSurfaceLimit
 )
 
 // existingState classifies an existing output file during --check or --diff.
@@ -218,8 +226,15 @@ type generateFlags struct {
 //
 // Returns []periwinkle.GenerateOption which configures generation within the remaining
 // budget.
+//
+//rocq:requires remaining > 0 claim=P-CLI-EXIT
 func (f generateFlags) generateOptions(remaining int) []periwinkle.GenerateOption {
-	options := []periwinkle.GenerateOption{
+	mask := f.explicitSurface & (explicitSurfaceLimit - 1)
+	if mask&explicitDecodeMode != 0 {
+		mask &^= explicitDecode
+	}
+	options := make([]periwinkle.GenerateOption, 0, generatedBaseOptions+bits.OnesCount16(uint16(mask)))
+	options = append(options,
 		periwinkle.WithMaxGeneratedFileBytes(f.maxGeneratedFileBytes),
 		periwinkle.WithMaxGeneratedTotalBytes(remaining),
 		periwinkle.WithEmitTests(f.emitTests),
@@ -227,18 +242,21 @@ func (f generateFlags) generateOptions(remaining int) []periwinkle.GenerateOptio
 		periwinkle.WithEmitDigest(f.emitDigest),
 		periwinkle.WithPackageOverride(f.inputs.packageName),
 		periwinkle.WithFilePrefix(f.prefix),
-	}
-	return f.appendSurfaceOptions(options)
+	)
+	return f.appendSurfaceOptions(options, mask)
 }
 
 // appendSurfaceOptions appends only the surface overrides explicitly passed on the CLI so
 // defaults from a schema's emit block remain intact when flags are omitted.
 //
 // Takes options ([]periwinkle.GenerateOption) which holds the base generation options.
+// Takes mask (generateSurfaceMask) which selects one bit per emitted option.
 //
 // Returns []periwinkle.GenerateOption which includes any explicit CLI surface overrides.
-func (f generateFlags) appendSurfaceOptions(options []periwinkle.GenerateOption) []periwinkle.GenerateOption {
-	mask := f.explicitSurface
+//
+//rocq:requires mask < explicitSurfaceLimit claim=P-CLI-EXIT
+//rocq:requires (mask & explicitDecodeMode) == 0 || (mask & explicitDecode) == 0 claim=P-CLI-EXIT
+func (f generateFlags) appendSurfaceOptions(options []periwinkle.GenerateOption, mask generateSurfaceMask) []periwinkle.GenerateOption {
 	if mask&explicitPartialViews != 0 {
 		options = append(options, periwinkle.WithEmitPartialViews(f.emitPartialViews))
 	}
@@ -278,7 +296,13 @@ func (f generateFlags) appendSurfaceOptions(options []periwinkle.GenerateOption)
 // Takes err (error) which supplies the error to classify.
 //
 // Returns int which gives the command exit status.
+//
+//rocq:ensures result == exitUsage || result == exitFailure || result == exitInternal claim=P-CLI-EXIT
+//rocq:ensures err == nil ==> result == exitInternal claim=P-CLI-EXIT
 func (f generateFlags) classifyGenerationError(err error) int {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return exitInternal
+	}
 	if errors.Is(err, periwinkle.ErrIncompatibleGenerateOptions) {
 		return exitUsage
 	}
@@ -291,6 +315,33 @@ func (f generateFlags) classifyGenerationError(err error) int {
 	return exitInternal
 }
 
+// reportGenerationError reports the failure of a single schema or lineage.
+//
+// A vet error prints its own diagnostics. Any other error prints with the input path.
+//
+// Takes path (string) which names the schema file or lineage directory.
+// Takes err (error) which gives the failure to report.
+// Takes stderr (io.Writer) which receives diagnostics.
+//
+// Returns int which gives the command exit status.
+//
+//rocq:requires ctx != nil && stderr != nil && err != nil claim=P-CLI-EXIT
+//rocq:ensures result == exitUsage || result == exitFailure || result == exitInternal claim=P-CLI-EXIT
+func (f generateFlags) reportGenerationError(ctx context.Context, path string, err error, stderr io.Writer) int {
+	if vetErr, ok := errors.AsType[*periwinkle.VetError](err); ok && vetErr != nil {
+		printDiagnostics(ctx, vetErr.Diagnostics, stderr)
+		if ctx.Err() != nil {
+			return exitInternal
+		}
+		return exitFailure
+	}
+	fmt.Fprintf(stderr, "periwinkle generate: %s: %v\n", path, err)
+	if ctx.Err() != nil {
+		return exitInternal
+	}
+	return f.classifyGenerationError(err)
+}
+
 // runGenerate handles `periwinkle generate`.
 //
 // Takes arguments ([]string) which lists the command arguments.
@@ -298,6 +349,9 @@ func (f generateFlags) classifyGenerationError(err error) int {
 // Takes stderr (io.Writer) which receives diagnostics.
 //
 // Returns int which gives the command exit status.
+//
+//rocq:requires ctx != nil && stdout != nil && stderr != nil claim=P-CLI-EXIT
+//rocq:ensures exitSuccess <= result && result <= exitInternal claim=P-CLI-EXIT
 func runGenerate(ctx context.Context, arguments []string, stdout, stderr io.Writer) int {
 	configuration, fileArguments, code, proceed := parseGenerateFlags(arguments, stderr)
 	if !proceed {
@@ -338,6 +392,8 @@ func runGenerate(ctx context.Context, arguments []string, stdout, stderr io.Writ
 // Takes stderr (io.Writer) which receives diagnostics.
 //
 // Returns int which gives the command exit status.
+//
+//rocq:requires ctx != nil && stderr != nil && (!configuration.diff || stdout != nil) claim=P-CLI-EXIT
 func publishGeneratedFiles(
 	ctx context.Context,
 	configuration generateFlags,
@@ -359,6 +415,11 @@ func publishGeneratedFiles(
 // Returns []string which lists the remaining input paths.
 // Returns int which gives the exit status when the command stops.
 // Returns bool which reports whether the command should run.
+//
+//rocq:requires stderr != nil claim=P-CLI-EXIT
+//rocq:ensures result.2 == exitSuccess || result.2 == exitUsage claim=P-CLI-EXIT
+//rocq:ensures result.3 ==> result.2 == exitSuccess claim=P-CLI-EXIT
+//rocq:generator []string generateParsedOperands
 func parseGenerateFlags(arguments []string, stderr io.Writer) (generateFlags, []string, int, bool) {
 	var configuration generateFlags
 	flagSet := flag.NewFlagSet("generate", flag.ContinueOnError)
@@ -413,6 +474,9 @@ func parseGenerateFlags(arguments []string, stderr io.Writer) (generateFlags, []
 // Takes flagSet (*flag.FlagSet) which holds the parsed command flags.
 //
 // Returns generateSurfaceMask which marks each explicitly supplied surface flag.
+//
+//rocq:requires flagSet != nil claim=P-CLI-EXIT
+//rocq:ensures result < explicitSurfaceLimit claim=P-CLI-EXIT
 func collectExplicitSurfaceFlags(flagSet *flag.FlagSet) generateSurfaceMask {
 	var mask generateSurfaceMask
 	flagSet.Visit(func(visited *flag.Flag) {
@@ -452,6 +516,10 @@ func collectExplicitSurfaceFlags(flagSet *flag.FlagSet) generateSurfaceMask {
 // Takes stderr (io.Writer) which receives usage diagnostics.
 //
 // Returns bool which reports whether the surface flags are valid.
+//
+//rocq:requires configuration != nil && stderr != nil claim=P-CLI-EXIT
+//rocq:ensures result ==> configuration.accessors <= periwinkle.AccessorsAll && configuration.decodeMode != periwinkle.DecodeModeDefault claim=P-CLI-EXIT
+//rocq:generator params=accessorsValue,decodeModeValue generateSurfacePair
 func validateGenerateSurfaceFlags(
 	configuration *generateFlags,
 	accessorsValue, decodeModeValue string,
@@ -483,6 +551,10 @@ func validateGenerateSurfaceFlags(
 //
 // Returns periwinkle.DecodeMode which gives the parsed decode mode.
 // Returns error which wraps errUnknownDecodeMode for an unknown value.
+//
+//rocq:ensures result.1 != nil ==> result.0 == 0 claim=P-CLI-EXIT
+//rocq:ensures result.1 == nil ==> result.0 == periwinkle.DecodeModeFull || result.0 == periwinkle.DecodeModeRoot || result.0 == periwinkle.DecodeModeNone claim=P-CLI-EXIT
+//rocq:ensures value == "" ==> result.1 != nil claim=P-CLI-EXIT
 func parseDecodeMode(value string) (periwinkle.DecodeMode, error) {
 	switch strings.TrimSpace(value) {
 	case "full":
@@ -504,6 +576,10 @@ func parseDecodeMode(value string) (periwinkle.DecodeMode, error) {
 // Returns periwinkle.AccessorSet which lists the selected accessor families.
 // Returns error which wraps errEmptyAccessorItem for an empty item or
 // errUnknownAccessorFamily for an unknown family.
+//
+//rocq:ensures result.1 != nil ==> result.0 == 0 claim=P-CLI-EXIT
+//rocq:ensures result.0 <= periwinkle.AccessorsAll claim=P-CLI-EXIT
+//rocq:ensures value == "" ==> result.1 == nil && result.0 == 0 claim=P-CLI-EXIT
 func parseAccessors(value string) (periwinkle.AccessorSet, error) {
 	switch strings.TrimSpace(value) {
 	case "all":
@@ -544,6 +620,8 @@ func parseAccessors(value string) (periwinkle.AccessorSet, error) {
 //
 // Returns []periwinkle.GeneratedFile which lists outputs with unique relative paths.
 // Returns int which gives the command exit status.
+//
+//rocq:requires ctx != nil && stderr != nil claim=P-CLI-EXIT
 func buildGeneratedFiles(ctx context.Context,
 	configuration generateFlags,
 	paths []string,
@@ -564,14 +642,12 @@ func buildGeneratedFiles(ctx context.Context,
 		}
 		result, err := periwinkle.GenerateWithDiagnosticsContext(ctx, parsed, configuration.generateOptions(remainingOutput)...)
 		if err != nil {
-			if vetErr, ok := errors.AsType[*periwinkle.VetError](err); ok {
-				printDiagnostics(ctx, vetErr.Diagnostics, stderr)
-				return nil, exitFailure
-			}
-			fmt.Fprintf(stderr, "periwinkle generate: %s: %v\n", schemaPath, err)
-			return nil, configuration.classifyGenerationError(err)
+			return nil, configuration.reportGenerationError(ctx, schemaPath, err, stderr)
 		}
 		printDiagnostics(ctx, result.Diagnostics, stderr)
+		if ctx.Err() != nil {
+			return nil, exitInternal
+		}
 		files := result.Files
 		for index := range files {
 			name := files[index].Name
@@ -584,7 +660,51 @@ func buildGeneratedFiles(ctx context.Context,
 			allFiles = append(allFiles, files[index])
 		}
 	}
+	if ctx.Err() != nil {
+		return nil, exitInternal
+	}
 	return allFiles, exitSuccess
+}
+
+// verifyGeneratedFilesLoop compares each generated file with the output under sandbox and
+// reports every stale or missing file.
+//
+// Takes configuration (generateFlags) which supplies the read limits and the diff choice.
+// Takes sandbox (safedisk.Sandbox) which controls file access, or is nil when the output
+// directory is missing.
+// Takes files ([]periwinkle.GeneratedFile) which lists the generated files.
+// Takes stdout (io.Writer) which receives command output.
+// Takes stderr (io.Writer) which receives diagnostics.
+//
+// Returns bool which reports whether any file checked so far is stale or missing.
+// Returns error which reports cancellation, a read failure or an output failure.
+func verifyGeneratedFilesLoop(
+	ctx context.Context,
+	configuration generateFlags,
+	sandbox safedisk.Sandbox,
+	files []periwinkle.GeneratedFile,
+	stdout, stderr io.Writer,
+) (bool, error) {
+	remaining := int64(configuration.maxGeneratedTotalBytes)
+	stale := false
+	for index := range files {
+		if err := context.Cause(ctx); err != nil {
+			return stale, err
+		}
+		file := files[index]
+		existing, state, readErr := readExistingForCheck(sandbox, file, configuration.diff, &remaining, int64(configuration.maxGeneratedFileBytes))
+		if readErr != nil {
+			return stale, fmt.Errorf("read %s: %w", file.Name, readErr)
+		}
+		if state == existingCurrent {
+			continue
+		}
+		stale = true
+		if err := reportStaleFile(ctx, configuration, file, existing, state, stdout, stderr); err != nil {
+			return stale, err
+		}
+	}
+	return stale, nil
 }
 
 // verifyGeneratedFiles compares generated bytes with existing output files.
@@ -598,38 +718,26 @@ func buildGeneratedFiles(ctx context.Context,
 // Takes stderr (io.Writer) which receives diagnostics.
 //
 // Returns int which gives the command exit status.
+//
+//rocq:requires ctx != nil && stderr != nil && (!configuration.diff || stdout != nil) claim=P-CLI-EXIT
 func verifyGeneratedFiles(ctx context.Context,
 	configuration generateFlags,
 	files []periwinkle.GeneratedFile,
 	stdout, stderr io.Writer,
 ) int {
+	if ctx.Err() != nil {
+		return exitInternal
+	}
+	if err := periwinkle.ValidateOutputPaths(ctx, files); err != nil {
+		fmt.Fprintf(stderr, "periwinkle generate: %v\n", err)
+		return classifyReadError(err)
+	}
 	sandbox, err := openDirectorySandbox(configuration.inputs.rootDirectory, configuration.outputDirectory, safedisk.ModeReadOnly, false)
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+	if err != nil && !onlyFileError(err, fs.ErrNotExist) {
 		fmt.Fprintf(stderr, "periwinkle generate: open %s: %v\n", configuration.outputDirectory, err)
 		return classifyReadError(err)
 	}
-
-	remaining := int64(configuration.maxGeneratedTotalBytes)
-	stale := false
-	var operationErr error
-	for index := range files {
-		if operationErr = context.Cause(ctx); operationErr != nil {
-			break
-		}
-		file := files[index]
-		existing, state, readErr := readExistingForCheck(sandbox, file, configuration.diff, &remaining, int64(configuration.maxGeneratedFileBytes))
-		if readErr != nil {
-			operationErr = fmt.Errorf("read %s: %w", file.Name, readErr)
-			break
-		}
-		if state == existingCurrent {
-			continue
-		}
-		stale = true
-		if operationErr = reportStaleFile(ctx, configuration, file, existing, state, stdout, stderr); operationErr != nil {
-			break
-		}
-	}
+	stale, operationErr := verifyGeneratedFilesLoop(ctx, configuration, sandbox, files, stdout, stderr)
 	if sandbox != nil {
 		operationErr = errors.Join(operationErr, sandbox.Close())
 	}
@@ -660,6 +768,8 @@ func verifyGeneratedFiles(ctx context.Context,
 // Returns []byte which contains the existing contents when they were read.
 // Returns existingState which classifies the existing file.
 // Returns error which reports an access or read failure.
+//
+//rocq:requires remaining != nil claim=P-CLI-EXIT
 func readExistingForCheck(
 	sandbox safedisk.Sandbox,
 	file periwinkle.GeneratedFile,
@@ -700,6 +810,8 @@ func readExistingForCheck(
 // Takes stderr (io.Writer) which receives diagnostics.
 //
 // Returns error which reports cancellation or an output error.
+//
+//rocq:requires ctx != nil && existingMissing <= state && state <= existingOversized && stderr != nil && (!configuration.diff || stdout != nil) claim=P-CLI-EXIT
 func reportStaleFile(ctx context.Context,
 	configuration generateFlags,
 	file periwinkle.GeneratedFile,
@@ -707,11 +819,16 @@ func reportStaleFile(ctx context.Context,
 	state existingState,
 	stdout, stderr io.Writer,
 ) error {
+	if err := context.Cause(ctx); err != nil {
+		return err
+	}
 	if configuration.diff && state != existingOversized {
 		return writeUnifiedDiff(ctx, stdout, file.Name, existing, file.Content, state == existingStale)
 	}
-	_, err := fmt.Fprintf(stderr, "%s: %s\n", existingStateLabels[state], file.Name)
-	return err
+	if _, err := fmt.Fprintf(stderr, "%s: %s\n", existingStateLabels[state], file.Name); err != nil {
+		return err
+	}
+	return context.Cause(ctx)
 }
 
 // writeGeneratedFiles creates the output directory and replaces each file atomically.
@@ -725,6 +842,8 @@ func reportStaleFile(ctx context.Context,
 // Takes stderr (io.Writer) which receives diagnostics.
 //
 // Returns int which gives the command exit status.
+//
+//rocq:requires ctx != nil && stderr != nil claim=P-CLI-EXIT
 func writeGeneratedFiles(ctx context.Context,
 	rootDirectory string,
 	outputDirectory string,

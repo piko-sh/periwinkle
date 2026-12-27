@@ -234,3 +234,19 @@ func TestJSONDynamicValueRejectsBadTimeOffset(t *testing.T) {
 	_, err := fixture.render(1)
 	require.ErrorIs(t, err, ErrInvalidValue)
 }
+
+func TestJSONDynamicValueNullMapEntryAtMaxDepth(t *testing.T) {
+	t.Parallel()
+	limits := DefaultVerifyLimits(WithMaxDepth(1))
+	table, ref := encodeTestValue(t, MapValue(map[string]Value{"k": NullValue()}), &limits)
+	frame := JSONFrame{
+		StringOffsets:   table.StringOffsets,
+		StringData:      table.StringData,
+		StringCount:     table.StringCount,
+		StringOffsets16: table.StringOffsets16,
+	}
+	walk := jsonValueWalk{walker: &jsonWalker{frame: &frame, maxDepth: 1, maxBytes: 1024}, table: &table}
+	output, err := walk.appendValue(ref, nil, 1)
+	require.NoError(t, err)
+	require.Equal(t, `{"k":null}`, string(output))
+}

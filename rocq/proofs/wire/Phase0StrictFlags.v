@@ -29,6 +29,9 @@ Open Scope Z_scope.
 (**
   [phase0_strict_flags_all] discharges all postconditions, panic-freedom, and progress
   for [validateHeaderStrictFlags] in a single VC pass.
+
+  The generated clauses follow the left-to-right short circuit of Go. The two flag
+  comparisons are only evaluated in strict mode.
 *)
 Local Lemma phase0_strict_flags_all :
   (goal_0 /\ goal_1 /\ goal_2 /\ goal_3) /\ goal_4 /\ nostuck_goal.
@@ -86,7 +89,20 @@ Proof.
       all: try lia.
   - destruct Hboth as (Hcontract & Hnopanic & Hnostuck).
     split; [| split; [exact Hnopanic | exact Hnostuck]].
-    rh_project_from_combined Hcontract.
+    rh_subject_combine.
+    intros args res Hpre Hrun.
+    change (RSE.wrap_u 8 1) with 1.
+    destruct (Z.eq_dec (Sem.result_int res) 0) as [Hok | Herror]; [| tauto].
+    destruct (Hcontract args res Hpre Hrun) as (Hmode & Hutf8 & Hcompact & Hshort).
+    split; [specialize (Hmode Hok); tauto |].
+    destruct (Z.eq_dec (Sem.int args "mode") 1) as [Hstrict | Hstrict]; [| tauto].
+    pose proof (conj Hok Hstrict) as Hstrict_mode.
+    split; [specialize (Hutf8 Hstrict_mode); tauto |].
+    split.
+    + specialize (Hcompact Hstrict_mode).
+      destruct (Bool.bool_dec (Sem.bool args "strictCompact") true); tauto.
+    + specialize (Hshort Hstrict_mode).
+      destruct (Bool.bool_dec (Sem.bool args "strictShort") true); tauto.
 Qed.
 
 (**

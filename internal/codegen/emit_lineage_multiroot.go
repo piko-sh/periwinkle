@@ -99,11 +99,14 @@ func (l *lineageEmitter) withRevisionRoot(revisionIndex int, rootName string, ca
 		l.failWith(fmt.Errorf("%w: V%d does not declare root %q", errInvalidRevision, l.revisions[revisionIndex].Version, rootName))
 		return
 	}
-	savedRoot, savedName := generator.root, generator.rootName
-	generator.root = root
-	generator.rootName = generator.scopedType(root.Name)
+	savedRoot, savedName, savedStamp := generator.root, generator.rootName, generator.scopeStamp
+	generator.selectRoot(root)
 	defer func() {
-		generator.root, generator.rootName = savedRoot, savedName
+		if savedStamp == 0 {
+			generator.root, generator.rootName, generator.scopeStamp = savedRoot, savedName, 0
+			return
+		}
+		generator.selectRoot(savedRoot)
 	}()
 	callback(generator)
 }

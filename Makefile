@@ -31,6 +31,9 @@ ROCQHOPPER_PORTABLE_CONFIG ?= rocqhopper.portable.yaml
 ROCQHOPPER_GOASM_CONFIG ?= hack/rocqhopper/rocqhopper.goasm.yaml
 ROCQHOPPER_ZSTD_CONFIG ?= rocqhopper.yaml
 ROCQHOPPER_CATALOGUE := hack/rocqhopper/claims.yaml
+# SHA-256 digest of the approved periwinkle-rh binary, as printed by build-periwinkle-rh.sh.
+ROCQHOPPER_PROJECT_CHECKER_SHA256 ?= 8b21176d8f44329b0ef9174e71a4e519fd2d680d607de560c899d98ed81cfa24
+export ROCQHOPPER_PROJECT_CHECKER_SHA256
 ROCQHOPPER_REPORTS_DIR ?= .rocqhopper/cache/reports
 ROCQHOPPER_FALSIFY_CACHE ?= .rocqhopper/cache/falsify
 ROCQHOPPER_PORTABLE_PKGS ?= ./wire/digest ./internal/archtest ./internal/schema ./internal/parser ./internal/compatibility ./internal/codegen .
@@ -79,24 +82,31 @@ test-386: ## Run tests with 32-bit integers
 	@cd cmd/periwinkle && GOARCH=386 GOMEMLIMIT=$(GOMEMLIMIT_UNIT) $(GO) test -count=1 ./...
 	@GOARCH=386 GOMEMLIMIT=$(GOMEMLIMIT_UNIT) $(GO) -C zstd test -count=1 ./...
 
+# GOMAXPROCS=1 is set because the Go WebAssembly runtime cannot start a second OS thread.
 .PHONY: test-wasm
 test-wasm: ## Check WebAssembly portability (wasip1/wasm and js/wasm)
 	@if command -v wasmtime >/dev/null 2>&1; then \
-		GOOS=wasip1 GOARCH=wasm GOMEMLIMIT=$(GOMEMLIMIT_UNIT) $(GO) test -exec wasmtime -count=1 ./... && \
-		(cd cmd/periwinkle && GOOS=wasip1 GOARCH=wasm GOMEMLIMIT=$(GOMEMLIMIT_UNIT) $(GO) test -exec wasmtime -count=1 ./...); \
+		GOOS=wasip1 GOARCH=wasm GOMAXPROCS=1 GOMEMLIMIT=$(GOMEMLIMIT_UNIT) $(GO) test -exec wasmtime -count=1 ./... && \
+		(cd cmd/periwinkle && GOOS=wasip1 GOARCH=wasm GOMAXPROCS=1 GOMEMLIMIT=$(GOMEMLIMIT_UNIT) $(GO) test -exec wasmtime -count=1 ./...) && \
+		GOOS=wasip1 GOARCH=wasm GOMAXPROCS=1 GOMEMLIMIT=$(GOMEMLIMIT_UNIT) $(GO) -C zstd test -exec wasmtime -count=1 ./...; \
 	elif command -v wasmer >/dev/null 2>&1; then \
-		GOOS=wasip1 GOARCH=wasm GOMEMLIMIT=$(GOMEMLIMIT_UNIT) $(GO) test -exec wasmer -count=1 ./... && \
-		(cd cmd/periwinkle && GOOS=wasip1 GOARCH=wasm GOMEMLIMIT=$(GOMEMLIMIT_UNIT) $(GO) test -exec wasmer -count=1 ./...); \
+		GOOS=wasip1 GOARCH=wasm GOMAXPROCS=1 GOMEMLIMIT=$(GOMEMLIMIT_UNIT) $(GO) test -exec wasmer -count=1 ./... && \
+		(cd cmd/periwinkle && GOOS=wasip1 GOARCH=wasm GOMAXPROCS=1 GOMEMLIMIT=$(GOMEMLIMIT_UNIT) $(GO) test -exec wasmer -count=1 ./...) && \
+		GOOS=wasip1 GOARCH=wasm GOMAXPROCS=1 GOMEMLIMIT=$(GOMEMLIMIT_UNIT) $(GO) -C zstd test -exec wasmer -count=1 ./...; \
 	else \
 		GOOS=wasip1 GOARCH=wasm $(GO) test -c -o /dev/null ./... && \
-		(cd cmd/periwinkle && GOOS=wasip1 GOARCH=wasm $(GO) test -c -o /dev/null ./...); \
+		(cd cmd/periwinkle && GOOS=wasip1 GOARCH=wasm $(GO) test -c -o /dev/null ./...) && \
+		GOOS=wasip1 GOARCH=wasm $(GO) -C zstd test -c -o /dev/null ./...; \
 	fi
 	@if command -v node >/dev/null 2>&1; then \
-		GOOS=js GOARCH=wasm GOMEMLIMIT=$(GOMEMLIMIT_UNIT) $(GO) test -exec "$$($(GO) env GOROOT)/lib/wasm/go_js_wasm_exec" -count=1 ./wire/...; \
+		GOOS=js GOARCH=wasm GOMAXPROCS=1 GOMEMLIMIT=$(GOMEMLIMIT_UNIT) $(GO) test -exec "$$($(GO) env GOROOT)/lib/wasm/go_js_wasm_exec" -count=1 ./wire/... && \
+		GOOS=js GOARCH=wasm GOMAXPROCS=1 GOMEMLIMIT=$(GOMEMLIMIT_UNIT) $(GO) -C zstd test -exec "$$($(GO) env GOROOT)/lib/wasm/go_js_wasm_exec" -count=1 ./...; \
 	else \
-		GOOS=js GOARCH=wasm $(GO) test -c -o /dev/null ./wire/...; \
+		GOOS=js GOARCH=wasm $(GO) test -c -o /dev/null ./wire/... && \
+		GOOS=js GOARCH=wasm $(GO) -C zstd test -c -o /dev/null ./...; \
 	fi
 	@GOOS=js GOARCH=wasm $(GO) vet ./...
+	@GOOS=js GOARCH=wasm $(GO) -C zstd vet ./...
 
 .PHONY: vet
 vet: ## Run go vet (default and -tags safe)
@@ -124,7 +134,7 @@ lint-scripts: ## Lint every hack/ script with shellcheck
 
 .PHONY: test-guards
 test-guards: ## Check package dependencies, the public API and claim evidence
-	@$(GO) test -run '^(TestPackageDAGNoBackEdges|TestRuntimeDependencies|TestGeneratedDependencies|TestExportedFacadeSurfaceGolden|TestClaimsCiteExistingEvidence|TestDirectorySyncBuildSplit)$$' . ./internal/archtest
+	@$(GO) test -run '^(TestPackageDAGNoBackEdges|TestRuntimeDependencies|TestGeneratedDependencies|TestExportedFacadeSurfaceGolden|TestClaimsCiteExistingEvidence|TestDirectiveClaims|TestDirectiveClaimControls|TestDirectiveGrade(Summary|Order)|TestDirectorySyncBuildSplit)$$' . ./internal/archtest
 	@$(GO) -C zstd test -run '^TestExportedZstdSurfaceGolden$$' .
 
 .PHONY: test-asm
@@ -136,8 +146,8 @@ test-asm: generate-validate ## Check both assembly targets and compare native an
 	@GOOS=linux GOARCH=arm64 CGO_ENABLED=0 $(GO) -C zstd vet ./...
 	@$(GO) test -count=1 -run '^Test(WordMasks|VerifiedRecordPrefix|Vector|ScalarVector|TrustedRootRecord|BlobOffset|VerifyBlobSlab|UTF8)' ./wire
 	@$(GO) test -count=1 -tags safe -run '^Test(VerifiedRecordPrefix|ScalarVector|TrustedRootRecord|BlobOffset|VerifyBlobSlab|UTF8)' ./wire
-	@$(GO) -C zstd test -count=1 -run '^Test(Transpose|OffsetColumns|ShouldDeltaColumn|DeltaSIMDParity)' ./...
-	@$(GO) -C zstd test -count=1 -tags safe -run '^Test(Transpose|OffsetColumns|ShouldDeltaColumn|DeltaSIMDParity)' ./...
+	@$(GO) -C zstd test -count=1 -run '^Test(Transpose|ShuffleOffsets|ShouldDeltaColumn|Delta|SIMDDispatch)' ./...
+	@$(GO) -C zstd test -count=1 -tags safe -run '^Test(Transpose|ShuffleOffsets|ShouldDeltaColumn|Delta|SIMDDispatch)' ./...
 	@$(GO) test -count=1 -run '^TestGenerated(RecordPrefixTailDiagnostics|ScalarVectors|VectorVerification)$$' ./internal/codegen
 
 .PHONY: test-bench
@@ -153,11 +163,14 @@ fuzz-smoke: ## Fuzz the parser, output paths, digest runtime and inspect verific
 	@cd cmd/periwinkle && GOMEMLIMIT=$(GOMEMLIMIT_UNIT) $(GO) test -run '^$$' -fuzz '^FuzzVerifyWireForInspectMatchesWire$$' -fuzztime=5s -parallel=2 .
 	@GOMEMLIMIT=$(GOMEMLIMIT_UNIT) $(GO) test -run '^$$' -fuzz '^FuzzDigesterMatchesReferenceEncoder$$' -fuzztime=5s -parallel=2 ./wire/digest
 	@GOMEMLIMIT=$(GOMEMLIMIT_UNIT) $(GO) test -run '^$$' -fuzz '^FuzzDigesterStringsAndBytes$$' -fuzztime=5s -parallel=2 ./wire/digest
+	@GOMEMLIMIT=$(GOMEMLIMIT_UNIT) $(GO) -C zstd test -run '^$$' -fuzz '^FuzzDecompress$$' -fuzztime=5s -parallel=2 .
+	@GOMEMLIMIT=$(GOMEMLIMIT_UNIT) $(GO) -C zstd test -run '^$$' -fuzz '^FuzzShuffledFrame$$' -fuzztime=5s -parallel=2 .
 	@GOMEMLIMIT=$(GOMEMLIMIT_UNIT) $(GO) test -run TestGeneratedSchemasFreshAndFuzzSmoke ./internal/codegen
 
 .PHONY: bench
 bench: ## Run allocation and performance benchmarks
 	@GOMEMLIMIT=$(GOMEMLIMIT_BENCH) $(GO) test -bench . -benchmem -run '^$$' ./...
+	@GOMEMLIMIT=$(GOMEMLIMIT_BENCH) $(GO) -C zstd test -bench . -benchmem -run '^$$' ./...
 
 .PHONY: bench-consumer
 bench-consumer: ## Sample wire, generated runtime and generator costs separately
@@ -195,8 +208,13 @@ build-periwinkle-rh: ## Build the custom periwinkle-rh RocqHopper binary
 test-rh: ## Vet, test and lint cmd/periwinkle-rh against a local RocqHopper checkout
 	@GOMEMLIMIT=$(GOMEMLIMIT_UNIT) bash hack/rocqhopper/build-periwinkle-rh.sh --vet --test --lint --no-publish
 
+.PHONY: test-rocqhopper-rules
+test-rocqhopper-rules: ## Compile and verify this checkout's Rocq rules
+	@$(ROCQHOPPER_HEAVY) $(PERIWINKLE_RH) rules build -c rocqhopper.yaml
+	@$(ROCQHOPPER_HEAVY) $(PERIWINKLE_RH) rules verify
+
 .PHONY: test-rocqhopper-instruments
-test-rocqhopper-instruments: ## Verify RocqHopper facts, premises, models, and inventory
+test-rocqhopper-instruments: test-rocqhopper-rules ## Verify RocqHopper facts, premises, models, and inventory
 	@$(ROCQHOPPER_HEAVY) $(PERIWINKLE_RH) record-facts --check
 	@$(ROCQHOPPER_HEAVY) $(PERIWINKLE_RH) premise periwinkle.wire-layout
 	@$(ROCQHOPPER_HEAVY) $(PERIWINKLE_RH) premise periwinkle.schema-corpus
@@ -211,9 +229,15 @@ test-rocqhopper-goasm: ## Check Go assembly contracts and static invariants on a
 	@$(ROCQHOPPER_HEAVY) $(PERIWINKLE_RH) check -c $(ROCQHOPPER_GOASM_CONFIG) --claims ./wire
 	@(cd zstd && bash "../hack/rocqhopper/heavy.sh" "$(abspath $(PERIWINKLE_RH))" check -c "../$(ROCQHOPPER_GOASM_CONFIG)" --claims .)
 
+.PHONY: test-rocqhopper-conformance
+test-rocqhopper-conformance: ## Run rh.conformance/1 specification conformance policies natively
+	@$(ROCQHOPPER_HEAVY) $(PERIWINKLE_RH) check --toolchain none -c rocqhopper.conformance.yaml --subjects 'conform*' ./wire ./wire/digest ./internal/compatibility .
+	@(cd zstd && bash "../hack/rocqhopper/heavy.sh" "$(abspath $(PERIWINKLE_RH))" check --toolchain none -c rocqhopper.conformance.yaml --subjects 'conform*' .)
+	@(cd cmd/periwinkle && bash "../../hack/rocqhopper/heavy.sh" "$(abspath $(PERIWINKLE_RH))" check --toolchain none -c rocqhopper.conformance.yaml --subjects 'conform*' .)
+
 .PHONY: test-rocqhopper
 .NOTPARALLEL: test-rocqhopper
-test-rocqhopper: test-rocqhopper-instruments test-rocqhopper-goasm test-rocqhopper-generated ## Check source and generated packages and join their reports
+test-rocqhopper: test-rocqhopper-instruments test-rocqhopper-goasm test-rocqhopper-conformance test-rocqhopper-generated ## Check source and generated packages and join their reports
 	@echo "=== periwinkle-rh prove --lint ==="
 	@$(ROCQHOPPER_HEAVY) $(PERIWINKLE_RH) prove --lint -c $(ROCQHOPPER_CONFIG) $(ROCQHOPPER_PKGS)
 	@(cd zstd && bash "../hack/rocqhopper/heavy.sh" "$(abspath $(PERIWINKLE_RH))" prove --lint -c "../$(ROCQHOPPER_ZSTD_CONFIG)" .)
@@ -231,10 +255,7 @@ test-rocqhopper: test-rocqhopper-instruments test-rocqhopper-goasm test-rocqhopp
 		rocq/proofs/spec/WireFrame.v \
 		rocq/proofs/spec/DescriptorTables.v
 	@$(ROCQHOPPER_HEAVY) $(PERIWINKLE_RH) prove-theories -Q zstd/rocq/proofs/lib=ZstdProofs.lib \
-		zstd/rocq/proofs/lib/TileTranspose.v \
-		zstd/rocq/proofs/lib/ZstdAlgebra.v \
-		zstd/rocq/proofs/lib/DeltaProof.v \
-		zstd/rocq/proofs/lib/TransposeProof.v
+		zstd/rocq/proofs/lib/TileTranspose.v
 	@set -e; \
 	root="$$(pwd)"; \
 	falsify_cache="$(abspath $(ROCQHOPPER_FALSIFY_CACHE))"; \
@@ -262,7 +283,7 @@ test-rocqhopper: test-rocqhopper-instruments test-rocqhopper-goasm test-rocqhopp
 	$(ROCQHOPPER_HEAVY) $(PERIWINKLE_RH) coverage --report "$$reports" --catalogue "$(ROCQHOPPER_CATALOGUE)" --by claim
 
 .PHONY: test-rocqhopper-fast
-test-rocqhopper-fast: ## Fast incremental RocqHopper check reusing caches and receipts
+test-rocqhopper-fast: test-rocqhopper-rules ## Fast incremental RocqHopper check reusing caches and receipts
 	@set -e; \
 	falsify_cache="$(abspath $(ROCQHOPPER_FALSIFY_CACHE))"; \
 	mkdir -p "$$falsify_cache"; \

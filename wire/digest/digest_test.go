@@ -16,6 +16,8 @@
 // oppression. We built this to empower people, not to enable those who would
 // strip others of their rights and dignity.
 
+//rocq:generator wire.Value generateWriterValue inputs=all
+//rocq:generator wire.ValueView generateWriterView inputs=all
 package digest
 
 import (
@@ -24,16 +26,20 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"hash"
+	"io"
 	"math"
 	"math/rand/v2"
+	"piko.sh/periwinkle/wire"
 	"slices"
 	"strconv"
 	"strings"
 	"testing"
-
-	"github.com/stretchr/testify/require"
-
-	"piko.sh/periwinkle/wire"
+	"time"
+	"unicode/utf8"
 )
 
 type node struct {
@@ -638,7 +644,7 @@ func TestReleaseDigesterTrimsOversizedScratch(t *testing.T) {
 	for index := range maxRetainedHashes + 1 {
 		digester.BeginLink(RecordKey(1, uint32(index)))
 	}
-	ReleaseDigester(digester)
+	digester.reset()
 
 	require.LessOrEqual(t, cap(digester.keys), maxRetainedScratch)
 	require.LessOrEqual(t, cap(digester.order), maxRetainedScratch)
@@ -652,6 +658,7 @@ func TestReleaseDigesterTrimsOversizedScratch(t *testing.T) {
 	sum, err := digester.Sum()
 	require.NoError(t, err)
 	require.Equal(t, referenceDigest(nil, node{kind: KindString, text: "hello"}), sum)
+	ReleaseDigester(digester)
 }
 
 func TestReleaseDigesterKeepsSmallScratch(t *testing.T) {
@@ -664,7 +671,7 @@ func TestReleaseDigesterKeepsSmallScratch(t *testing.T) {
 	digester.Unit()
 	digester.EndLink()
 	keys, order := cap(digester.keys), cap(digester.order)
-	ReleaseDigester(digester)
+	digester.reset()
 
 	require.Equal(t, keys, cap(digester.keys))
 	require.Equal(t, order, cap(digester.order))
@@ -674,6 +681,7 @@ func TestReleaseDigesterKeepsSmallScratch(t *testing.T) {
 	require.Empty(t, digester.links)
 	require.Zero(t, start)
 	require.Equal(t, []string{"", ""}, digester.keys[:2], "released keys must not pin strings")
+	ReleaseDigester(digester)
 }
 
 func TestDigesterBufferStateFailsDigest(t *testing.T) {
@@ -1019,4 +1027,592 @@ func sortedOrder[K cmp.Ordered](digester *Digester, keys []K) []int {
 		}
 	}
 	return order
+}
+
+//rocq:generator *Digester generateWriter inputs=all
+func generateWriter(shape uint8) *Digester {
+	d := NewDigester()
+	d.Begin(nil)
+	d.SetMaxDepth(1 + uint32(shape%5))
+	d.SetTrustedUTF8(shape&2 != 0)
+	switch shape % 12 {
+	case 1:
+		d.BeginLink(RecordKey(1, 1))
+	case 2:
+		d.BeginLink(RecordKey(0, 0))
+		d.EndLink()
+	case 3:
+		d.BeginLink(RecordKey(0, 0))
+		d.BeginLink(RecordKey(1, 1))
+		d.Fail(ErrCycle)
+	case 4:
+		SortedKeys(d, map[string]int{"x": 0, "y": 1})
+		d.ReserveOrder(3)
+	case 5:
+		d.Fail(ErrDepth)
+	case 6:
+		d.length = bufferSize + 1
+	case 7:
+		d.BeginLink(RecordKey(0, 0))
+		d.Unit()
+		d.EndLink()
+		d.BeginLink(RecordKey(1, 1))
+	default:
+		lengths := [...]uint{bufferSize + 17, bufferSize, bufferSize - 1, bufferSize - 4, bufferSize - 9, bufferSize - 10, bufferSize - 13}
+		var data [bufferSize + 17]byte
+		d.raw(data[:lengths[int(shape)%len(lengths)]-d.length])
+	}
+	return d
+}
+
+//rocq:generator LinkKey generateWriterKey inputs=all
+func generateWriterKey(first, second bool) LinkKey {
+	switch {
+	case first:
+		return RecordKey(1, 1)
+	case second:
+		return RecordKey(0, 0)
+	default:
+		return PointerKey(new(int))
+	}
+}
+
+func generateWriterValue(shape uint8) wire.Value {
+	switch shape % 9 {
+	case 1:
+		return wire.TimeValue(time.Unix(-9, 33).In(time.FixedZone("", 20700)))
+	case 2:
+		return wire.TimeValue(time.Time{})
+	case 3:
+		return wire.StringValue("\xff")
+	case 4:
+		return wire.ListValue(wire.ListValue(wire.NullValue()))
+	case 5:
+		return wire.MapValue(map[string]wire.Value{"a": wire.IntValue(-1), "b": wire.BoolValue(true)})
+	case 6:
+		return wire.FloatValue(-2.5)
+	case 7:
+		return wire.BytesValue([]byte{0xff})
+	case 8:
+		return wire.MapValue(map[string]wire.Value{"\xff": wire.UintValue(128)})
+	default:
+		return wire.NullValue()
+	}
+}
+
+func generateWriterView(shape uint8) wire.ValueView {
+	var node [wire.ValueNodeStride]byte
+	switch shape % 7 {
+	case 0:
+		return wire.ValueView{}
+	case 1, 2:
+		node[0] = byte(wire.ValueTime)
+		binary.LittleEndian.PutUint64(node[8:], ^uint64(0))
+		if shape%7 == 2 {
+			binary.LittleEndian.PutUint32(node[4:8], wire.MaxValueTimeOffset+1)
+		}
+	case 3:
+		node[0] = byte(wire.ValueInt)
+		binary.LittleEndian.PutUint64(node[8:], 129)
+	case 4:
+		node[0] = byte(wire.ValueBool)
+		node[8] = 1
+	case 5:
+		node[0] = byte(wire.ValueFloat)
+	case 6:
+		node[0] = byte(wire.ValueList)
+	}
+	return wire.NewValueView(&wire.ValueTable{Nodes: node[:], NodeCount: 1}, 1)
+}
+
+//rocq:ensures result claim=P-DIGEST-GRAPH
+func probeWriterRejection(shape uint8, borrowed, tooDeep bool) bool {
+	d := generateWriter(shape)
+	depth := d.MaxDepth()
+	if tooDeep {
+		depth++
+	} else {
+		d.Fail(ErrCycle)
+	}
+	err := d.Err()
+	if err == nil {
+		err = ErrDepth
+	}
+	before, length, flushed := d.buffer, d.length, d.flushed
+	if borrowed {
+		WriteValueView(d, generateWriterView(shape), depth)
+	} else {
+		WriteValue(d, generateWriterValue(shape), depth)
+	}
+	return errors.Is(d.Err(), err) && d.length == length && d.flushed == flushed && d.buffer == before
+}
+
+func TestDigesterWriterRejection(t *testing.T) {
+	t.Parallel()
+	for i := range 256 {
+		for _, borrowed := range []bool{false, true} {
+			for _, tooDeep := range []bool{false, true} {
+				assert.True(t, probeWriterRejection(uint8(i), borrowed, tooDeep), "write after rejection for shape %d, borrowed %t, too deep %t", i, borrowed, tooDeep)
+			}
+		}
+	}
+}
+
+//rocq:ensures result claim=P-DIGEST-CANONICAL
+func probeSortedWindows(key string) bool {
+	d := NewDigester()
+	d.Begin(nil)
+	outer := map[string]int{"π": 1, "a": 2, "\x00": 3}
+	from, to := SortedKeys(d, outer)
+	inner := map[string]bool{"a": true, "\u0301": true, "": true}
+	inner[key] = true
+	first, last := SortedKeys(d, inner)
+	if from != 0 || to != len(outer) || first != to || last-first != len(inner) {
+		return false
+	}
+	for i := first; i < last; i++ {
+		if !inner[d.KeyAt(i)] || (i > first && d.KeyAt(i-1) >= d.KeyAt(i)) {
+			return false
+		}
+	}
+	keys := d.keys
+	d.PopKeys(first)
+	if len(d.keys) != to || d.KeyAt(0) != "\x00" || d.KeyAt(1) != "a" || d.KeyAt(2) != "π" {
+		return false
+	}
+	for _, value := range keys[first:last] {
+		if value != "" {
+			return false
+		}
+	}
+	d.PopKeys(from)
+	for _, value := range keys[:to] {
+		if value != "" {
+			return false
+		}
+	}
+	return len(d.keys) == 0
+}
+
+//rocq:ensures result claim=P-DIGEST-GRAPH
+func probeLinkFrames(depth uint8, abandon bool) bool {
+	d := NewDigester()
+	d.Begin(nil)
+	root := d.hash
+	count := 1 + int(depth%8)
+	for i := range count {
+		key := RecordKey(1, uint32(i))
+		if d.ReuseLink(key) {
+			return false
+		}
+		d.BeginLink(key)
+		if d.links[key].state != linkInProgress || d.flushed || string(d.buffer[:d.length]) != "PWKD\x01L" {
+			return false
+		}
+	}
+	d.Int(-1)
+	frames := d.stack
+	if !abandon {
+		for i := count - 1; i >= 0; i-- {
+			parent := d.stack[i].parent
+			d.EndLink()
+			if d.hash != parent || len(d.stack) != i || d.length != 1+Size || d.buffer[0] != KindLink {
+				return false
+			}
+		}
+		if !d.ReuseLink(RecordKey(1, 0)) || d.Err() != nil {
+			return false
+		}
+	}
+	d.Begin(nil)
+	if d.hash != root || len(d.stack) != 0 || len(d.links) != 0 || len(d.spare) != count || d.Err() != nil {
+		return false
+	}
+	for _, entry := range frames {
+		if entry != (linkFrame{}) {
+			return false
+		}
+	}
+	spare := d.spare
+	for i := range count {
+		expected := spare[count-1-i]
+		d.BeginLink(RecordKey(2, uint32(i)))
+		if expected == nil || d.hash != expected || spare[count-1-i] != nil {
+			return false
+		}
+	}
+	return len(d.spare) == 0 && len(d.stack) == count
+}
+
+func TestDigesterScratchWindows(t *testing.T) {
+	t.Parallel()
+	for _, key := range []string{"", "a", "aa", "a\x00", "\u0301", "π", "😀", "\xff"} {
+		assert.True(t, probeSortedWindows(key), "wrong nested key window for %q", key)
+	}
+	for depth := range 8 {
+		for _, abandon := range []bool{false, true} {
+			assert.True(t, probeLinkFrames(uint8(depth), abandon), "wrong frame restoration at depth %d, abandon %t", depth+1, abandon)
+		}
+	}
+}
+
+func TestDigesterWriterAllocations(t *testing.T) {
+	if raceEnabled {
+		t.Skip("allocation counts are not meaningful under the race detector")
+	}
+	owned := wire.MapValue(map[string]wire.Value{"a": digestTestSampleValue(), "b": digestTestNestedList(4)})
+	table, ref := encodeDigestTestValue(t, owned)
+	view := wire.NewValueView(&table, ref)
+	d := NewDigester()
+	for _, borrowed := range []bool{false, true} {
+		got := testing.AllocsPerRun(256, func() {
+			d.Begin(nil)
+			if borrowed {
+				WriteValueView(d, view, 1)
+			} else {
+				WriteValue(d, owned, 1)
+			}
+			if d.Err() != nil {
+				panic(d.Err())
+			}
+		})
+		assert.Zero(t, got, "nested write allocated, borrowed %t", borrowed)
+	}
+}
+
+//rocq:ensures result claim=P-DIGEST-ENCODE
+func probeHeaderEncoding(value uint64, free uint8, tagged bool) bool {
+	d := NewDigester()
+	d.Begin(nil)
+	start := bufferSize - int(free%16)
+	var fill [bufferSize]byte
+	d.raw(fill[:start-int(d.length)])
+	var header [1 + binary.MaxVarintLen64]byte
+	want := header[:0]
+	if tagged {
+		want = append(want, 0x10)
+		d.Tagged(value)
+	} else {
+		d.Field(value)
+	}
+	want = binary.AppendUvarint(want, value)
+	if d.Err() != nil || d.length > bufferSize {
+		return false
+	}
+	if !d.flushed {
+		return int(d.length) == start+len(want) && bytes.Equal(d.buffer[start:d.length], want)
+	}
+	split := len(want) - int(d.length)
+	if split < 0 || split > bufferSize-start {
+		return false
+	}
+	return bytes.Equal(d.buffer[start:start+split], want[:split]) && bytes.Equal(d.buffer[:d.length], want[split:])
+}
+
+//rocq:ensures result claim=P-DIGEST-ENCODE
+func probeHeaderCounts(count int) bool {
+	d := NewDigester()
+	d.Begin(nil)
+	start := d.length
+	d.Record(count)
+	d.List(count)
+	d.Map(count)
+	want := make([]byte, 0, 3*(1+binary.MaxVarintLen64))
+	for _, tag := range []byte{0x0f, 0x0b, 0x0c} {
+		want = binary.AppendUvarint(append(want, tag), uint64(max(0, count)))
+	}
+	return countValueUint(count) == uint(max(0, count)) && d.Err() == nil && bytes.Equal(d.buffer[start:d.length], want)
+}
+
+func TestDigesterHeaderBoundaries(t *testing.T) {
+	t.Parallel()
+	for _, count := range []int{math.MinInt, -1, 0, 1, 127, 128, math.MaxInt} {
+		assert.True(t, probeHeaderCounts(count), "wrong container count encoding for %d", count)
+	}
+	values := []uint64{^uint64(0)}
+	for shift := 0; shift < 64; shift += 7 {
+		limit := uint64(1) << shift
+		values = append(values, limit-1, limit)
+	}
+	for _, value := range values {
+		for free := range 16 {
+			for _, tagged := range []bool{false, true} {
+				assert.True(t, probeHeaderEncoding(value, uint8(free), tagged), "wrong header for %d with %d bytes left, tagged %t", value, free, tagged)
+			}
+		}
+	}
+}
+
+//rocq:ensures result claim=P-DIGEST-CANONICAL
+func probeTextScan(prefix uint8, data []byte) bool {
+	input := append(bytes.Repeat([]byte{'a'}, int(prefix%64)), data...)
+	ascii := true
+	for _, b := range data {
+		if b >= utf8.RuneSelf {
+			ascii = false
+			break
+		}
+	}
+	return isAllASCII(input) == ascii && validUTF8Bytes(input) == utf8.Valid(input)
+}
+
+func TestDigesterTextScan(t *testing.T) {
+	t.Parallel()
+	destination := [2]byte{'x', 'y'}
+	require.False(t, copyShortASCII(destination[:], "a"), "short source was accepted")
+	require.Equal(t, [2]byte{'x', 'y'}, destination, "short source changed its destination")
+	for _, prefix := range []uint8{0, 7, 8, 15, 16, 31, 32} {
+		for pair := range 1 << 16 {
+			data := []byte{byte(pair >> 8), byte(pair)}
+			if !probeTextScan(prefix, data) {
+				require.Failf(t, "wrong text scan", "prefix %d, bytes %x", prefix, data)
+			}
+		}
+	}
+}
+
+//rocq:ensures result claim=P-DIGEST-ENCODE
+func probeInvalidPosition(mode uint8, flushed, prior, maximum bool) bool {
+	d := NewDigester()
+	d.Begin(nil)
+	choice := mode % 8
+	if choice == 6 {
+		d.BeginLink(RecordKey(0, 0))
+	}
+	d.flushed = flushed
+	d.length = bufferSize + 1
+	if maximum {
+		d.length = ^uint(0)
+	}
+	want := errBufferState
+	if prior {
+		d.Fail(ErrDepth)
+		want = ErrDepth
+	}
+	switch choice {
+	case 0:
+	case 1:
+		d.flush()
+	case 2:
+		d.Unit()
+	case 3:
+		d.Field(1)
+	case 4:
+		d.Map(1)
+	case 5:
+		d.BeginLink(RecordKey(2, 1))
+		d.Unit()
+		d.EndLink()
+	case 6:
+		d.EndLink()
+	case 7:
+		d.Tagged(^uint64(0))
+	}
+	if choice != 0 && !errors.Is(d.Err(), want) {
+		return false
+	}
+	for range 2 {
+		sum, err := d.Sum()
+		if sum != (Digest{}) || !errors.Is(err, want) || !errors.Is(d.Err(), want) {
+			return false
+		}
+	}
+	d.Begin(nil)
+	d.Unit()
+	_, err := d.Sum()
+	return err == nil && d.Err() == nil
+}
+
+func TestDigesterInvalidPosition(t *testing.T) {
+	t.Parallel()
+	for mode := range 8 {
+		for flags := range 8 {
+			assert.True(t, probeInvalidPosition(uint8(mode), flags&1 != 0, flags&2 != 0, flags&4 != 0), "wrong position failure for writer %d, flags %d", mode, flags)
+		}
+	}
+}
+
+func generateOrderReservation(size int16) int {
+	return int(size) % 1025
+}
+
+func TestDigesterOrderWindows(t *testing.T) {
+	t.Parallel()
+	d := NewDigester()
+	d.Begin(nil)
+	for _, size := range []int16{-32768, -1025, -1, 0, 1, 7, 31, 255, 512, 1024, 32767} {
+		count := generateOrderReservation(size)
+		window := d.ReserveOrder(count)
+		require.Len(t, window, max(0, count), "incorrect order size for %d", count)
+		require.Equal(t, len(window), cap(window), "incorrect order capacity for %d", count)
+		for index, value := range window {
+			require.Equal(t, index, value, "wrong initial order for %d", count)
+		}
+	}
+}
+
+//rocq:ensures result claim=P-DIGEST-ZEROALLOC
+func probeResetStorage(size, next uint8) bool {
+	d := NewDigester()
+	d.Begin(nil)
+	for pass, count := range []int{1 + int(size), 1 + int(next)} {
+		order := d.ReserveOrder(count)
+		order[0] = -1
+		SortedKeys(d, map[string]int{"x": 0, "y": 1})
+		d.BeginLink(RecordKey(1, uint32(pass)))
+		d.Fail(ErrCycle)
+		if pass == 0 {
+			d.Begin(nil)
+		} else {
+			d.reset()
+		}
+		if len(d.keys) != 0 || len(d.order) != 0 || d.Err() != nil || len(d.links) != 0 || len(d.stack) != 0 {
+			return false
+		}
+		for _, key := range d.keys[:cap(d.keys)] {
+			if key != "" {
+				return false
+			}
+		}
+	}
+	for _, slot := range d.order[:cap(d.order)] {
+		if slot != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func TestDigesterResetStorage(t *testing.T) {
+	t.Parallel()
+	for _, sizes := range [][2]uint8{{0, 0}, {1, 127}, {255, 3}, {63, 63}, {1, 0}} {
+		assert.True(t, probeResetStorage(sizes[0], sizes[1]), "stale entries with sizes %v", sizes)
+	}
+}
+
+func TestDigesterScalarAllocations(t *testing.T) {
+	if raceEnabled {
+		t.Skip("allocation counts are not meaningful under the race detector")
+	}
+	d := NewDigester()
+	raw := bytes.Repeat([]byte("πx"), 2*bufferSize)
+	text := string(raw)
+	key := RecordKey(2, 7)
+	for _, trusted := range []bool{false, true} {
+		got := testing.AllocsPerRun(128, func() {
+			d.Begin(nil)
+			d.SetTrustedUTF8(trusted)
+			d.Record(2)
+			d.Field(0)
+			d.List(10)
+			d.Unit()
+			d.Bool(true)
+			d.Uint(math.MaxUint64)
+			d.Int(math.MinInt64)
+			d.Float32(1.25)
+			d.Float64(2.5)
+			d.RawFloat32(3.75)
+			d.RawFloat64(4.5)
+			d.Time(-127, 19800)
+			d.Tagged(128)
+			d.Bytes(raw)
+			d.Field(math.MaxUint64)
+			d.Map(3)
+			d.MapKey("a")
+			d.String(text)
+			d.MapKeyBytes([]byte("b"))
+			d.StringBytes(raw)
+			d.MapKey("c")
+			d.List(2)
+			d.BeginLink(key)
+			d.Record(0)
+			d.EndLink()
+			if !d.ReuseLink(key) {
+				panic("link was not memoised")
+			}
+			if _, err := d.Sum(); err != nil {
+				panic(err)
+			}
+		})
+		assert.Zero(t, got, "warmed writer allocated, trusted %t", trusted)
+	}
+}
+
+type pointerRecord struct {
+	payload []byte
+}
+
+type otherPointerRecord pointerRecord
+
+//rocq:ensures result claim=P-DIGEST-GRAPH
+func probePointerKey(value uint8, missing bool) bool {
+	first := &pointerRecord{payload: []byte{value}}
+	copyOfFirst := *first
+	if missing {
+		first = nil
+	}
+	other := (*otherPointerRecord)(first)
+	key, differentType := PointerKey(first), PointerKey(other)
+	if key.pointer != first || differentType.pointer != other || key.record != 0 || differentType.record != 0 {
+		return false
+	}
+	links := map[LinkKey]int{
+		key: 1, differentType: 2, PointerKey(&copyOfFirst): 3, RecordKey(0, 0): 4,
+	}
+	if first != nil {
+		first.payload = nil
+	}
+	return len(links) == 4 && links[PointerKey(first)] == 1 && links[PointerKey(other)] == 2 &&
+		links[PointerKey(&copyOfFirst)] == 3 && links[RecordKey(0, 0)] == 4
+}
+
+func TestDigesterPointerIdentity(t *testing.T) {
+	t.Parallel()
+	for value := range 256 {
+		for _, missing := range []bool{false, true} {
+			require.True(t, probePointerKey(uint8(value), missing), "wrong key identity for pointer value %d, missing %t", value, missing)
+		}
+	}
+}
+
+func TestDigesterPointerKeyAllocations(t *testing.T) {
+	row := &pointerRecord{payload: []byte("record")}
+	other := (*otherPointerRecord)(row)
+	links := map[LinkKey]int{PointerKey(row): 1, PointerKey(other): 2}
+	got := testing.AllocsPerRun(256, func() {
+		if links[PointerKey(row)] != 1 || links[PointerKey(other)] != 2 {
+			panic("pointer identity changed")
+		}
+	})
+	assert.Zero(t, got, "pointer keys allocated")
+}
+
+func TestReleaseZeroDigesterDoesNotPoisonPool(t *testing.T) {
+	ReleaseDigester(&Digester{})
+	d := AcquireDigester()
+	defer ReleaseDigester(d)
+	d.Begin(nil)
+	d.Bytes(make([]byte, 1024))
+	_, err := d.Sum()
+	require.NoError(t, err)
+}
+
+type failingHash struct {
+	hash.Hash
+}
+
+func (failingHash) Write([]byte) (int, error) {
+	return 0, io.ErrShortWrite
+}
+
+func TestDigesterRecordsHashWriteFailure(t *testing.T) {
+	t.Parallel()
+	d := NewDigester()
+	d.hash = failingHash{Hash: d.hash}
+	d.Begin(nil)
+	d.Bytes(make([]byte, 2*bufferSize))
+	require.ErrorIs(t, d.Err(), io.ErrShortWrite)
+	sum, err := d.Sum()
+	require.ErrorIs(t, err, io.ErrShortWrite)
+	require.Zero(t, sum, "a failed digest must not expose a partial sum")
 }

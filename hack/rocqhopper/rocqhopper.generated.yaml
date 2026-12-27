@@ -19,6 +19,15 @@
 version: 1
 preset: default
 
+rules:
+  enable:
+    - nil-dereference
+    - unchecked-null-result
+    - go/unbounded-size
+    - go/perf-invariant-lookup
+    - go/perf-nested-scan
+    - go/perf-unsized-growth
+
 language:
   go:
     configs:
@@ -40,3 +49,4 @@ proofs:
     batch: 4
     timeout: 60s
     memory: 3GiB
+    record-file-bytes: 16777216

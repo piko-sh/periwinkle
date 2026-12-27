@@ -83,3 +83,34 @@ func TestInterruptedStandardInput(t *testing.T) {
 		})
 	}
 }
+
+func TestEmptyProcessArguments(t *testing.T) {
+	const child = "PERIWINKLE_TEST_EMPTY_ARGUMENTS"
+	if os.Getenv(child) == "1" {
+		os.Args = nil
+		main()
+		return
+	}
+	program, err := os.Executable()
+	require.NoError(t, err)
+	cmd := exec.CommandContext(t.Context(), program, "-test.run=^TestEmptyProcessArguments$")
+	cmd.Env = append(os.Environ(), child+"=1")
+	stderr, err := cmd.CombinedOutput()
+	var exitError *exec.ExitError
+	require.ErrorAs(t, err, &exitError)
+	require.Equal(t, exitUsage, exitError.ExitCode(), string(stderr))
+	require.Contains(t, string(stderr), "Usage: periwinkle <command> [flags] [args]")
+}
+
+func TestImplicitRootLostDirectory(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	require.NoError(t, os.Remove(dir))
+	if _, err := os.Getwd(); err == nil {
+		t.Skip("platform still provides the removed directory")
+	}
+	root, path, err := implicitRoot("schema.pwk")
+	require.Error(t, err)
+	require.Empty(t, root)
+	require.Empty(t, path)
+}

@@ -21,15 +21,15 @@ package wire
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"math"
 	"runtime"
 	"slices"
 	"testing"
 	"weak"
-
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 )
 
 func TestStringsStrictlyAscendingEquivalence(t *testing.T) {
@@ -1029,5 +1029,181 @@ func BenchmarkCloneStringSlab(b *testing.B) {
 				benchmarkDetachedStrings = CloneVerifiedStringSlabWithFlags(slab, entryCount, 0)
 			}
 		})
+	}
+}
+
+func packedTailEntries(width int, unicode bool) [][]byte {
+	entries := make([][]byte, minPackedSlabEntries, minPackedSlabEntries+2)
+	entries[0] = []byte("00000000a")
+	for i := 1; i < len(entries); i++ {
+		entries[i] = []byte{'0' + byte(i)}
+	}
+	if unicode {
+		entries[1] = append(entries[1], 0xc3, 0xa9)
+	}
+	entries = append(entries, []byte("yyyyyyyy"))
+	if width > 0 {
+		entries = append(entries, bytes.Repeat([]byte("z"), width))
+	}
+	return entries
+}
+
+func generateCheckedSlab(size, mode uint8) ([]byte, []byte, packedSlabState) {
+	entries := packedTailEntries(int(size%10), false)
+	switch mode % 4 {
+	case 1:
+		entries[1] = []byte("00000000a")
+	case 2:
+		entries[1] = []byte("00000000b")
+	case 3:
+		entries[len(entries)-1] = []byte("!")
+	}
+	slab := buildSlabBytes16(entries)
+	base := 2 * (len(entries) + 1)
+	data := slab[base:]
+	first := uint64(binary.LittleEndian.Uint16(slab[2:4]))
+	return slab[4:base], data, packedSlabState{start: 0, end: first, key: binary.BigEndian.Uint64(data[:8])}
+}
+
+func generatePackedOffsets16(size, mode uint8, offsets, data []byte, limit uint64, checked bool) ([]byte, []byte, uint64, bool) {
+	if !checked {
+		return offsets, data, limit, false
+	}
+	remaining, data, state := generateCheckedSlab(size, mode)
+	offsets = binary.LittleEndian.AppendUint16(nil, uint16(state.end))
+	return append(offsets, remaining...), data, max(limit, uint64(len(data))), true
+}
+
+func generatePackedLoop16(size, mode uint8) ([]byte, []byte, packedSlabState) {
+	remaining, data, state := generateCheckedSlab(size, mode)
+	switch mode % 8 {
+	case 4:
+		binary.LittleEndian.PutUint16(remaining, 0)
+	case 5:
+		binary.LittleEndian.PutUint16(remaining, uint16(len(data)+1))
+	case 6:
+		remaining = remaining[:len(remaining)-1]
+	}
+	return remaining, data, state
+}
+
+func generatePackedLoop32(size, mode uint8) ([]byte, []byte, packedSlabState) {
+	short, data, state := generatePackedLoop16(size, mode)
+	long := make([]byte, len(short)*2)
+	for i := 0; i+2 <= len(short); i += 2 {
+		binary.LittleEndian.PutUint32(long[2*i:], uint32(binary.LittleEndian.Uint16(short[i:])))
+	}
+	return long, data, state
+}
+
+func generateStringEntries(size, mode uint8, offsets, data []byte) ([]byte, []byte) {
+	if mode&8 != 0 {
+		return offsets, data
+	}
+	if mode%8 == 7 {
+		return nil, make([]byte, int(size&1))
+	}
+	remaining, data, state := generatePackedLoop32(size, mode)
+	offsets = make([]byte, 4, 4+len(remaining))
+	binary.LittleEndian.PutUint32(offsets, uint32(state.end))
+	return append(offsets, remaining...), data
+}
+
+func generateTailSlab(size, mode uint8, small bool) ([]byte, []byte, bool, packedSlabState) {
+	data := append([]byte("pa"), bytes.Repeat([]byte("z"), int(size%8))...)
+	state := packedSlabState{start: 1, end: 2, key: uint64('a') << 56}
+	offsets := make([]byte, slabOffsetStep(small))
+	end := uint16(len(data))
+	switch mode % 6 {
+	case 1:
+		end++
+	case 2:
+		end = 1
+	case 3:
+		offsets = offsets[:len(offsets)-1]
+		return offsets, data, small, state
+	case 4:
+		if len(data) > 2 {
+			data[2] = '!'
+		}
+	}
+	if small {
+		binary.LittleEndian.PutUint16(offsets, end)
+	} else {
+		binary.LittleEndian.PutUint32(offsets, uint32(end))
+	}
+	return offsets, data, small, state
+}
+
+func generateEqualKeyPair(mode uint8, left, right []byte) ([]byte, uint64, uint64, uint64) {
+	const prefix = "prefix!!"
+	first, second := prefix, prefix
+	switch mode % 6 {
+	case 0:
+		first, second = prefix[:7], "prefix!\x00"
+	case 1:
+		first, second = "prefix!\x00", prefix[:7]
+	case 2:
+		first, second = "prefix!!a", "prefix!!b"
+	case 3:
+		first, second = "prefix!!b", "prefix!!a"
+	default:
+		first, second = prefix+string(left), prefix+string(right)
+	}
+	data := append([]byte("p"), first...)
+	data = append(data, second...)
+	return data, 1, uint64(1 + len(first)), uint64(len(data))
+}
+
+//rocq:ensures result claim=P-SLAB-STRING
+func probePackedTailWindow(size uint8, small, unicode bool) bool {
+	entries := packedTailEntries(int(size%10), unicode)
+	count := uint32(len(entries))
+	var section []byte
+	var flags uint8
+	if small {
+		section = buildSlabBytes16(entries)
+		flags = SectionFlagOffsets16
+	} else {
+		section = buildSlabBytes(entries)
+	}
+	if VerifyStringSlab(section, count, flags, nil) != nil {
+		return false
+	}
+	section[len(section)-len(entries[len(entries)-1])] = '!'
+	return errors.Is(VerifyStringSlab(section, count, flags, nil), ErrUnsorted)
+}
+
+func TestPackedEqualKeyPair(t *testing.T) {
+	t.Parallel()
+	for mode := range uint8(6) {
+		for _, suffix := range []string{"", "x", "xy", "xz", "xyz"} {
+			data, start, middle, end := generateEqualKeyPair(mode, []byte("xy"), []byte(suffix))
+			want := bytes.Compare(data[start:middle], data[middle:end]) < 0
+			assert.Equal(t, want, packedEqualKeyAscending(data, start, middle, end), "wrong order for mode %d, suffix %q", mode, suffix)
+		}
+	}
+}
+
+func TestPackedTailWindow(t *testing.T) {
+	t.Parallel()
+	for n := range uint8(10) {
+		for flags := range 4 {
+			small, unicode := flags&1 != 0, flags&2 != 0
+			assert.True(t, probePackedTailWindow(n, small, unicode), "wrong tail check for residual %d, flags %d", n, flags)
+			remaining, data, state := generateCheckedSlab(n, uint8(flags))
+			err := verifyPackedStringSlab16CheckedASCII(remaining, data, state)
+			if flags%2 == 0 {
+				assert.NoError(t, err, "checked residual %d, flags %d", n, flags)
+			} else {
+				assert.ErrorIs(t, err, ErrUnsorted, "checked residual %d, flags %d", n, flags)
+			}
+		}
+	}
+	data := []byte("012345678")
+	state := packedSlabState{start: 0, end: 1, key: uint64('0') << 56}
+	for _, small := range []bool{false, true} {
+		err := verifyPackedStringSlabTail(nil, data, small, true, 9, state)
+		assert.ErrorIs(t, err, ErrNonCanonical, "trailing bytes were accepted, small %t", small)
 	}
 }

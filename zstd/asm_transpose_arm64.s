@@ -25,10 +25,12 @@
 // transpose16x16NEON transposes all full 16x16 byte tiles using NEON registers.
 //
 //rocq:abi go
-//rocq:premise rows_bound rows <= 0x10000
+//rocq:premise rows_bound rows <= 0x10000000
 //rocq:premise cols_bound columns <= 0x10000
 //rocq:premise output_fits output_len >= rows * columns
+//rocq:premise input_fits input_len >= rows * columns
 //rocq:premise output_no_wrap output_base + output_len >= output_base
+//rocq:premise input_no_wrap input_base + input_len >= input_base
 //rocq:preserves R28 R29
 //rocq:writes range(output_base, output_len)
 //rocq:terminates

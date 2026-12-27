@@ -54,7 +54,7 @@ Proof.
       | Hpair : _ /\ _ |- _ => destruct Hpair
       end.
       rh_unfold_sem.
-      rh_split_slice_reg.
+      rh_prepare_owned_slice.
       all: try (exfalso;
                 rewrite ?hseq_length_nil in *;
                 rewrite !rh_wrap_u64_id in * by lia;
@@ -64,7 +64,8 @@ Proof.
           rewrite (hseq_length_hdr h val base off len cap Hhdr ltac:(lia) ltac:(lia)) in *
       end.
       rewrite !rh_wrap_u64_id in * by lia.
-      repeat first [rh_step_one | rh_step_alloc].
+      rh_note_owned_header.
+      all: repeat first [rh_step_slice_entry | rh_step_one | rh_step_alloc].
       all: cbn [GoEffects.ret_post GoEffects.arity GoEffects.spec_post
                 EntryHeap.with_entry].
       all: split; [rh_values_match_close |].
@@ -72,7 +73,8 @@ Proof.
       all: rh_bool_full.
       all: split.
       all: try (intros [[? ?] ?]; lia).
-      all: try (intros Hgoal [[? ?] ?]; lia).
+      all: first [left; lia | right; split; [reflexivity |]].
+      all: first [left; left; lia | left; right; split; lia | right; repeat split; lia].
   - destruct Hboth as (Hcontract & Hnopanic & Hnostuck).
     split; [| split; [exact Hnopanic | exact Hnostuck]].
     rh_project_entry_combined Hcontract.

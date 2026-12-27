@@ -349,7 +349,7 @@ func CheckOwnedSliceRange(
 	if hasCursor {
 		currentCursor = *cursor
 	}
-	start, count, err = validateOwnedSliceRange(raw8, targetCount, maxSliceLength, currentCursor, hasCursor, strict)
+	start, count, err = validateOwnedSliceRange(raw8, targetCount, maxSliceLength, currentCursor, hasCursor && strict)
 	if err != nil {
 		emptyRange := len(raw8) >= verifySliceFieldWidth && binary.LittleEndian.Uint32(raw8[verifyRefWidth:verifySliceFieldWidth]) == 0
 		return 0, 0, FailVerify(site.Diagnostic, PhaseRecords, site.SectionID, site.ByteOffset, site.RecordIndex, ownedSliceErrorMessage(err, emptyRange), err)
@@ -718,7 +718,7 @@ func VerifyEnumVector(
 
 // VerifyStringRecords1 checks padding and one string reference per record.
 //
-// Missing and empty tables pass. For a nonempty table, a zero spec.Stride or a smaller
+// Missing and empty tables pass. For a nonempty table, an invalid layout or a smaller
 // table stride fails with ErrInvalidValue before any record is read.
 //
 // Takes buffer ([]byte) which holds the verified wire frame.
@@ -728,8 +728,8 @@ func VerifyEnumVector(
 // Takes seen ([]uint64) which marks referenced strings in strict mode, or is nil.
 // Takes diagnostic (*VerifyDiagnostic) which receives failure details, or is nil.
 //
-// Returns error which reports an invalid stride, an out-of-bounds table or the first
-// padding or string reference violation in record order.
+// Returns error which reports an invalid layout or stride, an out-of-bounds table or the
+// first padding or string reference violation in record order.
 //
 //rocq:inline claim=P-PERF-INLINE
 //rocq:allocates 0 claim=P-PERF-ZEROALLOC
@@ -750,7 +750,7 @@ func VerifyStringRecords1(
 
 // VerifyStringRecords2 checks padding and two string references per record.
 //
-// Missing and empty tables pass. For a nonempty table, a zero spec.Stride or a smaller
+// Missing and empty tables pass. For a nonempty table, an invalid layout or a smaller
 // table stride fails with ErrInvalidValue before any record is read.
 //
 // Takes buffer ([]byte) which holds the verified wire frame.
@@ -760,8 +760,8 @@ func VerifyStringRecords1(
 // Takes seen ([]uint64) which marks referenced strings in strict mode, or is nil.
 // Takes diagnostic (*VerifyDiagnostic) which receives failure details, or is nil.
 //
-// Returns error which reports an invalid stride, an out-of-bounds table or the first
-// padding or string reference violation in record order.
+// Returns error which reports an invalid layout or stride, an out-of-bounds table or the
+// first padding or string reference violation in record order.
 //
 //rocq:inline claim=P-PERF-INLINE
 //rocq:allocates 0 claim=P-PERF-ZEROALLOC
@@ -782,7 +782,7 @@ func VerifyStringRecords2(
 
 // VerifyStringRecords3 checks padding and three string references per record.
 //
-// Missing and empty tables pass. For a nonempty table, a zero spec.Stride or a smaller
+// Missing and empty tables pass. For a nonempty table, an invalid layout or a smaller
 // table stride fails with ErrInvalidValue before any record is read.
 //
 // Takes buffer ([]byte) which holds the verified wire frame.
@@ -792,8 +792,8 @@ func VerifyStringRecords2(
 // Takes seen ([]uint64) which marks referenced strings in strict mode, or is nil.
 // Takes diagnostic (*VerifyDiagnostic) which receives failure details, or is nil.
 //
-// Returns error which reports an invalid stride, an out-of-bounds table or the first
-// padding or string reference violation in record order.
+// Returns error which reports an invalid layout or stride, an out-of-bounds table or the
+// first padding or string reference violation in record order.
 //
 //rocq:inline claim=P-PERF-INLINE
 //rocq:allocates 0 claim=P-PERF-ZEROALLOC
@@ -814,7 +814,7 @@ func VerifyStringRecords3(
 
 // VerifyStringRecords4 checks padding and four string references per record.
 //
-// Missing and empty tables pass. For a nonempty table, a zero spec.Stride or a smaller
+// Missing and empty tables pass. For a nonempty table, an invalid layout or a smaller
 // table stride fails with ErrInvalidValue before any record is read.
 //
 // Takes buffer ([]byte) which holds the verified wire frame.
@@ -824,8 +824,8 @@ func VerifyStringRecords3(
 // Takes seen ([]uint64) which marks referenced strings in strict mode, or is nil.
 // Takes diagnostic (*VerifyDiagnostic) which receives failure details, or is nil.
 //
-// Returns error which reports an invalid stride, an out-of-bounds table or the first
-// padding or string reference violation in record order.
+// Returns error which reports an invalid layout or stride, an out-of-bounds table or the
+// first padding or string reference violation in record order.
 //
 //rocq:inline claim=P-PERF-INLINE
 //rocq:allocates 0 claim=P-PERF-ZEROALLOC
@@ -1048,7 +1048,7 @@ func readEnumBits(data []byte, width int) uint64 {
 
 // verifyStringRecordsN checks padding and string references in record order.
 //
-// Missing and empty tables pass. For a nonempty table, a zero spec.Stride or a smaller
+// Missing and empty tables pass. For a nonempty table, an invalid layout or a smaller
 // table stride fails with ErrInvalidValue before any record is read.
 //
 // Takes buffer ([]byte) which holds the verified wire frame.
@@ -1059,8 +1059,8 @@ func readEnumBits(data []byte, width int) uint64 {
 // Takes seen ([]uint64) which marks referenced strings in strict mode, or is nil.
 // Takes diagnostic (*VerifyDiagnostic) which receives failure details, or is nil.
 //
-// Returns error which reports an invalid stride, an out-of-bounds table or the first
-// padding or string reference violation in record order.
+// Returns error which reports an invalid layout or stride, an out-of-bounds table or the
+// first padding or string reference violation in record order.
 //
 //rocq:allocates 0 claim=P-PERF-ZEROALLOC
 //rocq:borrows buffer claim=P-CODEGEN-DET
@@ -1077,7 +1077,10 @@ func verifyStringRecordsN(
 	if !meta.Present || meta.Count == 0 {
 		return nil
 	}
-	if spec.Stride == 0 || meta.Stride < spec.Stride {
+	if !validStringRecordSpec(spec, fieldCount) {
+		return FailVerify(diagnostic, PhaseRecords, spec.SectionID, uint64(meta.Offset), 0, "string record layout is invalid", ErrInvalidValue)
+	}
+	if meta.Stride < spec.Stride {
 		return FailVerify(diagnostic, PhaseRecords, spec.SectionID, uint64(meta.Offset), 0, "record stride narrower than string record layout", ErrInvalidValue)
 	}
 	table, ok := sectionSliceBytes(buffer, meta)
@@ -1125,8 +1128,12 @@ func verifyStringRecordsFastPath(
 	stringCount uint32,
 	seen []uint64,
 ) int {
+	if uint64(spec.Stride) > uint64(math.MaxInt)/verifyGroupRecords {
+		return 0
+	}
 	stride := int(spec.Stride)
-	useBlocks := spec.BoundedMask != 0 && len(table) >= minVectorBytes && boundedMaskCoversStrings(spec, fieldCount)
+	useBlocks := spec.BoundedMask != 0 && len(table) >= minVectorBytes &&
+		boundedMaskCoversStrings(spec, fieldCount) && paddingMaskCoversPadding(spec)
 	if seen == nil {
 		consumed := 0
 		if useBlocks {
@@ -1165,6 +1172,9 @@ func scanCompatibleStringGroups(
 	fieldCount, stride int,
 	stringCount uint32,
 ) int {
+	if stride <= 0 || stride > math.MaxInt/verifyGroupRecords {
+		return 0
+	}
 	groupWidth := verifyGroupRecords * stride
 	consumed := 0
 	for len(table) >= groupWidth {
@@ -1550,14 +1560,14 @@ func verifyBoolVectorBytes(vector []byte) (uint32, bool) {
 // Takes targetCount (uint32) which gives the element count of the target section.
 // Takes maxSliceLength (uint32) which caps the element count of one collection.
 // Takes cursor (uint64) which holds the next unused target entry.
-// Takes hasCursor (bool) which enables cursor ordering checks when true.
-// Takes strict (bool) which requires exact cursor alignment when true.
+// Takes strict (bool) which requires exact cursor alignment when true. A zero cursor
+// with compatible ordering allows every start and represents an omitted cursor.
 //
 // Returns start (uint32) which gives the zero-based first element index.
 // Returns count (uint32) which gives the number of elements in the slice.
 // Returns err (error) which reports the first bounds, limit or ownership violation.
 //
-//rocq:inline claim=P-PERF-INLINE
+//rocq:inline callers=CheckOwnedSliceRange claim=P-PERF-INLINE
 //rocq:allocates 0 claim=P-PERF-ZEROALLOC
 //rocq:no-narrowing claim=P-CODEGEN-DET
 //rocq:borrows raw8 claim=P-CODEGEN-DET
@@ -1569,28 +1579,26 @@ func validateOwnedSliceRange(
 	raw8 []byte,
 	targetCount, maxSliceLength uint32,
 	cursor uint64,
-	hasCursor, strict bool,
+	strict bool,
 ) (start, count uint32, err error) {
 	if len(raw8) < verifySliceFieldWidth {
 		return 0, 0, ErrBoundsViolation
 	}
-	start = binary.LittleEndian.Uint32(raw8[:verifyRefWidth])
-	count = binary.LittleEndian.Uint32(raw8[verifyRefWidth:verifySliceFieldWidth])
+	start, count = binary.LittleEndian.Uint32(raw8), binary.LittleEndian.Uint32(raw8[verifyRefWidth:])
 	if count == 0 {
 		if start != 0 {
 			return 0, 0, ErrNonCanonical
 		}
-		return 0, 0, nil
-	}
-	total := uint64(targetCount)
-	if uint64(start) > total || uint64(count) > total-uint64(start) {
-		return 0, 0, ErrBoundsViolation
-	}
-	if count > maxSliceLength {
-		return 0, 0, ErrLimitExceeded
-	}
-	if hasCursor && ownedEntryOutOfOrder(uint64(start), cursor, strict) {
-		return 0, 0, ErrNonCanonical
+	} else {
+		if uint64(start)+uint64(count) > uint64(targetCount) {
+			return 0, 0, ErrBoundsViolation
+		}
+		if count > maxSliceLength {
+			return 0, 0, ErrLimitExceeded
+		}
+		if ownedEntryOutOfOrder(uint64(start), cursor, strict) {
+			return 0, 0, ErrNonCanonical
+		}
 	}
 	return start, count, nil
 }

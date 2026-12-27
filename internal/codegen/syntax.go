@@ -697,7 +697,9 @@ func (s *syntax) checkNode(node ast.Node) int {
 	case *ast.CallExpr:
 		if function, ok := literal.Fun.(*ast.Ident); ok {
 			switch function.Name {
-			case "new", "min", "max":
+			case "append", "cap", "clear", "close", "complex", "copy", "delete",
+				"imag", "len", "make", "max", "min", "new", "panic", "print",
+				"println", "real", "recover":
 				s.registerName(function.Name, token.IDENT)
 			}
 		}

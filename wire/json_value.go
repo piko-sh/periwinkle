@@ -185,7 +185,7 @@ func (j *jsonValueWalk) appendValue(ref uint32, destination []byte, depth uint32
 	}
 	view := ValueView{table: j.table, ref: ref}
 	node := view.nodeSlice()
-	if node == nil {
+	if len(node) != int(ValueNodeStride) {
 		return nil, ErrBoundsViolation
 	}
 	payload := binary.LittleEndian.Uint64(node[valuePayloadOffset:])
@@ -293,7 +293,11 @@ func (j *jsonValueWalk) appendMap(node []byte, destination []byte, depth uint32)
 			return nil, err
 		}
 		destination = append(destination, ':')
-		destination, err = j.appendValue(valueRef, destination, depth+1)
+		if valueRef == 0 {
+			destination, err = j.walker.appendLimited(append(destination, jsonNullLiteral...))
+		} else {
+			destination, err = j.appendValue(valueRef, destination, depth+1)
+		}
 		if err != nil {
 			return nil, err
 		}

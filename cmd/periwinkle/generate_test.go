@@ -20,8 +20,16 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"errors"
+	"flag"
+	"io"
+	"io/fs"
+	"math/bits"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strconv"
 	"testing"
 
@@ -445,4 +453,191 @@ func TestGenerateOutputErrorsAreInputErrors(t *testing.T) {
 		}
 	}
 	assert.NoDirExists(t, filepath.Join(directory, "outside"))
+}
+
+//rocq:generator *generateFlags generateSurfaceSettings inputs=all
+func generateSurfaceSettings(mask uint16, decode bool) *generateFlags {
+	return &generateFlags{explicitSurface: generateSurfaceMask(mask) & (explicitSurfaceLimit - 1), emitDecode: decode}
+}
+
+//rocq:ensures result claim=P-CLI-EXIT
+func probeCLISurface(mask uint16) bool {
+	names := [...]string{"emit-partial-views", "emit-trusted-view", "emit-encoder", "emit-builder", "emit-views", "emit-decode", "emit-decode-mode", "emit-salted-identity", "emit-verify-on-encode", "accessors"}
+	flags := flag.NewFlagSet("generation", flag.ContinueOnError)
+	expected := 0
+	for index, name := range names {
+		flags.String(name, "", "")
+		if mask&(1<<index) != 0 {
+			if flags.Set(name, "set") != nil {
+				return false
+			}
+			if name != "emit-decode-mode" || flags.Lookup("emit-decode").Value.String() == "" {
+				expected++
+			}
+		}
+	}
+	configuration := generateFlags{explicitSurface: collectExplicitSurfaceFlags(flags)}
+	if uint16(configuration.explicitSurface) != mask&1023 {
+		return false
+	}
+	configuration.explicitSurface = generateSurfaceMask(mask)
+	options := configuration.generateOptions(1)
+	if len(options) != 7+expected || cap(options) != len(options) {
+		return false
+	}
+	for _, option := range options {
+		if option == nil {
+			return false
+		}
+	}
+	return true
+}
+
+func TestCLISurface(t *testing.T) {
+	t.Parallel()
+	for mask := range uint16(1024) {
+		require.True(t, probeCLISurface(mask), "surface selection %#x", mask)
+		require.True(t, probeCLISurface(mask|0xfc00), "surface selection %#x with unknown bits", mask)
+	}
+}
+
+func TestSurfaceFlagsReachGeneration(t *testing.T) {
+	t.Parallel()
+
+	alwaysForwarded := []string{"emit-tests", "emit-json-inspect", "emit-digest"}
+	_, _, usage := runCLI([]string{"generate", "-h"}, "")
+	matches := regexp.MustCompile(`(?m)^  -(emit-[a-z-]+|accessors)\b`).FindAllStringSubmatch(usage, -1)
+	var seen generateSurfaceMask
+	for _, match := range matches {
+		if slices.Contains(alwaysForwarded, match[1]) {
+			continue
+		}
+		flags := flag.NewFlagSet("generate", flag.ContinueOnError)
+		flags.String(match[1], "", "")
+		require.NoError(t, flags.Set(match[1], "set"))
+		bit := collectExplicitSurfaceFlags(flags)
+		assert.Equal(t, 1, bits.OnesCount16(uint16(bit)), "--%s must select one surface bit", match[1])
+		assert.Zero(t, seen&bit, "--%s shares a surface bit", match[1])
+		seen |= bit
+		configuration := generateFlags{explicitSurface: bit}
+		assert.Len(t, configuration.generateOptions(1), generatedBaseOptions+1, "--%s must add one option", match[1])
+	}
+	assert.Equal(t, explicitSurfaceLimit-1, seen, "every surface bit needs a flag")
+}
+
+func TestCLIGenerationAllocations(t *testing.T) {
+	var out []periwinkle.GenerateOption
+	for _, mask := range []uint16{0, 1, 7, 31, 63, 255, 511, 1023} {
+		flags := generateSurfaceSettings(mask, true)
+		allocations := testing.AllocsPerRun(30, func() { out = flags.generateOptions(8192) })
+		require.LessOrEqual(t, allocations, float64(len(out)+1), "allocations for mask=%d", mask)
+	}
+}
+
+func TestCLIStaleCancellation(t *testing.T) {
+	t.Parallel()
+	for _, state := range []existingState{existingStale, existingMissing, existingOversized} {
+		ctx, cancel := context.WithCancel(t.Context())
+		writer := &cancelOnLineageWrite{cancel: cancel}
+		err := reportStaleFile(ctx, generateFlags{}, periwinkle.GeneratedFile{Name: "out"}, nil, state, io.Discard, writer)
+		cancel()
+		assert.ErrorIs(t, err, context.Canceled, "state=%d", state)
+		assert.Equal(t, 1, writer.writes, "state=%d", state)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	assert.Equal(t, exitInternal, verifyGeneratedFiles(ctx, generateFlags{outputDirectory: t.TempDir()}, nil, io.Discard, io.Discard), "empty cancelled check")
+}
+
+//rocq:ensures result claim=P-CLI-EXIT
+func probeCLICancelledClassification(mode uint8, reversed, deadline bool) bool {
+	input := [...]error{errLineageParse, errTooManyDirectoryEntries, errNotDirectory, periwinkle.ErrDuplicateRevisionVersion, periwinkle.ErrIncompatibleGenerateOptions, periwinkle.ErrVetFailed, periwinkle.ErrGeneratedOutputLimit, periwinkle.ErrInvalidPath}
+	err := input[int(mode)%len(input)]
+	cancelled := context.Canceled
+	if deadline {
+		cancelled = context.DeadlineExceeded
+	}
+	combined := errors.Join(err, cancelled)
+	if reversed {
+		combined = errors.Join(cancelled, err)
+	}
+	configuration := generateFlags{prefix: "example"}
+	return classifyLineageError(combined) == exitInternal && configuration.classifyGenerationError(combined) == exitInternal && classifyReadError(combined) == exitInternal
+}
+
+func TestCLIClassificationCancellation(t *testing.T) {
+	t.Parallel()
+	for mode := range uint8(8) {
+		for _, reversed := range []bool{false, true} {
+			for _, deadline := range []bool{false, true} {
+				assert.True(t, probeCLICancelledClassification(mode, reversed, deadline), "mode=%d reversed=%t deadline=%t", mode, reversed, deadline)
+			}
+		}
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	writer := &cancelOnLineageWrite{cancel: cancel}
+	diagnostics := []periwinkle.Diagnostic{{Severity: periwinkle.SeverityWarning}}
+	assert.True(t, printDiagnostics(ctx, diagnostics, writer), "cancelled on the last warning")
+	cancel()
+	assert.True(t, printDiagnostics(ctx, nil, writer), "empty cancelled diagnostics")
+	files, code := buildGeneratedFiles(ctx, generateFlags{}, nil, io.Discard)
+	assert.Nil(t, files)
+	assert.Equal(t, exitInternal, code, "empty cancelled generation")
+}
+
+func TestCLIGenerationWriteFaults(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	sink := &outputReceipt{mode: 6}
+	file := periwinkle.GeneratedFile{Name: "../bad.go", Content: []byte("data")}
+	err := reportStaleFile(ctx, generateFlags{}, file, nil, existingStale, io.Discard, sink)
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.Zero(t, sink.calls, "writes of a cancelled report")
+	err = reportStaleFile(t.Context(), generateFlags{}, file, nil, existingStale, io.Discard, sink)
+	assert.ErrorIs(t, err, io.ErrClosedPipe)
+	assert.Equal(t, 1, sink.calls, "writes of a failed report")
+	root := t.TempDir()
+	files := []periwinkle.GeneratedFile{file}
+	assert.Equal(t, exitInternal, writeGeneratedFiles(ctx, root, "out", files, io.Discard), "cancelled write")
+	_, err = os.Lstat(filepath.Join(root, "out"))
+	assert.ErrorIs(t, err, fs.ErrNotExist, "cancelled generation created the output directory")
+	assert.Equal(t, exitFailure, writeGeneratedFiles(t.Context(), root, "out", files, io.Discard), "malformed name")
+}
+
+func TestCLICancelledGenerationReport(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	for _, failure := range []error{&periwinkle.VetError{}, periwinkle.ErrInvalidPath} {
+		settings := generateFlags{}
+		assert.Equal(t, exitInternal, settings.reportGenerationError(ctx, "input", failure, io.Discard), "failure=%v", failure)
+	}
+	for _, budget := range []int64{-1, 0} {
+		got, code := loadSchema(ctx, "generate", "", "absent", 1, &budget, io.Discard)
+		assert.Nil(t, got, "cancelled budget=%d", budget)
+		assert.Equal(t, exitInternal, code, "cancelled budget=%d", budget)
+		got, code = loadSchema(t.Context(), "generate", "", "absent", 1, &budget, io.Discard)
+		assert.Nil(t, got, "budget=%d", budget)
+		assert.Equal(t, exitFailure, code, "budget=%d", budget)
+	}
+}
+
+func generateSurfacePair(mask uint8, extra string) (string, string) {
+	switch mask % 7 {
+	case 0:
+		return "all", "full"
+	case 1:
+		return "pinned,counts", "root"
+	case 2:
+		return "none", "none"
+	case 3:
+		return "iter,reference", "full"
+	case 4:
+		return "all", extra
+	case 5:
+		return extra, "full"
+	default:
+		return "pinned,", ""
+	}
 }

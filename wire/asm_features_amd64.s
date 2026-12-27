@@ -27,6 +27,7 @@
 //rocq:abi go
 //rocq:preserves BP
 //rocq:writes none
+//rocq:terminates
 TEXT ·wordCPUFeatures(SB), NOSPLIT, $0-8
 	XORL          AX, AX
 	CPUID

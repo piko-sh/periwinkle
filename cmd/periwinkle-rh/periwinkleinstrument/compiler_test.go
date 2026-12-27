@@ -26,6 +26,7 @@ import (
 	"go/parser"
 	"go/token"
 	"io"
+	"math"
 	"os/exec"
 	"strings"
 	"testing"
@@ -117,6 +118,33 @@ func TestCompilerOutputValidation(t *testing.T) {
 	require.ErrorIs(t, err, errCommandOutput)
 	require.Zero(t, count)
 	require.Equal(t, "one", data.String())
+}
+
+func TestCertifiedReportLimits(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct{ packages, mebibytes int }{
+		{math.MinInt, 64}, {0, 64}, {1, 64}, {2, 128}, {3, 192}, {4, 256}, {5, 256}, {math.MaxInt, 256},
+	} {
+		command := exec.CommandContext(t.Context(), "sh", "-c", "printf json; printf note >&2")
+		output, err := RunCertifiedReport(t.Context(), command, nil, test.packages)
+		require.NoError(t, err)
+		require.Equal(t, "json", string(output))
+		stdout, ok := command.Stdout.(*boundedOutput)
+		require.True(t, ok)
+		stderr, ok := command.Stderr.(*boundedOutput)
+		require.True(t, ok)
+		require.Equal(t, (test.mebibytes<<20)-4, stdout.remaining)
+		require.Equal(t, (64<<20)-4, stderr.remaining)
+	}
+
+	command := exec.CommandContext(t.Context(), "sh", "-c", "printf out; printf err >&2")
+	output, err := RunCommand(t.Context(), command, nil)
+	require.NoError(t, err)
+	require.Equal(t, "outerr", string(output))
+	require.Same(t, command.Stdout, command.Stderr)
+	stream, ok := command.Stdout.(*boundedOutput)
+	require.True(t, ok)
+	require.Equal(t, (64<<20)-6, stream.remaining)
 }
 
 func TestCompilerCommandFailures(t *testing.T) {

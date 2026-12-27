@@ -1050,3 +1050,12 @@ func TestInlineTypeFindingsQuoteABoundedPreview(t *testing.T) {
 	require.Contains(t, diagnostics[0].Message, "(truncated)")
 	require.Less(t, len(diagnostics[0].Message), 256)
 }
+
+func TestFieldNeedsBitmaskIncludesOptionalValue(t *testing.T) {
+	t.Parallel()
+	definition := &schema.Schema{}
+	for _, optional := range []bool{false, true} {
+		field := schema.FieldDeclaration{Name: "Opt", Type: schema.TypeExpression{Kind: schema.TypeValue, Optional: optional}}
+		require.Equal(t, optional, schema.FieldNeedsBitmask(definition, &field), "optional=%t", optional)
+	}
+}

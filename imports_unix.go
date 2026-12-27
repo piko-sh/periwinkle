@@ -35,6 +35,9 @@ import (
 //
 // Returns *os.File which the caller must close.
 // Returns error which reports an open failure.
+//
+//rocq:requires root != nil claim=P-IMPORT-LOADER
+//rocq:inline claim=P-IMPORT-LOADER
 func openSchemaFile(root *os.Root, name string) (*os.File, error) {
 	return root.OpenFile(name, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 }

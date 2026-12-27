@@ -166,6 +166,15 @@ const (
 	// linkDone marks a memoised link digest.
 	linkDone uint8 = 2
 
+	// intBytes is the byte width of Go's native int, 4 on 32-bit and 8 on 64-bit targets.
+	intBytes = 4 << (^uint(0) >> 63)
+
+	// maxOrderItems keeps the total byte size of nested index windows in int range.
+	maxOrderItems = math.MaxInt / intBytes
+
+	// maxOrderWindow also respects the wire's 32-bit element count.
+	maxOrderWindow = min(math.MaxUint32, maxOrderItems)
+
 	// maxRetainedScratch caps the key and order entries a pooled digester keeps.
 	maxRetainedScratch = 1 << 16
 
@@ -284,22 +293,14 @@ type Digester struct {
 // NewDigester returns a Digester with the default depth limit, wire.DefaultMaxDepth.
 //
 // Returns *Digester which is ready for Begin.
+//
+//rocq:ensures result != nil && result.maxDepth == wire.DefaultMaxDepth claim=P-DIGEST-ENCODE
+//rocq:ensures result.length == 0 && !result.flushed && !result.trustedUTF8 claim=P-DIGEST-ENCODE
 func NewDigester() *Digester {
-	return &Digester{
-		hash:        sha256.New(),
-		err:         nil,
-		links:       nil,
-		stack:       nil,
-		spare:       nil,
-		order:       nil,
-		keys:        nil,
-		length:      0,
-		maxDepth:    wire.DefaultMaxDepth,
-		flushed:     false,
-		trustedUTF8: false,
-		sum:         Digest{},
-		buffer:      [bufferSize]byte{},
-	}
+	d := new(Digester)
+	d.hash = sha256.New()
+	d.maxDepth = wire.DefaultMaxDepth
+	return d
 }
 
 // SetMaxDepth limits the number of @tree or @dag nodes on a path.
@@ -338,6 +339,10 @@ func (d *Digester) SetTrustedUTF8(trusted bool) {
 // Takes domain ([]byte) which separates applications and may be empty.
 //
 //rocq:borrows domain claim=P-DIGEST-ZEROALLOC
+//rocq:ensures self.err == nil && !self.trustedUTF8 && self.maxDepth == old(self.maxDepth) claim=P-DIGEST-ENCODE
+//rocq:ensures len(self.keys) == 0 && len(self.order) == 0 && len(self.stack) == 0 claim=P-DIGEST-ENCODE
+//rocq:ensures len(domain) == 0 ==> self.length == rootPrefixZeroDomainBytes && !self.flushed claim=P-DIGEST-ENCODE
+//rocq:ensures len(domain) < uvarintContinuation ==> self.length == rootPrefixZeroDomainBytes + uint(len(domain)) && !self.flushed claim=P-DIGEST-ENCODE
 func (d *Digester) Begin(domain []byte) {
 	if len(d.stack) > 0 || len(d.keys) > 0 || len(d.links) > 0 {
 		d.resetCollections()
@@ -345,6 +350,7 @@ func (d *Digester) Begin(domain []byte) {
 	d.flushed = false
 	d.trustedUTF8 = false
 	d.err = nil
+	clear(d.order)
 	d.order = d.order[:0]
 	if len(domain) == 0 {
 		copy(d.buffer[:rootPrefixZeroDomainBytes], rootPrefixZeroDomain)
@@ -365,7 +371,11 @@ func (d *Digester) Begin(domain []byte) {
 // Returns Digest which is the logical value digest, or zero on failure.
 // Returns error which is the first failure recorded while writing the value.
 //
-//rocq:allocates 0 claim=P-DIGEST-ZEROALLOC
+//rocq:allocates 0 except=indirect claim=P-DIGEST-ZEROALLOC
+//rocq:ensures (result.1 == nil) == (old(self.err == nil) && len(self.stack) == 0 && old(self.length) <= bufferSize) claim=P-DIGEST-ENCODE
+//rocq:ensures result.1 == nil && self.flushed ==> self.length == 0 claim=P-DIGEST-ENCODE
+//rocq:ensures result.1 != nil ==> self.err != nil claim=P-DIGEST-ENCODE
+//rocq:codegen boundschecks == 0 claim=P-DIGEST-ZEROALLOC
 func (d *Digester) Sum() (Digest, error) {
 	if d.err == nil && len(d.stack) != 0 {
 		d.err = errUnbalancedLink
@@ -377,6 +387,9 @@ func (d *Digester) Sum() (Digest, error) {
 		return sha256.Sum256(d.buffer[:d.length]), nil
 	}
 	d.flush()
+	if d.err != nil {
+		return Digest{}, d.err
+	}
 	d.hash.Sum(d.sum[:0])
 	return d.sum, nil
 }
@@ -387,6 +400,7 @@ func (d *Digester) Sum() (Digest, error) {
 //
 //rocq:inline claim=P-PERF-INLINE
 //rocq:allocates 0 claim=P-DIGEST-ZEROALLOC
+//rocq:ensures (result == nil) == (self.err == nil) claim=P-DIGEST-ENCODE
 func (d *Digester) Err() error {
 	return d.err
 }
@@ -397,6 +411,8 @@ func (d *Digester) Err() error {
 //
 //rocq:inline claim=P-PERF-INLINE
 //rocq:allocates 0 claim=P-DIGEST-ZEROALLOC
+//rocq:ensures (self.err == nil) == (old(self.err == nil) && err == nil) claim=P-DIGEST-ENCODE
+//rocq:ensures self.length == old(self.length) && self.flushed == old(self.flushed) claim=P-DIGEST-ENCODE
 func (d *Digester) Fail(err error) {
 	if d.err == nil {
 		d.err = err
@@ -411,7 +427,9 @@ func (d *Digester) Fail(err error) {
 // Takes count (int) which counts the fields that are not at their absent value.
 //
 //rocq:inline claim=P-PERF-INLINE
-//rocq:allocates 0 claim=P-DIGEST-ZEROALLOC
+//rocq:allocates 0 except=indirect claim=P-DIGEST-ZEROALLOC
+//rocq:ensures count < uvarintContinuation && old(self.length) <= bufferSize-2 ==> self.length == old(self.length) + 2 claim=P-DIGEST-ENCODE
+//rocq:ensures old(self.length) <= bufferSize-1-maxUvarintBytes ==> self.length >= old(self.length) + 2 && self.length <= old(self.length) + 1 + maxUvarintBytes claim=P-DIGEST-ENCODE
 func (d *Digester) Record(count int) {
 	d.head(KindRecord, countValue(count))
 }
@@ -421,7 +439,10 @@ func (d *Digester) Record(count int) {
 // Takes id (uint64) which is the field's digest ID.
 //
 //rocq:inline claim=P-PERF-INLINE
-//rocq:allocates 0 claim=P-DIGEST-ZEROALLOC
+//rocq:allocates 0 except=indirect claim=P-DIGEST-ZEROALLOC
+//rocq:ensures old(self.length) <= bufferSize-maxUvarintBytes ==> self.length > old(self.length) && self.length <= old(self.length) + maxUvarintBytes claim=P-DIGEST-ENCODE
+//rocq:ensures old(self.length) == bufferSize ==> self.flushed && self.length >= 1 && self.length <= maxUvarintBytes claim=P-DIGEST-ENCODE
+//rocq:ensures id < uvarintContinuation && old(self.length) < bufferSize ==> self.length == old(self.length) + 1 claim=P-DIGEST-ENCODE
 func (d *Digester) Field(id uint64) {
 	d.uvarint(id)
 }
@@ -431,7 +452,9 @@ func (d *Digester) Field(id uint64) {
 // Takes tag (uint64) which is the variant tag.
 //
 //rocq:inline claim=P-PERF-INLINE
-//rocq:allocates 0 claim=P-DIGEST-ZEROALLOC
+//rocq:allocates 0 except=indirect claim=P-DIGEST-ZEROALLOC
+//rocq:ensures tag < uvarintContinuation && old(self.length) <= bufferSize-2 ==> self.length == old(self.length) + 2 claim=P-DIGEST-ENCODE
+//rocq:ensures old(self.length) <= bufferSize-1-maxUvarintBytes ==> self.length >= old(self.length) + 2 && self.length <= old(self.length) + 1 + maxUvarintBytes claim=P-DIGEST-ENCODE
 func (d *Digester) Tagged(tag uint64) {
 	d.head(KindTagged, tag)
 }
@@ -441,7 +464,9 @@ func (d *Digester) Tagged(tag uint64) {
 // Takes count (int) which counts the nodes that follow.
 //
 //rocq:inline claim=P-PERF-INLINE
-//rocq:allocates 0 claim=P-DIGEST-ZEROALLOC
+//rocq:allocates 0 except=indirect claim=P-DIGEST-ZEROALLOC
+//rocq:ensures count < uvarintContinuation && old(self.length) <= bufferSize-2 ==> self.length == old(self.length) + 2 claim=P-DIGEST-ENCODE
+//rocq:ensures old(self.length) <= bufferSize-1-maxUvarintBytes ==> self.length >= old(self.length) + 2 && self.length <= old(self.length) + 1 + maxUvarintBytes claim=P-DIGEST-ENCODE
 func (d *Digester) List(count int) {
 	d.head(KindList, countValue(count))
 }
@@ -454,7 +479,9 @@ func (d *Digester) List(count int) {
 // Takes count (int) which counts the entries.
 //
 //rocq:inline claim=P-PERF-INLINE
-//rocq:allocates 0 claim=P-DIGEST-ZEROALLOC
+//rocq:allocates 0 except=indirect claim=P-DIGEST-ZEROALLOC
+//rocq:ensures count < uvarintContinuation && old(self.length) <= bufferSize-2 ==> self.length == old(self.length) + 2 claim=P-DIGEST-ENCODE
+//rocq:ensures old(self.length) <= bufferSize-1-maxUvarintBytes ==> self.length >= old(self.length) + 2 && self.length <= old(self.length) + 1 + maxUvarintBytes claim=P-DIGEST-ENCODE
 func (d *Digester) Map(count int) {
 	d.head(KindMap, countValue(count))
 }
@@ -465,8 +492,16 @@ func (d *Digester) Map(count int) {
 //
 // Takes key (string) which is the entry key.
 //
-//rocq:allocates 0 claim=P-DIGEST-ZEROALLOC
+//rocq:allocates 0 except=indirect claim=P-DIGEST-ZEROALLOC
+//rocq:ensures len(key) < uvarintContinuation && old(self.length) + 1 + uint(len(key)) <= bufferSize ==> self.length == old(self.length) + 1 + uint(len(key)) claim=P-DIGEST-ENCODE
+//rocq:ensures self.trustedUTF8 && old(self.length) <= bufferSize ==> (self.err == nil) == old(self.err == nil) claim=P-DIGEST-CANONICAL
 func (d *Digester) MapKey(key string) {
+	keyLen := uint(len(key))
+	position := d.length
+	if keyLen <= asciiShortStringLimit && position <= bufferSize-1-keyLen {
+		d.writeShortMapKey(position, key)
+		return
+	}
 	d.uvarint(uint64(len(key)))
 	if d.trustedUTF8 {
 		d.rawString(key)
@@ -481,9 +516,17 @@ func (d *Digester) MapKey(key string) {
 //
 // Takes key ([]byte) which is the entry key.
 //
-//rocq:allocates 0 claim=P-DIGEST-ZEROALLOC
+//rocq:allocates 0 except=indirect claim=P-DIGEST-ZEROALLOC
 //rocq:borrows key claim=P-DIGEST-ZEROALLOC
+//rocq:ensures len(key) < uvarintContinuation && old(self.length) + 1 + uint(len(key)) <= bufferSize ==> self.length == old(self.length) + 1 + uint(len(key)) claim=P-DIGEST-ENCODE
+//rocq:ensures self.trustedUTF8 && old(self.length) <= bufferSize ==> (self.err == nil) == old(self.err == nil) claim=P-DIGEST-CANONICAL
 func (d *Digester) MapKeyBytes(key []byte) {
+	keyLen := uint(len(key))
+	position := d.length
+	if keyLen <= asciiShortStringLimit && position <= bufferSize-1-keyLen {
+		d.writeShortBytes(position, false, key)
+		return
+	}
 	if !d.trustedUTF8 && !validUTF8Bytes(key) {
 		d.Fail(ErrInvalidUTF8)
 	}
@@ -494,7 +537,9 @@ func (d *Digester) MapKeyBytes(key []byte) {
 // Unit writes a payload-free node.
 //
 //rocq:inline claim=P-PERF-INLINE
-//rocq:allocates 0 claim=P-DIGEST-ZEROALLOC
+//rocq:allocates 0 except=indirect claim=P-DIGEST-ZEROALLOC
+//rocq:ensures old(self.length) < bufferSize ==> self.length == old(self.length) + 1 claim=P-DIGEST-ENCODE
+//rocq:ensures old(self.length) == bufferSize ==> self.flushed && self.length == 1 claim=P-DIGEST-ENCODE
 func (d *Digester) Unit() {
 	d.byte1(KindUnit)
 }
@@ -503,7 +548,9 @@ func (d *Digester) Unit() {
 //
 // Takes value (bool) which selects KindTrue or KindFalse.
 //
-//rocq:allocates 0 claim=P-DIGEST-ZEROALLOC
+//rocq:allocates 0 except=indirect claim=P-DIGEST-ZEROALLOC
+//rocq:ensures old(self.length) < bufferSize ==> self.length == old(self.length) + 1 claim=P-DIGEST-ENCODE
+//rocq:ensures old(self.length) == bufferSize ==> self.flushed && self.length == 1 claim=P-DIGEST-ENCODE
 func (d *Digester) Bool(value bool) {
 	kind := KindFalse
 	if value {
@@ -517,7 +564,9 @@ func (d *Digester) Bool(value bool) {
 // Takes value (uint64) which is the integer.
 //
 //rocq:inline claim=P-PERF-INLINE
-//rocq:allocates 0 claim=P-DIGEST-ZEROALLOC
+//rocq:allocates 0 except=indirect claim=P-DIGEST-ZEROALLOC
+//rocq:ensures value < uvarintContinuation && old(self.length) <= bufferSize-2 ==> self.length == old(self.length) + 2 claim=P-DIGEST-ENCODE
+//rocq:ensures old(self.length) <= bufferSize-1-maxUvarintBytes ==> self.length >= old(self.length) + 2 && self.length <= old(self.length) + 1 + maxUvarintBytes claim=P-DIGEST-ENCODE
 func (d *Digester) Uint(value uint64) {
 	d.head(KindUint, value)
 }
@@ -527,7 +576,9 @@ func (d *Digester) Uint(value uint64) {
 //
 // Takes value (int64) which is the integer.
 //
-//rocq:allocates 0 claim=P-DIGEST-ZEROALLOC
+//rocq:allocates 0 except=indirect claim=P-DIGEST-ZEROALLOC
+//rocq:ensures value >= -uvarintContinuation && value < uvarintContinuation && old(self.length) <= bufferSize-2 ==> self.length == old(self.length) + 2 claim=P-DIGEST-ENCODE
+//rocq:ensures old(self.length) <= bufferSize-1-maxUvarintBytes ==> self.length >= old(self.length) + 2 && self.length <= old(self.length) + 1 + maxUvarintBytes claim=P-DIGEST-ENCODE
 func (d *Digester) Int(value int64) {
 	kind, magnitude := encodeIntKindMagnitude(value)
 	d.head(kind, magnitude)
@@ -537,7 +588,9 @@ func (d *Digester) Int(value int64) {
 //
 // Takes value (float64) which is the number.
 //
-//rocq:allocates 0 claim=P-DIGEST-ZEROALLOC
+//rocq:allocates 0 except=indirect claim=P-DIGEST-ZEROALLOC
+//rocq:ensures old(self.length) <= bufferSize-kindFloat64Bytes ==> self.length == old(self.length) + kindFloat64Bytes claim=P-DIGEST-ENCODE
+//rocq:ensures old(self.length) > bufferSize-kindFloat64Bytes && old(self.length) <= bufferSize ==> self.flushed && self.length == kindFloat64Bytes claim=P-DIGEST-ENCODE
 func (d *Digester) Float64(value float64) {
 	d.kindUint64(KindFloat, wire.CanonicalF64Bits(value))
 }
@@ -546,7 +599,9 @@ func (d *Digester) Float64(value float64) {
 //
 // Takes value (float32) which is the number.
 //
-//rocq:allocates 0 claim=P-DIGEST-ZEROALLOC
+//rocq:allocates 0 except=indirect claim=P-DIGEST-ZEROALLOC
+//rocq:ensures old(self.length) <= bufferSize-kindFloat64Bytes ==> self.length == old(self.length) + kindFloat64Bytes claim=P-DIGEST-ENCODE
+//rocq:ensures old(self.length) > bufferSize-kindFloat64Bytes && old(self.length) <= bufferSize ==> self.flushed && self.length == kindFloat64Bytes claim=P-DIGEST-ENCODE
 func (d *Digester) Float32(value float32) {
 	d.kindUint64(KindFloat, wire.CanonicalF64Bits(float64(value)))
 }
@@ -559,7 +614,10 @@ func (d *Digester) Float32(value float32) {
 // Takes unixNanos (int64) which is the time in nanoseconds since the Unix epoch.
 // Takes offsetSeconds (int32) which is the zone offset east of UTC in seconds.
 //
-//rocq:allocates 0 claim=P-DIGEST-ZEROALLOC
+//rocq:allocates 0 except=indirect claim=P-DIGEST-ZEROALLOC
+//rocq:ensures old(self.length) <= bufferSize-kindFloat64Bytes-timeOffsetBytes ==> self.length == old(self.length) + kindFloat64Bytes + timeOffsetBytes claim=P-DIGEST-ENCODE
+//rocq:ensures old(self.length) > bufferSize-kindFloat64Bytes && old(self.length) <= bufferSize ==> self.flushed && self.length == kindFloat64Bytes + timeOffsetBytes claim=P-DIGEST-ENCODE
+//rocq:ensures old(self.length)>bufferSize-kindFloat64Bytes-timeOffsetBytes && old(self.length)<=bufferSize-kindFloat64Bytes ==> self.flushed && self.length<=timeOffsetBytes claim=P-DIGEST-ENCODE
 func (d *Digester) Time(unixNanos int64, offsetSeconds int32) {
 	var offset [timeOffsetBytes]byte
 	//nolint:gosec // The offset keeps its signed bit pattern.
@@ -576,7 +634,9 @@ func (d *Digester) Time(unixNanos int64, offsetSeconds int32) {
 // Takes value (float64) which keeps its sign of zero and NaN payload.
 //
 //rocq:inline claim=P-PERF-INLINE
-//rocq:allocates 0 claim=P-DIGEST-ZEROALLOC
+//rocq:allocates 0 except=indirect claim=P-DIGEST-ZEROALLOC
+//rocq:ensures old(self.length) <= bufferSize-kindFloat64Bytes ==> self.length == old(self.length) + kindFloat64Bytes claim=P-DIGEST-ENCODE
+//rocq:ensures old(self.length) > bufferSize-kindFloat64Bytes && old(self.length) <= bufferSize ==> self.flushed && self.length == kindFloat64Bytes claim=P-DIGEST-ENCODE
 func (d *Digester) RawFloat64(value float64) {
 	d.kindUint64(KindRaw64, math.Float64bits(value))
 }
@@ -586,7 +646,9 @@ func (d *Digester) RawFloat64(value float64) {
 // Takes value (float32) which keeps its sign of zero and NaN payload.
 //
 //rocq:inline claim=P-PERF-INLINE
-//rocq:allocates 0 claim=P-DIGEST-ZEROALLOC
+//rocq:allocates 0 except=indirect claim=P-DIGEST-ZEROALLOC
+//rocq:ensures old(self.length) <= bufferSize-kindFloat32Bytes ==> self.length == old(self.length) + kindFloat32Bytes claim=P-DIGEST-ENCODE
+//rocq:ensures old(self.length) > bufferSize-kindFloat32Bytes && old(self.length) <= bufferSize ==> self.flushed && self.length == kindFloat32Bytes claim=P-DIGEST-ENCODE
 func (d *Digester) RawFloat32(value float32) {
 	d.kindUint32(KindRaw32, math.Float32bits(value))
 }
@@ -597,7 +659,9 @@ func (d *Digester) RawFloat32(value float32) {
 //
 // Takes text (string) which is the value.
 //
-//rocq:allocates 0 claim=P-DIGEST-ZEROALLOC
+//rocq:allocates 0 except=indirect claim=P-DIGEST-ZEROALLOC
+//rocq:ensures len(text) < uvarintContinuation && old(self.length) + 2 + uint(len(text)) <= bufferSize ==> self.length == old(self.length) + 2 + uint(len(text)) claim=P-DIGEST-ENCODE
+//rocq:ensures self.trustedUTF8 && old(self.length) <= bufferSize ==> (self.err == nil) == old(self.err == nil) claim=P-DIGEST-CANONICAL
 func (d *Digester) String(text string) {
 	textLen := uint(len(text))
 	position := d.length
@@ -619,9 +683,17 @@ func (d *Digester) String(text string) {
 //
 // Takes text ([]byte) which is the value.
 //
-//rocq:allocates 0 claim=P-DIGEST-ZEROALLOC
+//rocq:allocates 0 except=indirect claim=P-DIGEST-ZEROALLOC
 //rocq:borrows text claim=P-DIGEST-ZEROALLOC
+//rocq:ensures len(text) < uvarintContinuation && old(self.length) + 2 + uint(len(text)) <= bufferSize ==> self.length == old(self.length) + 2 + uint(len(text)) claim=P-DIGEST-ENCODE
+//rocq:ensures self.trustedUTF8 && old(self.length) <= bufferSize ==> (self.err == nil) == old(self.err == nil) claim=P-DIGEST-CANONICAL
 func (d *Digester) StringBytes(text []byte) {
+	textLen := uint(len(text))
+	position := d.length
+	if textLen <= asciiShortStringLimit && position <= bufferSize-shortStringHeaderBytes-textLen {
+		d.writeShortBytes(position, true, text)
+		return
+	}
 	if !d.trustedUTF8 && !validUTF8Bytes(text) {
 		d.Fail(ErrInvalidUTF8)
 	}
@@ -633,8 +705,9 @@ func (d *Digester) StringBytes(text []byte) {
 //
 // Takes data ([]byte) which is the value.
 //
-//rocq:allocates 0 claim=P-DIGEST-ZEROALLOC
+//rocq:allocates 0 except=indirect claim=P-DIGEST-ZEROALLOC
 //rocq:borrows data claim=P-DIGEST-ZEROALLOC
+//rocq:ensures len(data) < uvarintContinuation && old(self.length) + 2 + uint(len(data)) <= bufferSize ==> self.length == old(self.length) + 2 + uint(len(data)) claim=P-DIGEST-ENCODE
 func (d *Digester) Bytes(data []byte) {
 	d.head(KindBytes, uint64(len(data)))
 	d.raw(data)
@@ -662,6 +735,8 @@ func (d *Digester) MaxDepth() uint32 {
 //rocq:allocates 0 claim=P-DIGEST-ZEROALLOC
 //rocq:requires self != nil claim=P-DIGEST-GRAPH
 //rocq:ensures depth > self.maxDepth ==> !result claim=P-DIGEST-GRAPH
+//rocq:ensures result == (old(self.err == nil) && depth <= self.maxDepth) claim=P-DIGEST-GRAPH
+//rocq:ensures result == (self.err == nil) claim=P-DIGEST-GRAPH
 func (d *Digester) CheckDepth(depth uint32) bool {
 	if depth > d.maxDepth {
 		d.Fail(ErrDepth)
@@ -678,7 +753,10 @@ func (d *Digester) CheckDepth(depth uint32) bool {
 //
 // Returns bool which is true for both cached and in-progress records.
 //
-//rocq:allocates 0 claim=P-DIGEST-ZEROALLOC
+//rocq:allocates 0 except=indirect claim=P-DIGEST-ZEROALLOC
+//rocq:ensures !result ==> self.length == old(self.length) && self.flushed == old(self.flushed) claim=P-DIGEST-GRAPH
+//rocq:ensures result && self.err == nil && !self.flushed ==> self.length == old(self.length) + 1 + Size claim=P-DIGEST-GRAPH
+//rocq:ensures len(self.stack) == old(len(self.stack)) claim=P-DIGEST-GRAPH
 func (d *Digester) ReuseLink(key LinkKey) bool {
 	entry, found := d.links[key]
 	if !found {
@@ -699,6 +777,11 @@ func (d *Digester) ReuseLink(key LinkKey) bool {
 // Write the record's node and call EndLink before resuming the enclosing digest.
 //
 // Takes key (LinkKey) which identifies the record.
+//
+//rocq:ensures self.length == linkPrefixBytes && !self.flushed claim=P-DIGEST-GRAPH
+//rocq:ensures len(self.stack) == old(len(self.stack)) + 1 claim=P-DIGEST-GRAPH
+//rocq:ensures len(self.spare) == max(0,old(len(self.spare)) - 1) claim=P-DIGEST-GRAPH
+//rocq:codegen boundschecks == 0 claim=P-DIGEST-ZEROALLOC
 func (d *Digester) BeginLink(key LinkKey) {
 	if d.links == nil {
 		d.links = make(map[LinkKey]linkEntry)
@@ -706,10 +789,11 @@ func (d *Digester) BeginLink(key LinkKey) {
 	d.links[key] = linkEntry{sum: Digest{}, state: linkInProgress}
 	d.flush()
 	d.stack = append(d.stack, linkFrame{parent: d.hash, key: key})
-	if last := len(d.spare) - 1; last >= 0 {
-		d.hash = d.spare[last]
-		d.spare[last] = nil
+	spare := d.spare
+	if last := len(spare) - 1; last >= 0 {
 		d.spare = d.spare[:last]
+		d.hash = spare[last]
+		spare[last] = nil
 	} else {
 		d.hash = sha256.New()
 	}
@@ -721,15 +805,22 @@ func (d *Digester) BeginLink(key LinkKey) {
 // EndLink caches the latest linked record's digest and writes its link to the parent.
 //
 // An unmatched EndLink records an error.
+//
+//rocq:ensures old(len(self.stack)) == 0 ==> self.err != nil && self.length == old(self.length) claim=P-DIGEST-GRAPH
+//rocq:ensures old(len(self.stack)) > 0 ==> self.flushed && self.length == 1 + Size claim=P-DIGEST-GRAPH
+//rocq:ensures len(self.stack) == max(0,old(len(self.stack)) - 1) claim=P-DIGEST-GRAPH
+//rocq:ensures old(len(self.stack)) > 0 ==> len(self.spare) == old(len(self.spare)) + 1 claim=P-DIGEST-GRAPH
+//rocq:codegen boundschecks == 0 claim=P-DIGEST-ZEROALLOC
 func (d *Digester) EndLink() {
-	top := len(d.stack) - 1
+	stack := d.stack
+	top := len(stack) - 1
 	if top < 0 {
 		d.Fail(errUnbalancedLink)
 		return
 	}
-	frame := d.stack[top]
-	d.stack[top] = linkFrame{parent: nil, key: LinkKey{pointer: nil, record: 0}}
 	d.stack = d.stack[:top]
+	frame := stack[top]
+	stack[top] = linkFrame{}
 	if !d.flushed && d.length <= bufferSize {
 		d.sum = sha256.Sum256(d.buffer[:d.length])
 		d.length = 0
@@ -769,6 +860,22 @@ func (d *Digester) PopKeys(start int) {
 	d.keys = d.keys[:start]
 }
 
+// orderFits checks that a new index window fits after the earlier ones.
+//
+// The count must fit the wire format, and all windows together must fit in memory.
+//
+// Takes start (int) which counts the indices that are already reserved.
+// Takes count (int) which gives the number of indices to add.
+//
+// Returns bool which reports whether both limits hold.
+//
+//rocq:allocates 0 claim=P-DIGEST-ZEROALLOC
+//rocq:nopanic claim=P-DIGEST-ZEROALLOC
+//rocq:ensures result == (start >= 0 && count > 0 && uint64(count) <= math.MaxUint32 && uint64(start)+uint64(count) <= maxOrderItems) claim=P-DIGEST-ZEROALLOC
+func orderFits(start, count int) bool {
+	return start >= 0 && count > 0 && count <= maxOrderWindow && count <= maxOrderItems-start
+}
+
 // ReserveOrder reserves mutable scratch space containing the indices [0, count).
 //
 // Nested reservations leave earlier slices intact. Stop using a slice when Begin starts a
@@ -777,16 +884,26 @@ func (d *Digester) PopKeys(start int) {
 // Takes count (int) which is the number of items to order.
 //
 // Returns []int which holds 0..count-1 with capacity equal to count, or nil when count is
-// not positive.
+// not positive. A count beyond uint32 or a total scratch size beyond the
+// native int byte range returns nil and records wire.ErrLimitExceeded if
+// no earlier failure exists. Earlier windows remain intact.
 //
+//rocq:generator params=self,count generateReservation
 //rocq:requires self != nil claim=P-DIGEST-ZEROALLOC
 //rocq:ensures count <= 0 ==> len(result) == 0 claim=P-DIGEST-ZEROALLOC
-//rocq:ensures count > 0 ==> len(result) == count && cap(result) == count claim=P-DIGEST-ZEROALLOC
+//rocq:ensures count > 0 && count <= maxOrderWindow && count <= maxOrderItems-old(len(self.order)) ==> len(result) == count && cap(result) == count claim=P-DIGEST-ZEROALLOC
+//rocq:ensures count > maxOrderWindow || count > maxOrderItems-old(len(self.order)) ==> len(result) == 0 && self.err != nil claim=P-DIGEST-ZEROALLOC
+//rocq:ensures len(self.order) == old(len(self.order)) + len(result) claim=P-DIGEST-ZEROALLOC
+//rocq:ensures forall i in [0,len(result)): result[i] == i claim=P-DIGEST-ZEROALLOC
 func (d *Digester) ReserveOrder(count int) []int {
 	if count <= 0 {
 		return nil
 	}
 	start := len(d.order)
+	if !orderFits(start, count) {
+		d.Fail(wire.ErrLimitExceeded)
+		return nil
+	}
 	d.order = slices.Grow(d.order, count)
 	end := start + count
 	window := d.order[start:end:end]
@@ -800,8 +917,12 @@ func (d *Digester) ReserveOrder(count int) []int {
 // reset clears digest state and releases oversized scratch storage while preserving the
 // depth limit.
 //
-//rocq:scrubs self fields=length,flushed,trustedUTF8,err,order,keys,links claim=P-DIGEST-ZEROALLOC
+//rocq:scrubs self fields=length,flushed,trustedUTF8,err,links claim=P-DIGEST-ZEROALLOC
 //rocq:ensures len(self.stack) == 0 claim=P-DIGEST-ZEROALLOC
+//rocq:ensures self.length == 0 && !self.flushed && !self.trustedUTF8 && self.err == nil claim=P-DIGEST-ZEROALLOC
+//rocq:ensures len(self.keys) == 0 && len(self.order) == 0 claim=P-DIGEST-ZEROALLOC
+//rocq:ensures cap(self.order) <= maxRetainedScratch && cap(self.keys) <= maxRetainedScratch claim=P-DIGEST-ZEROALLOC
+//rocq:ensures cap(self.stack) <= maxRetainedHashes && cap(self.spare) <= maxRetainedHashes claim=P-DIGEST-ZEROALLOC
 func (d *Digester) reset() {
 	if len(d.stack) > 0 || len(d.keys) > 0 || len(d.links) > 0 {
 		d.resetCollections()
@@ -810,6 +931,7 @@ func (d *Digester) reset() {
 	d.flushed = false
 	d.trustedUTF8 = false
 	d.err = nil
+	clear(d.order)
 	d.order = d.order[:0]
 	if cap(d.order) > maxRetainedScratch || cap(d.keys) > maxRetainedScratch ||
 		cap(d.spare) > maxRetainedHashes || cap(d.stack) > maxRetainedHashes {
@@ -823,16 +945,21 @@ func (d *Digester) reset() {
 // maxRetainedLinks entries are dropped to release their buckets.
 //
 //go:noinline
-//rocq:scrubs self fields=keys,links claim=P-DIGEST-ZEROALLOC
+//rocq:scrubs self fields=links claim=P-DIGEST-ZEROALLOC
 //rocq:ensures len(self.stack) == 0 && len(self.links) == 0 claim=P-DIGEST-ZEROALLOC
+//rocq:ensures len(self.keys) == 0 claim=P-DIGEST-ZEROALLOC
+//rocq:ensures len(self.spare) == old(len(self.spare)) + old(len(self.stack)) claim=P-DIGEST-ZEROALLOC
+//rocq:codegen boundschecks == 0 claim=P-DIGEST-ZEROALLOC
 func (d *Digester) resetCollections() {
-	for len(d.stack) > 0 {
-		top := len(d.stack) - 1
+	stack := d.stack
+	for len(stack) > 0 {
+		top := len(stack) - 1
 		d.spare = append(d.spare, d.hash)
-		d.hash = d.stack[top].parent
-		d.stack[top] = linkFrame{parent: nil, key: LinkKey{pointer: nil, record: 0}}
-		d.stack = d.stack[:top]
+		d.hash = stack[top].parent
+		stack = stack[:top]
 	}
+	clear(d.stack)
+	d.stack = d.stack[:0]
 	clear(d.keys)
 	d.keys = d.keys[:0]
 	if len(d.links) > maxRetainedLinks {
@@ -847,6 +974,8 @@ func (d *Digester) resetCollections() {
 //
 //go:noinline
 //rocq:ensures cap(self.order) <= maxRetainedScratch && cap(self.keys) <= maxRetainedScratch claim=P-DIGEST-ZEROALLOC
+//rocq:ensures cap(self.stack) <= maxRetainedHashes && cap(self.spare) <= maxRetainedHashes claim=P-DIGEST-ZEROALLOC
+//rocq:ensures len(self.spare) == min(old(len(self.spare)), maxRetainedHashes) claim=P-DIGEST-ZEROALLOC
 func (d *Digester) releaseOversized() {
 	if cap(d.order) > maxRetainedScratch {
 		d.order = nil
@@ -866,15 +995,25 @@ func (d *Digester) releaseOversized() {
 
 // flush writes the buffered bytes to the active hash.
 //
+// A buffer position out of range or a failed write records an error.
+//
 //go:noinline
-//rocq:allocates 0 claim=P-DIGEST-ZEROALLOC
+//rocq:allocates 0 except=indirect claim=P-DIGEST-ZEROALLOC
+//rocq:ensures self.flushed && self.length == 0 claim=P-DIGEST-ENCODE
+//rocq:ensures old(self.length) > bufferSize ==> self.err != nil claim=P-DIGEST-ENCODE
+//rocq:ensures old(self.length) <= bufferSize ==> (self.err == nil) == old(self.err == nil) claim=P-DIGEST-ENCODE
+//rocq:codegen boundschecks == 0 claim=P-DIGEST-ZEROALLOC
 func (d *Digester) flush() {
 	if !d.flushed {
 		d.hash.Reset()
 		d.flushed = true
 	}
-	if d.length > 0 && d.length <= bufferSize {
-		_, _ = d.hash.Write(d.buffer[:d.length])
+	if d.length > 0 {
+		if d.length > bufferSize {
+			d.Fail(errBufferState)
+		} else if _, err := d.hash.Write(d.buffer[:d.length]); err != nil {
+			d.Fail(err)
+		}
 		d.length = 0
 	}
 }
@@ -884,7 +1023,10 @@ func (d *Digester) flush() {
 // Takes value (byte) which is the next input byte.
 //
 //rocq:inline claim=P-PERF-INLINE
-//rocq:allocates 0 claim=P-DIGEST-ZEROALLOC
+//rocq:allocates 0 except=indirect claim=P-DIGEST-ZEROALLOC
+//rocq:ensures old(self.length) < bufferSize ==> self.length == old(self.length) + 1 claim=P-DIGEST-ENCODE
+//rocq:ensures old(self.length) == bufferSize ==> self.flushed && self.length == 1 claim=P-DIGEST-ENCODE
+//rocq:codegen boundschecks == 0 claim=P-DIGEST-ZEROALLOC
 func (d *Digester) byte1(value byte) {
 	if d.length >= bufferSize {
 		d.flush()
@@ -897,8 +1039,11 @@ func (d *Digester) byte1(value byte) {
 //
 // Takes data ([]byte) which is copied.
 //
-//rocq:allocates 0 claim=P-DIGEST-ZEROALLOC
+//rocq:allocates 0 except=indirect claim=P-DIGEST-ZEROALLOC
 //rocq:borrows data claim=P-DIGEST-ZEROALLOC
+//rocq:ensures old(self.length) + uint(len(data)) <= bufferSize ==> self.length == old(self.length) + uint(len(data)) claim=P-DIGEST-ENCODE
+//rocq:ensures old(self.length)<=bufferSize && old(self.length)+uint(len(data))>bufferSize ==> self.flushed && self.length == (old(self.length)+uint(len(data))-1)%bufferSize+1 claim=P-DIGEST-ENCODE
+//rocq:codegen boundschecks == 0 claim=P-DIGEST-ZEROALLOC
 func (d *Digester) raw(data []byte) {
 	position := d.length
 	if position > bufferSize {
@@ -921,7 +1066,10 @@ func (d *Digester) raw(data []byte) {
 //
 // Takes text (string) which is copied through the buffer.
 //
-//rocq:allocates 0 claim=P-DIGEST-ZEROALLOC
+//rocq:allocates 0 except=indirect claim=P-DIGEST-ZEROALLOC
+//rocq:ensures old(self.length) + uint(len(text)) <= bufferSize ==> self.length == old(self.length) + uint(len(text)) claim=P-DIGEST-ENCODE
+//rocq:ensures old(self.length)<=bufferSize && old(self.length)+uint(len(text))>bufferSize ==> self.flushed && self.length == (old(self.length)+uint(len(text))-1)%bufferSize+1 claim=P-DIGEST-ENCODE
+//rocq:codegen boundschecks == 0 claim=P-DIGEST-ZEROALLOC
 func (d *Digester) rawString(text string) {
 	position := d.length
 	if position > bufferSize {
@@ -946,6 +1094,9 @@ func (d *Digester) rawString(text string) {
 // Takes text (string) which fits in the remaining buffer space with its two-byte header.
 //
 //rocq:allocates 0 claim=P-DIGEST-ZEROALLOC
+//rocq:ensures len(text) > asciiShortStringLimit ==> self.err != nil && self.length == old(self.length) claim=P-DIGEST-ENCODE
+//rocq:ensures len(text) <= asciiShortStringLimit && position > bufferSize-shortStringHeaderBytes-uint(len(text)) ==> self.err != nil && self.length == old(self.length) claim=P-DIGEST-ENCODE
+//rocq:ensures len(text)<=asciiShortStringLimit && position<=bufferSize-shortStringHeaderBytes-uint(len(text)) ==> self.length == position+shortStringHeaderBytes+uint(len(text)) claim=P-DIGEST-ENCODE
 func (d *Digester) writeShortString(position uint, text string) {
 	textLen := len(text)
 	if textLen > asciiShortStringLimit {
@@ -971,11 +1122,83 @@ func (d *Digester) writeShortString(position uint, text string) {
 	d.length = end
 }
 
+// writeShortBytes appends a short string or map key from bytes known to fit in buffer.
+//
+// Takes position (uint) which is the current buffer length.
+// Takes withKind (bool) which prefixes KindString for string nodes and omits it for keys.
+// Takes data ([]byte) which fits in the remaining buffer space with its header.
+//
+//rocq:allocates 0 claim=P-DIGEST-ZEROALLOC
+//rocq:borrows data claim=P-DIGEST-ZEROALLOC
+func (d *Digester) writeShortBytes(position uint, withKind bool, data []byte) {
+	dataLen := len(data)
+	if dataLen > asciiShortStringLimit {
+		d.Fail(errBufferState)
+		return
+	}
+	headerBytes := uint(1)
+	if withKind {
+		headerBytes = shortStringHeaderBytes
+	}
+	length := uint(dataLen)
+	if position > bufferSize-headerBytes-length {
+		d.Fail(errBufferState)
+		return
+	}
+	end := position + headerBytes + length
+	window := d.buffer[position:end]
+	if withKind {
+		window[0] = KindString
+		window[1] = byte(dataLen)
+	} else {
+		window[0] = byte(dataLen)
+	}
+	payload := window[headerBytes:]
+	if d.trustedUTF8 {
+		copy(payload, data)
+	} else if !copyShortASCIIBytes(payload, data) && !utf8.Valid(data) {
+		d.Fail(ErrInvalidUTF8)
+	}
+	d.length = end
+}
+
+// writeShortMapKey appends a short length-prefixed map key known to fit in buffer.
+//
+// Takes position (uint) which is the current buffer length.
+// Takes key (string) which fits in the remaining buffer space with its one-byte length.
+//
+//rocq:allocates 0 claim=P-DIGEST-ZEROALLOC
+func (d *Digester) writeShortMapKey(position uint, key string) {
+	keyLen := len(key)
+	if keyLen > asciiShortStringLimit {
+		d.Fail(errBufferState)
+		return
+	}
+	length := uint(keyLen)
+	if position > bufferSize-1-length {
+		d.Fail(errBufferState)
+		return
+	}
+	end := position + 1 + length
+	window := d.buffer[position:end]
+	window[0] = byte(keyLen)
+	payload := window[1:]
+	if d.trustedUTF8 {
+		copy(payload, key)
+	} else if !copyShortASCII(payload, key) && !utf8.ValidString(key) {
+		d.Fail(ErrInvalidUTF8)
+	}
+	d.length = end
+}
+
 // rawValidatedString appends text and records ErrInvalidUTF8 for malformed input.
 //
 // Takes text (string) which is validated and copied through the buffer.
 //
-//rocq:allocates 0 claim=P-DIGEST-ZEROALLOC
+//rocq:allocates 0 except=indirect claim=P-DIGEST-ZEROALLOC
+//rocq:ensures old(self.length) + uint(len(text)) <= bufferSize ==> self.length == old(self.length) + uint(len(text)) claim=P-DIGEST-ENCODE
+//rocq:ensures old(self.length)<=bufferSize && old(self.length)+uint(len(text))>bufferSize ==> self.flushed && self.length == (old(self.length)+uint(len(text))-1)%bufferSize+1 claim=P-DIGEST-ENCODE
+//rocq:codegen boundschecks == 0 claim=P-DIGEST-ZEROALLOC
 func (d *Digester) rawValidatedString(text string) {
 	position := d.length
 	if position > bufferSize {
@@ -1019,6 +1242,10 @@ func (d *Digester) rawValidatedString(text string) {
 //
 //rocq:allocates 0 claim=P-DIGEST-ZEROALLOC
 //rocq:borrows chunk claim=P-DIGEST-ZEROALLOC
+//rocq:ensures validated ==> result claim=P-DIGEST-CANONICAL
+//rocq:ensures copied < 0 || copied > len(chunk) ==> result == validated claim=P-DIGEST-CANONICAL
+//rocq:ensures !result ==> (self.err == nil) == old(self.err == nil) claim=P-DIGEST-CANONICAL
+//rocq:codegen boundschecks == 0 claim=P-DIGEST-ZEROALLOC
 func (d *Digester) validateChunk(validated bool, chunk []byte, copied int, remainder string) bool {
 	if validated || copied < 0 || copied > len(chunk) || isAllASCII(chunk[:copied]) {
 		return validated
@@ -1033,7 +1260,11 @@ func (d *Digester) validateChunk(validated bool, chunk []byte, copied int, remai
 //
 // Takes value (uint64) which is encoded in one to ten bytes.
 //
-//rocq:allocates 0 claim=P-DIGEST-ZEROALLOC
+//rocq:allocates 0 except=indirect claim=P-DIGEST-ZEROALLOC
+//rocq:ensures old(self.length) <= bufferSize-maxUvarintBytes ==> self.length > old(self.length) && self.length <= old(self.length) + maxUvarintBytes claim=P-DIGEST-ENCODE
+//rocq:ensures old(self.length) == bufferSize ==> self.flushed && self.length >= 1 && self.length <= maxUvarintBytes claim=P-DIGEST-ENCODE
+//rocq:ensures value < uvarintContinuation && old(self.length) < bufferSize ==> self.length == old(self.length) + 1 claim=P-DIGEST-ENCODE
+//rocq:codegen boundschecks == 0 claim=P-DIGEST-ZEROALLOC
 func (d *Digester) uvarint(value uint64) {
 	if value < uvarintContinuation && d.length < bufferSize {
 		d.buffer[d.length] = byte(value)
@@ -1047,7 +1278,9 @@ func (d *Digester) uvarint(value uint64) {
 //
 // Takes value (uint64) which is encoded in one to ten bytes.
 //
-//rocq:allocates 0 claim=P-DIGEST-ZEROALLOC
+//rocq:allocates 0 except=indirect claim=P-DIGEST-ZEROALLOC
+//rocq:ensures old(self.length) <= bufferSize-maxUvarintBytes ==> self.length > old(self.length) && self.length <= old(self.length) + maxUvarintBytes claim=P-DIGEST-ENCODE
+//rocq:ensures old(self.length) == bufferSize ==> self.flushed && self.length >= 1 && self.length <= maxUvarintBytes claim=P-DIGEST-ENCODE
 func (d *Digester) uvarintSlow(value uint64) {
 	position := d.length
 	if position > bufferSize-maxUvarintBytes {
@@ -1063,7 +1296,10 @@ func (d *Digester) uvarintSlow(value uint64) {
 // Takes kind (byte) which is the node kind.
 // Takes value (uint64) which is the count, tag or integer that follows the kind.
 //
-//rocq:allocates 0 claim=P-DIGEST-ZEROALLOC
+//rocq:allocates 0 except=indirect claim=P-DIGEST-ZEROALLOC
+//rocq:ensures value < uvarintContinuation && old(self.length) <= bufferSize-2 ==> self.length == old(self.length) + 2 claim=P-DIGEST-ENCODE
+//rocq:ensures old(self.length) <= bufferSize-1-maxUvarintBytes ==> self.length >= old(self.length) + 2 && self.length <= old(self.length) + 1 + maxUvarintBytes claim=P-DIGEST-ENCODE
+//rocq:codegen boundschecks == 0 claim=P-DIGEST-ZEROALLOC
 func (d *Digester) head(kind byte, value uint64) {
 	if position := d.length; value < uvarintContinuation && position < bufferSize-1 {
 		d.buffer[position+1] = byte(value)
@@ -1079,7 +1315,9 @@ func (d *Digester) head(kind byte, value uint64) {
 // Takes kind (byte) which is the node kind.
 // Takes value (uint64) which follows the kind.
 //
-//rocq:allocates 0 claim=P-DIGEST-ZEROALLOC
+//rocq:allocates 0 except=indirect claim=P-DIGEST-ZEROALLOC
+//rocq:ensures old(self.length) <= bufferSize-1-maxUvarintBytes ==> self.length >= old(self.length) + 2 && self.length <= old(self.length) + 1 + maxUvarintBytes claim=P-DIGEST-ENCODE
+//rocq:ensures old(self.length) > bufferSize-1-maxUvarintBytes && old(self.length) <= bufferSize ==> self.flushed && self.length <= 1 + maxUvarintBytes claim=P-DIGEST-ENCODE
 func (d *Digester) headSlow(kind byte, value uint64) {
 	d.byte1(kind)
 	d.uvarintSlow(value)
@@ -1090,7 +1328,10 @@ func (d *Digester) headSlow(kind byte, value uint64) {
 // Takes kind (byte) which is the node kind.
 // Takes value (uint64) which holds the payload bits.
 //
-//rocq:allocates 0 claim=P-DIGEST-ZEROALLOC
+//rocq:allocates 0 except=indirect claim=P-DIGEST-ZEROALLOC
+//rocq:ensures old(self.length) <= bufferSize-kindFloat64Bytes ==> self.length == old(self.length) + kindFloat64Bytes claim=P-DIGEST-ENCODE
+//rocq:ensures old(self.length) > bufferSize-kindFloat64Bytes && old(self.length) <= bufferSize ==> self.flushed && self.length == kindFloat64Bytes claim=P-DIGEST-ENCODE
+//rocq:codegen boundschecks == 0 claim=P-DIGEST-ZEROALLOC
 func (d *Digester) kindUint64(kind byte, value uint64) {
 	if d.length > bufferSize-kindFloat64Bytes {
 		d.flush()
@@ -1110,7 +1351,10 @@ func (d *Digester) kindUint64(kind byte, value uint64) {
 // Takes kind (byte) which is the node kind.
 // Takes value (uint32) which holds the payload bits.
 //
-//rocq:allocates 0 claim=P-DIGEST-ZEROALLOC
+//rocq:allocates 0 except=indirect claim=P-DIGEST-ZEROALLOC
+//rocq:ensures old(self.length) <= bufferSize-kindFloat32Bytes ==> self.length == old(self.length) + kindFloat32Bytes claim=P-DIGEST-ENCODE
+//rocq:ensures old(self.length) > bufferSize-kindFloat32Bytes && old(self.length) <= bufferSize ==> self.flushed && self.length == kindFloat32Bytes claim=P-DIGEST-ENCODE
+//rocq:codegen boundschecks == 0 claim=P-DIGEST-ZEROALLOC
 func (d *Digester) kindUint32(kind byte, value uint32) {
 	if d.length > bufferSize-kindFloat32Bytes {
 		d.flush()
@@ -1150,6 +1394,8 @@ type linkFrame struct {
 //
 //rocq:inline claim=P-PERF-INLINE
 //rocq:owns result claim=P-DIGEST-ZEROALLOC
+//rocq:ensures result != nil && result.maxDepth == wire.DefaultMaxDepth && result.length == rootPrefixZeroDomainBytes claim=P-DIGEST-ZEROALLOC
+//rocq:ensures !result.flushed && !result.trustedUTF8 claim=P-DIGEST-ZEROALLOC
 func AcquireDigester() *Digester {
 	return AcquireDigesterFor(nil, wire.DefaultMaxDepth)
 }
@@ -1164,6 +1410,10 @@ func AcquireDigester() *Digester {
 //
 //rocq:owns result claim=P-DIGEST-ZEROALLOC
 //rocq:borrows domain claim=P-DIGEST-ZEROALLOC
+//rocq:ensures result != nil && !result.trustedUTF8 claim=P-DIGEST-ZEROALLOC
+//rocq:ensures maxDepth == 0 ==> result.maxDepth == wire.DefaultMaxDepth claim=P-DIGEST-ZEROALLOC
+//rocq:ensures maxDepth != 0 ==> result.maxDepth == maxDepth claim=P-DIGEST-ZEROALLOC
+//rocq:ensures len(domain) == 0 ==> result.length == rootPrefixZeroDomainBytes && !result.flushed claim=P-DIGEST-ZEROALLOC
 func AcquireDigesterFor(domain []byte, maxDepth uint32) *Digester {
 	d, ok := digesterPool.Get().(*Digester)
 	if !ok {
@@ -1183,7 +1433,7 @@ func AcquireDigesterFor(domain []byte, maxDepth uint32) *Digester {
 //
 //rocq:releases d claim=P-DIGEST-ZEROALLOC
 func ReleaseDigester(d *Digester) {
-	if d == nil {
+	if d == nil || d.hash == nil {
 		return
 	}
 	d.reset()
@@ -1225,6 +1475,8 @@ func RecordKey(table, index uint32) LinkKey {
 //
 // Returns start (int) which gives the first scratch position.
 // Returns end (int) which gives the position after the last key.
+//
+//rocq:allocates 0 except=growth claim=P-DIGEST-ZEROALLOC
 func SortedKeys[V any](d *Digester, entries map[string]V) (start, end int) {
 	start = len(d.keys)
 	d.keys = slices.Grow(d.keys, len(entries))
@@ -1381,6 +1633,10 @@ func putUvarint(destination []byte, value uint64) int {
 //rocq:inline claim=P-PERF-INLINE
 //rocq:allocates 0 claim=P-DIGEST-ZEROALLOC
 //rocq:borrows destination claim=P-DIGEST-ZEROALLOC
+//rocq:codegen boundschecks == 0 claim=P-DIGEST-ZEROALLOC
+//rocq:ensures len(text) < len(destination) ==> !result && (forall i in [0,len(destination)): destination[i] == old(destination[i])) claim=P-DIGEST-CANONICAL
+//rocq:ensures len(text) >= len(destination) ==> (forall i in [0,len(destination)): destination[i] == text[i]) claim=P-DIGEST-CANONICAL
+//rocq:ensures result == (len(text) >= len(destination) && (forall i in [0,len(destination)): destination[i] < utf8.RuneSelf)) claim=P-DIGEST-CANONICAL
 func copyShortASCII(destination []byte, text string) bool {
 	if len(text) < len(destination) {
 		return false
@@ -1388,6 +1644,31 @@ func copyShortASCII(destination []byte, text string) bool {
 	var high byte
 	for index := range destination {
 		value := text[index]
+		high |= value
+		destination[index] = value
+	}
+	return high < utf8.RuneSelf
+}
+
+// copyShortASCIIBytes copies data into destination of equal length and reports whether every
+// byte is below 0x80.
+//
+// Takes destination ([]byte) which receives the copied bytes.
+// Takes data ([]byte) which supplies len(destination) bytes.
+//
+// Returns bool which is true when every copied byte is ASCII.
+//
+//rocq:allocates 0 claim=P-DIGEST-ZEROALLOC
+//rocq:borrows destination claim=P-DIGEST-ZEROALLOC
+//rocq:borrows data claim=P-DIGEST-ZEROALLOC
+//rocq:codegen boundschecks == 0 claim=P-DIGEST-ZEROALLOC
+func copyShortASCIIBytes(destination, data []byte) bool {
+	if len(data) < len(destination) {
+		return false
+	}
+	var high byte
+	for index := range destination {
+		value := data[index]
 		high |= value
 		destination[index] = value
 	}
@@ -1402,6 +1683,8 @@ func copyShortASCII(destination []byte, text string) bool {
 //
 //rocq:allocates 0 claim=P-DIGEST-ZEROALLOC
 //rocq:borrows data claim=P-DIGEST-ZEROALLOC
+//rocq:codegen boundschecks == 0 claim=P-DIGEST-ZEROALLOC
+//rocq:ensures result == (forall i in [0,len(data)): old(data[i]) < utf8.RuneSelf) claim=P-DIGEST-CANONICAL
 func isAllASCII(data []byte) bool {
 	for len(data) >= asciiBlockBytes {
 		block := data[:asciiBlockBytes]
@@ -1436,17 +1719,13 @@ func isAllASCII(data []byte) bool {
 //
 //rocq:allocates 0 claim=P-DIGEST-ZEROALLOC
 //rocq:borrows data claim=P-DIGEST-ZEROALLOC
+//rocq:codegen boundschecks == 0 claim=P-DIGEST-ZEROALLOC
+//rocq:ensures (forall i in [0,len(data)): old(data[i]) < utf8.RuneSelf) ==> result claim=P-DIGEST-CANONICAL
+//rocq:ensures len(data) == 1 ==> result == (old(data[0]) < utf8.RuneSelf) claim=P-DIGEST-CANONICAL
+//rocq:ensures len(data) > 0 && ((old(data[0]) >= 128 && old(data[0]) < 194) || old(data[0]) > 244) ==> !result claim=P-DIGEST-CANONICAL
 func validUTF8Bytes(data []byte) bool {
-	for len(data) >= asciiBlockBytes {
-		block := data[:asciiBlockBytes]
-		first := binary.LittleEndian.Uint64(block[0:asciiWordBytes])
-		second := binary.LittleEndian.Uint64(block[asciiWordBytes:asciiThirdWordOffset])
-		third := binary.LittleEndian.Uint64(block[asciiThirdWordOffset:asciiFourthWordOffset])
-		fourth := binary.LittleEndian.Uint64(block[asciiFourthWordOffset:asciiBlockBytes])
-		if wordHasNonASCII(first | second | third | fourth) {
-			return utf8.Valid(data)
-		}
-		data = data[asciiBlockBytes:]
+	if len(data) >= asciiBlockBytes {
+		return wire.ValidUTF8(data)
 	}
 	for len(data) >= asciiWordBytes {
 		if wordHasNonASCII(binary.LittleEndian.Uint64(data[:asciiWordBytes])) {

@@ -382,7 +382,9 @@ type treeWalkState struct {
 //
 //rocq:borrows buffer claim=P-CODEGEN-GRAPH
 //rocq:borrows sections claim=P-CODEGEN-GRAPH
+//rocq:ensures len(sections) == 0 ==> result != nil claim=P-CODEGEN-GRAPH
 //rocq:ensures spec == nil || len(spec.Vertices) == 0 || limits == nil ==> result != nil claim=P-CODEGEN-GRAPH
+//rocq:generator params=buffer,limits,sections,spec generateDAGDispatch
 func VerifyDAG(
 	buffer []byte,
 	limits *VerifyLimits,
@@ -402,6 +404,9 @@ func VerifyDAG(
 	}
 	var totalNodes uint64
 	for index, vertex := range spec.Vertices {
+		if int(vertex.Slot) >= len(sections) {
+			return FailVerify(diagnostic, PhaseRecords, spec.AnchorSectionID, 0, 0, "invalid DAG vertex slot", ErrBoundsViolation)
+		}
 		base[index] = uint32(totalNodes)
 		totalNodes += uint64(sections[vertex.Slot].Count)
 	}
@@ -411,6 +416,9 @@ func VerifyDAG(
 	if totalNodes > uint64(limits.MaxDAGNodes) || totalNodes >= uint64(dagFinishedBit) {
 		anchorOffset := uint64(sections[spec.Vertices[0].Slot].Offset)
 		return FailVerify(diagnostic, PhaseRecords, spec.AnchorSectionID, anchorOffset, 0, "DAG node count exceeds MaxDAGNodes", ErrLimitExceeded)
+	}
+	if !validGraphLayout(spec, sections, len(buffer)) {
+		return FailVerify(diagnostic, PhaseRecords, spec.AnchorSectionID, 0, 0, "invalid DAG section or edge layout", ErrBoundsViolation)
 	}
 	run := dagRunParams{
 		spec:       spec,
@@ -458,6 +466,9 @@ func VerifyTree(
 ) error {
 	if spec == nil || limits == nil || int(spec.AnchorSlot) >= len(sections) {
 		return FailVerify(diagnostic, PhaseRecords, 0, 0, 0, "invalid tree verification arguments", ErrInvalidValue)
+	}
+	if !validTreeLayout(spec, sections, len(buffer)) {
+		return FailVerify(diagnostic, PhaseRecords, spec.AnchorSectionID, 0, 0, "invalid tree section or edge layout", ErrBoundsViolation)
 	}
 	var cursorStack [dagInlineVertexCap]uint64
 	var cursors []uint64
@@ -584,6 +595,9 @@ func pushDAGWalk(state *dagState, walkOverflow *[]uint32, vertex uint32) error {
 // Takes run (*dagRunParams) which holds the graph parameters.
 //
 // Returns error which reports the first graph violation.
+//
+//rocq:requires run != nil && run.spec != nil claim=P-CODEGEN-GRAPH
+//rocq:requires run.nodeCount > 0 && run.nodeCount <= dagSmallNodesMax claim=P-CODEGEN-GRAPH
 func verifyDAGSmall(run *dagRunParams) error {
 	var depthStack [dagSmallNodesMax]uint16
 	var pathsStack [dagSmallNodesMax]uint64
@@ -600,6 +614,8 @@ func verifyDAGSmall(run *dagRunParams) error {
 // Returns error which reports the first graph violation.
 //
 //go:noinline
+//rocq:requires run != nil && run.spec != nil claim=P-CODEGEN-GRAPH
+//rocq:requires run.nodeCount > dagSmallNodesMax && run.nodeCount <= StackDAGNodesMax claim=P-CODEGEN-GRAPH
 func verifyDAGMedium(run *dagRunParams) error {
 	var depthStack [StackDAGNodesMax]uint16
 	var pathsStack [StackDAGNodesMax]uint64
@@ -860,6 +876,9 @@ func runDAGTopologicalSort(run *dagRunParams, state *dagState) error {
 //rocq:borrows run claim=P-CODEGEN-GRAPH
 //rocq:borrows state claim=P-CODEGEN-GRAPH
 func accumulateDAGNode(run *dagRunParams, state *dagState, node uint32) error {
+	if run.maxPaths == 0 {
+		return FailVerify(run.diagnostic, PhaseRecords, run.spec.AnchorSectionID, 0, node, "DAG path amplification exceeds limit", ErrCycleOrDAGBomb)
+	}
 	state.CurrentNode = node
 	state.MaxChildDepth = 0
 	state.SumPaths = 1
@@ -1127,7 +1146,7 @@ func visitDAGNodeEdges(
 	if depth > len(run.spec.Intermediates) {
 		return ErrCycleOrDAGBomb
 	}
-	edges := run.spec.Edges[node.EdgeStart : node.EdgeStart+node.EdgeCount]
+	edges := run.spec.Edges[node.EdgeStart:graphWindowEnd(node.EdgeStart, node.EdgeCount)]
 	for index := range edges {
 		edge := &edges[index]
 		if edge.MinStride > 0 && recordStride < edge.MinStride {
@@ -1316,7 +1335,7 @@ func visitDAGUnionAt(
 	depth int,
 ) error {
 	tag := run.buffer[slotOffset]
-	arms := run.spec.UnionArms[armStart : armStart+armCount]
+	arms := run.spec.UnionArms[armStart:graphWindowEnd(armStart, armCount)]
 	for index := range arms {
 		if arms[index].Tag == tag {
 			return visitDAGRefAt(run, slotOffset+dagUnionPayloadOffset, arms[index].TargetVertex, arms[index].TargetNode, state, walkOverflow, depth)
@@ -1383,25 +1402,6 @@ func verifyTreeExternalRoots(walk *treeWalkState, externalCount uint64) error {
 	return nil
 }
 
-// verifyTreeOwnedCompleteness rejects unclaimed intermediate records in strict mode.
-//
-// Takes walk (*treeWalkState) which holds the tree context and intermediate cursors.
-//
-// Returns error which is ErrNonCanonical when any intermediate table has orphan records.
-//
-//rocq:allocates 0 claim=P-PERF-ZEROALLOC
-//rocq:no-narrowing claim=P-CODEGEN-TREE-EDGES
-//rocq:borrows walk claim=P-CODEGEN-TREE-EDGES
-//rocq:requires walk != nil claim=P-CODEGEN-TREE-EDGES
-//rocq:ensures !walk.strict ==> result == nil claim=P-CODEGEN-TREE-EDGES
-func verifyTreeOwnedCompleteness(walk *treeWalkState) error {
-	if badIndex, ok := checkTreeOwnedCompleteness(walk.strict, walk.spec.Intermediates, walk.sections, walk.cursors); !ok {
-		meta := walk.sections[walk.spec.Intermediates[badIndex].Slot]
-		return FailVerify(walk.diagnostic, PhaseRecords, walk.spec.IntermediateSectionIDs[badIndex], uint64(meta.Offset), 0, "orphan records in owned table", ErrNonCanonical)
-	}
-	return nil
-}
-
 // verifyTreeNodes runs the breadth-first traversal over all anchor nodes in the tree.
 //
 // Takes walk (*treeWalkState) which holds the tree context and cursors.
@@ -1413,6 +1413,9 @@ func verifyTreeOwnedCompleteness(walk *treeWalkState) error {
 //rocq:allocates 0 claim=P-PERF-ZEROALLOC
 //rocq:borrows walk claim=P-CODEGEN-TREE-EDGES
 func verifyTreeNodes(walk *treeWalkState, externalCount uint64, maxDepth uint32) error {
+	if maxDepth == 0 && walk.anchorMeta.Count > 0 {
+		return FailVerify(walk.diagnostic, PhaseRecords, walk.spec.AnchorSectionID, uint64(walk.anchorMeta.Offset), 0, "tree depth exceeds MaxDepth", ErrLimitExceeded)
+	}
 	levelEnd := externalCount
 	depth := uint32(1)
 	anchorNode := DAGNodeSpec{
@@ -1453,6 +1456,8 @@ func verifyTreeNodes(walk *treeWalkState, externalCount uint64, maxDepth uint32)
 //rocq:borrows walk claim=P-CODEGEN-TREE-EDGES
 //rocq:requires walk != nil && walk.spec != nil claim=P-CODEGEN-TREE-EDGES
 //rocq:nopanic claim=P-CODEGEN-TREE-EDGES
+//rocq:requires depth <= maxDepth claim=P-CODEGEN-TREE-EDGES
+//rocq:ensures result.1 == nil ==> depth <= result.0 && result.0 <= maxDepth claim=P-CODEGEN-TREE-EDGES
 //rocq:ensures !walk.strict && walk.internalCursor <= nodeIndex ==> result.0 == depth && result.1 == nil claim=P-CODEGEN-TREE-EDGES
 func advanceTreeDepth(walk *treeWalkState, nodeIndex uint64, depth, maxDepth uint32) (uint32, error) {
 	nextDepth, err := advanceTreeDepthStep(walk.strict, walk.internalCursor, nodeIndex, depth, maxDepth)
@@ -1494,7 +1499,7 @@ func walkTreeNodeEdges(walk *treeWalkState, node DAGNodeSpec, recordOffset uint6
 	if depth > len(walk.spec.Intermediates) {
 		return ErrCycleOrDAGBomb
 	}
-	edges := walk.spec.Edges[node.EdgeStart : node.EdgeStart+node.EdgeCount]
+	edges := walk.spec.Edges[node.EdgeStart:graphWindowEnd(node.EdgeStart, node.EdgeCount)]
 	for index := range edges {
 		edge := &edges[index]
 		if edge.MinStride > 0 && recordStride < edge.MinStride {
@@ -1662,7 +1667,7 @@ func walkTreeAnchorSlice(walk *treeWalkState, fieldOffset uint64, start, count u
 //rocq:borrows walk claim=P-CODEGEN-TREE-EDGES
 func walkTreeUnionAt(walk *treeWalkState, slotOffset uint64, armStart, armCount uint16, depth int) error {
 	tag := walk.buffer[slotOffset]
-	arms := walk.spec.UnionArms[armStart : armStart+armCount]
+	arms := walk.spec.UnionArms[armStart:graphWindowEnd(armStart, armCount)]
 	for index := range arms {
 		if arms[index].Tag == tag {
 			return walkTreeRefAt(walk, slotOffset+dagUnionPayloadOffset, arms[index].TargetVertex, arms[index].TargetNode, depth)
@@ -1732,7 +1737,7 @@ func claimTreeIntermediate(walk *treeWalkState, intermediate int, start, end, fi
 //rocq:borrows walk claim=P-CODEGEN-TREE-EDGES
 func verifyTreeAnchorSliceSorted(walk *treeWalkState, start, count uint32, fieldOffset uint64) error {
 	keyOffset := walk.spec.AnchorSortKeyOffset
-	if walk.spec.AnchorSortKeySince > 0 && count > 1 && walk.anchorMeta.Stride < keyOffset+walk.spec.AnchorSortKeySize {
+	if walk.spec.AnchorSortKeySince > 0 && count > 1 && uint64(walk.anchorMeta.Stride) < uint64(keyOffset)+uint64(walk.spec.AnchorSortKeySize) {
 		return FailVerify(walk.diagnostic, PhaseRecords, walk.spec.AnchorSectionID, fieldOffset, treeNodeIndex32(walk.nodeIndex), "missing sort keys compare equal", ErrUnsorted)
 	}
 	for position := uint32(1); position < count; position++ {

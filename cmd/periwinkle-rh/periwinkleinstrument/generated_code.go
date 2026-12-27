@@ -230,6 +230,11 @@ func (c *StagedCorpus) populateAllFixtures(
 		return nil, err
 	}
 	inputs = append(inputs, digestInputs...)
+	cyclicInputs, err := c.populateFixtureDirectory(ctx, layout.CyclicRootDir, "internal/codegen/testdata/cyclicroot/", destination, emitRocqDirectives, false)
+	if err != nil {
+		return nil, err
+	}
+	inputs = append(inputs, cyclicInputs...)
 	lineage, err := stageLineageFixture(ctx, destination, emitRocqDirectives)
 	if err != nil {
 		return nil, err

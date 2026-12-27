@@ -76,6 +76,9 @@ func (w *BlobWriter) Reset(slab []byte, count uint64) {
 //
 //rocq:allocates 0 claim=P-PERF-SLABWRITER
 //rocq:requires self != nil claim=P-PERF-SLABWRITER
+//rocq:ensures self.count == 0 && self.currentOffset == 0 claim=P-PERF-SLABWRITER
+//rocq:ensures self.err != nil ==> len(self.offsets) == 0 && len(self.data) == 0 claim=P-PERF-SLABWRITER
+//rocq:ensures self.err == nil ==> len(self.offsets) + len(self.data) < len(slab) claim=P-PERF-SLABWRITER
 func (w *BlobWriter) ResetWithFlags(slab []byte, count uint64, flags uint8) {
 	w.currentOffset = 0
 	w.count = 0
@@ -117,7 +120,12 @@ func (w *BlobWriter) ResetWithFlags(slab []byte, count uint64, flags uint8) {
 //rocq:allocates 0 claim=P-PERF-SLABWRITER
 //rocq:requires self != nil claim=P-PERF-SLABWRITER
 //rocq:ensures len(blob) == 0 ==> result == 0 claim=P-PERF-SLABWRITER
-//rocq:ensures len(blob) > len(self.data) ==> result == 0 && self.err != nil claim=P-PERF-SLABWRITER
+//rocq:ensures len(blob) > old(len(self.data)) ==> result == 0 && self.err != nil claim=P-PERF-SLABWRITER
+//rocq:ensures len(self.data) <= old(len(self.data)) && len(self.offsets) <= old(len(self.offsets)) claim=P-PERF-SLABWRITER
+//rocq:ensures result != 0 ==> result == self.count && len(self.data) + len(blob) == old(len(self.data)) claim=P-PERF-SLABWRITER
+//rocq:ensures result != 0 ==> uint64(self.currentOffset) == uint64(old(self.currentOffset)) + uint64(len(blob)) claim=P-PERF-SLABWRITER
+//rocq:ensures result == 0 ==> self.count == old(self.count) && self.currentOffset == old(self.currentOffset) claim=P-PERF-SLABWRITER
+//rocq:ensures result == 0 ==> len(self.data) == old(len(self.data)) && len(self.offsets) == old(len(self.offsets)) claim=P-PERF-SLABWRITER
 func (w *BlobWriter) Append(blob []byte) uint32 {
 	if len(blob) == 0 {
 		return 0
@@ -146,6 +154,7 @@ func (w *BlobWriter) Err() error {
 //rocq:inline claim=P-PERF-SLABWRITER
 //rocq:allocates 0 claim=P-PERF-SLABWRITER
 //rocq:requires self != nil claim=P-PERF-SLABWRITER
+//rocq:ensures (result == nil) == (self.err == nil && len(self.offsets) == 0 && len(self.data) == 0) claim=P-PERF-SLABWRITER
 func (w *BlobWriter) Finish() error {
 	if w.err != nil {
 		return w.err

@@ -66,12 +66,18 @@ Local Definition directory_post
    RSE.wrap_u 64 (Sem.result_int_at 0 result) * 16 + 16 <=
    RSE.wrap_u 64 (RSE.length (Sem.hseq heap args "buffer"))) /\
   (Sem.result_bool_at 1 result = true ->
+   (0 <= RSE.wrap_u 64 (Sem.int args "headerSize") +
+         RSE.wrap_u 64 (Sem.result_int_at 0 result) * 16 + 2 <
+    RSE.length (Sem.hseq heap args "buffer")) /\
    RSE.wrap_u 16
      (RSE.index (Sem.hseq heap args "buffer")
         (RSE.wrap_u 64 (Sem.int args "headerSize") +
          RSE.wrap_u 64 (Sem.result_int_at 0 result) * 16 + 2)) =
    Z.land (Sem.int args "sectionID") 255) /\
   (Sem.result_bool_at 1 result = true ->
+   (0 <= RSE.wrap_u 64 (Sem.int args "headerSize") +
+         RSE.wrap_u 64 (Sem.result_int_at 0 result) * 16 + 2 + 1 <
+    RSE.length (Sem.hseq heap args "buffer")) /\
    RSE.wrap_u 16
      (RSE.index (Sem.hseq heap args "buffer")
         (RSE.wrap_u 64 (Sem.int args "headerSize") +
@@ -788,6 +794,7 @@ Proof.
       rewrite (RSE.wrap_u_id 64 header_size), (RSE.wrap_u_id 64 middle)
         by (unfold RSE.in_unsigned, RSE.modulus;
             cbn [Z.pow Z.pow_pos Pos.iter]; lia).
+      split; [rewrite Hbuffer_length_eq; lia |].
       rewrite Hbuffer_index_eq by lia.
       rewrite <- Hlow_byte_eq, (RSE.wrap_u_id 16 low_byte), <- Hmatched_id, Hlow_mask
         by (unfold RSE.in_unsigned, RSE.modulus;
@@ -797,6 +804,7 @@ Proof.
       rewrite (RSE.wrap_u_id 64 header_size), (RSE.wrap_u_id 64 middle)
         by (unfold RSE.in_unsigned, RSE.modulus;
             cbn [Z.pow Z.pow_pos Pos.iter]; lia).
+      split; [rewrite Hbuffer_length_eq; lia |].
       rewrite Hbuffer_index_eq by lia.
       rewrite <- Hhigh_byte_eq, (RSE.wrap_u_id 16 high_byte), <- Hmatched_id, Hhigh_shift
         by (unfold RSE.in_unsigned, RSE.modulus;

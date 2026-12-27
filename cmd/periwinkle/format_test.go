@@ -16,18 +16,23 @@
 // oppression. We built this to empower people, not to enable those who would
 // strip others of their rights and dignity.
 
+//rocq:generator io.Reader generateCommandInput inputs=all
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"piko.sh/periwinkle"
 )
 
 type interruptedInput struct {
@@ -236,4 +241,165 @@ func TestFormatWriteLeavesOtherFilesUnchanged(t *testing.T) {
 	untouched, err := os.ReadFile(neighbour)
 	require.NoError(t, err)
 	assert.Equal(t, unformatted, string(untouched))
+}
+
+type outputReceipt struct {
+	calls int
+	mode  uint8
+}
+
+func (w *outputReceipt) Write(data []byte) (int, error) {
+	w.calls++
+	switch w.mode % 7 {
+	case 0:
+		return len(data), nil
+	case 1:
+		return len(data) / 2, nil
+	case 2:
+		return -1, nil
+	case 3:
+		return len(data) + 1, nil
+	case 4:
+		return len(data) / 2, io.ErrClosedPipe
+	case 5:
+		return len(data) + 1, io.ErrClosedPipe
+	default:
+		return len(data), io.ErrClosedPipe
+	}
+}
+
+//rocq:generator *checkedWriter generateCheckedWriter inputs=all
+func generateCheckedWriter(mode uint8, failed bool) *checkedWriter {
+	w := &checkedWriter{destination: &outputReceipt{mode: mode}}
+	if mode%2 == 0 {
+		w.cancel = func(error) {}
+	}
+	if failed {
+		w.err = io.ErrClosedPipe
+	}
+	return w
+}
+
+//rocq:ensures result claim=P-CLI-EXIT
+func probeOutputReceipt(data []byte, mode uint8) bool {
+	ctx, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
+	receipt := &outputReceipt{mode: mode}
+	writer := checkedWriter{destination: receipt, cancel: cancel}
+	n, err := writer.Write(data)
+	if n < 0 || n > len(data) {
+		return false
+	}
+	count, again := writer.Write(data)
+	if mode%7 == 0 || mode%7 == 1 && len(data) == 0 {
+		return n == len(data) && count == n && err == nil && again == nil && context.Cause(ctx) == nil && receipt.calls == 2
+	}
+	want := io.ErrShortWrite
+	if mode%7 >= 4 {
+		want = io.ErrClosedPipe
+	}
+	return errors.Is(err, want) && errors.Is(again, want) && count == 0 && errors.Is(context.Cause(ctx), want) && receipt.calls == 1
+}
+
+func TestCLIOutputReceipts(t *testing.T) {
+	t.Parallel()
+	lone := &checkedWriter{destination: &outputReceipt{mode: 2}}
+	count, err := lone.Write([]byte("x"))
+	assert.Zero(t, count, "write without a cancel callback")
+	assert.ErrorIs(t, err, io.ErrShortWrite)
+	assert.ErrorIs(t, lone.err, io.ErrShortWrite)
+	for mode := range uint8(7) {
+		for _, data := range [][]byte{nil, {}, []byte("x"), []byte("hello")} {
+			assert.True(t, probeOutputReceipt(data, mode), "mode=%d data=%q", mode, data)
+		}
+	}
+}
+
+//rocq:generator inputReader generateInputReader inputs=all
+func generateInputReader(mode uint8) inputReader {
+	return func(buffer []byte) (int, error) {
+		switch mode % 7 {
+		case 0:
+			return 0, io.EOF
+		case 1:
+			return len(buffer), io.EOF
+		case 2:
+			return -1, nil
+		case 3:
+			return len(buffer) + 1, io.EOF
+		case 4:
+			return -1, io.ErrUnexpectedEOF
+		case 5:
+			return len(buffer), io.ErrUnexpectedEOF
+		default:
+			return 0, nil
+		}
+	}
+}
+
+//rocq:ensures result claim=P-CLI-EXIT
+func probeInputReceipt(mode uint8, limit uint8) bool {
+	maxBytes := int64(limit) + 1
+	data, err := readBounded(context.Background(), generateInputReader(mode), maxBytes)
+	switch mode % 7 {
+	case 0:
+		return err == nil && len(data) == 0
+	case 1:
+		return data == nil && errors.Is(err, errInputTooLarge)
+	case 2, 3:
+		return data == nil && errors.Is(err, errInvalidReadCount)
+	case 4, 5:
+		return data == nil && errors.Is(err, io.ErrUnexpectedEOF)
+	default:
+		return data == nil && errors.Is(err, io.ErrNoProgress)
+	}
+}
+
+func TestCLIInputReceipts(t *testing.T) {
+	t.Parallel()
+	for mode := range uint8(7) {
+		for _, limit := range []uint8{0, 1, 16, 255} {
+			assert.True(t, probeInputReceipt(mode, limit), "mode=%d limit=%d", mode, limit)
+		}
+	}
+	for _, limit := range []int64{-1, 0, math.MaxInt, math.MaxInt64} {
+		data, err := readBounded(t.Context(), bytes.NewReader(nil), limit)
+		assert.Nil(t, data, "limit=%d", limit)
+		assert.ErrorIs(t, err, errInputTooLarge, "limit=%d", limit)
+	}
+}
+
+func TestCLIExactEntryBudget(t *testing.T) {
+	source := make([]byte, periwinkle.DefaultMaxTotalSchemaBytes+1)
+	source[0] = 0xff
+	for _, remaining := range []int64{0, 1, math.MaxInt64} {
+		size := int64(len(source))
+		options := schemaParseOptionsWithImports("", ".", size, size, &remaining)
+		parsed, err := periwinkle.Parse(source, options...)
+		assert.Nil(t, parsed, "remaining=%d", remaining)
+		assert.ErrorIs(t, err, periwinkle.ErrSchemaEncoding, "remaining=%d", remaining)
+	}
+}
+
+func generateCommandInput(data []byte) io.Reader {
+	return bytes.NewReader(data)
+}
+
+func TestCLIOptionAllocations(t *testing.T) {
+	for _, remaining := range []int64{-1, 0, 1, 1 << 20} {
+		budget := &remaining
+		if remaining < 0 {
+			budget = nil
+		}
+		var options []periwinkle.ParseOption
+		allocations := testing.AllocsPerRun(30, func() {
+			options = schemaParseOptionsWithImports("home", "pkg", 1<<20, 128, budget)
+		})
+		want := schemaInputOptionCount
+		if budget == nil {
+			want--
+		}
+		require.Len(t, options, want, "remaining=%d", remaining)
+		require.LessOrEqual(t, allocations, float64(want+2), "allocations for remaining=%d", remaining)
+	}
 }

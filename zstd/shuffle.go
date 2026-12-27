@@ -19,6 +19,7 @@
 package zstd
 
 import (
+	"encoding/binary"
 	"math"
 	"slices"
 
@@ -79,6 +80,12 @@ const (
 	// modeFrontCodedNibble stores packed 4-bit prefix and suffix lengths followed by suffix
 	// bytes.
 	modeFrontCodedNibble byte = 5
+
+	// smallRestoreBytes is the largest frame restored without an early payload length check.
+	//
+	// A buffer of this size is cheap, and the section decoders can then report the exact
+	// fault of a short payload.
+	smallRestoreBytes = 64 << 10
 )
 
 // shuffle checks the directory and encodes eligible sections into the PWS1 stream.
@@ -124,9 +131,14 @@ func (c *Codec) shuffle(frame []byte) ([]byte, error) {
 // Returns []byte which holds the encoded PWS1 payload in the codec scratch buffer,
 // including a partial payload on failure so the buffer can be reused.
 // Returns error which reports an unreadable descriptor.
+//
+//rocq:no-narrowing claim=P-ZSTD-FRAMING
 func (c *Codec) encodeShuffled(frame []byte, headerSize, directoryEnd int, count uint16) ([]byte, error) {
-	capacity := len(frame) + len(frame)>>pws1OverheadShift
-	output := slices.Grow(c.scratch[:0], capacity)
+	capacity := uint64(len(frame)) + uint64(len(frame))>>pws1OverheadShift
+	if capacity > math.MaxInt {
+		return c.scratch[:0], wire.ErrLimitExceeded
+	}
+	output := slices.Grow(c.scratch[:0], int(capacity))
 	output = append(output, shuffledMagic...)
 	output = append(output, frame[len(shuffledMagic):directoryEnd]...)
 	for index := range int(count) {
@@ -137,7 +149,11 @@ func (c *Codec) encodeShuffled(frame []byte, headerSize, directoryEnd int, count
 		}
 		start := int(section.ByteOffset)
 		input := frame[start : start+int(section.ByteLength)]
-		output = appendEncodedSection(output, input, section)
+		var appendErr error
+		output, appendErr = appendEncodedSection(output, input, section)
+		if appendErr != nil {
+			return output, appendErr
+		}
 	}
 	return output, nil
 }
@@ -158,8 +174,12 @@ func (c *Codec) restore(destination, raw []byte) ([]byte, error) {
 		return nil, err
 	}
 	dirEndU64 := wire.HeaderByteSize(header.Flags) + uint64(header.SectionCount)*wire.SectionDescriptorSize
-	if err := validateShuffledDirectory(raw[headerSize:directoryEnd], header.TotalByteLength, dirEndU64, &c.limits); err != nil {
+	minPayload, err := validateShuffledDirectory(raw[headerSize:directoryEnd], header.TotalByteLength, dirEndU64, &c.limits)
+	if err != nil {
 		return nil, err
+	}
+	if header.TotalByteLength > smallRestoreBytes && uint64(len(raw[directoryEnd:])) < minPayload {
+		return nil, wire.ErrTruncated
 	}
 	if uint64(header.TotalByteLength) > math.MaxInt-uint64(len(destination)) {
 		return nil, wire.ErrLimitExceeded
@@ -236,19 +256,20 @@ func isShuffleEligible(section wire.SectionDescriptor) bool {
 // Takes section (wire.SectionDescriptor) which describes the section layout.
 //
 // Returns []byte which holds output with the encoded section appended.
-func appendEncodedSection(output, input []byte, section wire.SectionDescriptor) []byte {
+// Returns error which reports wire.ErrLimitExceeded if the section overflows int.
+func appendEncodedSection(output, input []byte, section wire.SectionDescriptor) ([]byte, error) {
 	if !isShuffleEligible(section) {
-		return append(output, input...)
+		return append(output, input...), nil
 	}
 	switch section.Kind {
 	case wire.SectionKindRecordTable, wire.SectionKindFixedVector:
 		return appendTransposedSection(output, input, int(section.RecordCount), int(section.RecordStride))
 	case wire.SectionKindStringSlab:
-		return appendStringSlabSection(output, input, int(section.RecordCount), section.Flags&wire.SectionFlagOffsets16 != 0)
+		return appendStringSlabSection(output, input, int(section.RecordCount), section.Flags&wire.SectionFlagOffsets16 != 0), nil
 	case wire.SectionKindBlobSlab:
-		return appendOffsetsDeltaSection(output, input, int(section.RecordCount), section.Flags&wire.SectionFlagOffsets16 != 0)
+		return appendOffsetsDeltaSection(output, input, int(section.RecordCount), section.Flags&wire.SectionFlagOffsets16 != 0), nil
 	default:
-		return append(output, input...)
+		return append(output, input...), nil
 	}
 }
 
@@ -260,11 +281,15 @@ func appendEncodedSection(output, input []byte, section wire.SectionDescriptor) 
 // Takes stride (int) which counts the bytes per row.
 //
 // Returns []byte which holds output with mode tag, delta bitmask and transformed bytes.
+// Returns error which reports wire.ErrLimitExceeded if the section overflows int.
 //
-//rocq:requires rows <= 0 || stride <= 0 || len(input) >= rows * stride claim=P-ZSTD-SIMD
-func appendTransposedSection(output, input []byte, rows, stride int) []byte {
+//rocq:requires stride >= 0 && stride <= maxShuffleStride && (rows <= 0 || stride <= 0 || len(input) >= rows * stride) claim=P-ZSTD-SIMD
+func appendTransposedSection(output, input []byte, rows, stride int) ([]byte, error) {
 	maskBytes := deltaMaskBytes(stride)
 	start := len(output)
+	if maskBytes < 0 || len(input) > math.MaxInt-1-maskBytes || start > math.MaxInt-(1+maskBytes+len(input)) {
+		return output, wire.ErrLimitExceeded
+	}
 	total := 1 + maskBytes + len(input)
 	output = slices.Grow(output, total)[:start+total]
 	output[start] = modeTransposedDelta
@@ -273,7 +298,39 @@ func appendTransposedSection(output, input []byte, rows, stride int) []byte {
 	transposed := output[start+1+maskBytes:]
 	transpose(transposed, input, rows, stride)
 	applyAdaptiveDelta(mask, transposed, rows, stride)
-	return output
+	return output, nil
+}
+
+// checkShuffledHeaderPolicy rejects a header that breaks the frame policy before any
+// buffer is allocated.
+//
+// This is only an early check. wire.OpenDirectory owns these rules and applies them to the
+// restored frame afterwards.
+//
+// Takes header (wire.Header) which holds the parsed header fields.
+// Takes limits (*wire.VerifyLimits) which supplies the checksum, fingerprint and mode
+// rules.
+//
+// Returns error which is wire.ErrSchemaMismatch for a missing fingerprint or
+// wire.ErrNonCanonical for a checksum or strict mode violation.
+func checkShuffledHeaderPolicy(header wire.Header, limits *wire.VerifyLimits) error {
+	if header.Flags&wire.FlagShortHeader != 0 && limits.RequireFingerprint {
+		return wire.ErrSchemaMismatch
+	}
+	hasChecksum := header.Flags&wire.FlagHasChecksum != 0
+	if !hasChecksum && (limits.RequireChecksum || header.PayloadCRC32C != 0) {
+		return wire.ErrNonCanonical
+	}
+	if limits.Mode != wire.VerifyStrictCanonical {
+		return nil
+	}
+	if hasChecksum != limits.RequireChecksum ||
+		limits.SkipUTF8Check ||
+		(header.Flags&wire.FlagShortHeader != 0) != limits.StrictShortHeader ||
+		limits.StrictCompactRoot {
+		return wire.ErrNonCanonical
+	}
+	return nil
 }
 
 // parseShuffledHeader replaces the PWS1 marker with PWK1 in place and checks the header
@@ -298,14 +355,17 @@ func parseShuffledHeader(raw []byte, limits *wire.VerifyLimits) (header wire.Hea
 	if err != nil {
 		return wire.Header{}, 0, 0, err
 	}
-	if uint64(header.TotalByteLength) > limits.MaxBytes {
-		return wire.Header{}, 0, 0, wire.ErrLimitExceeded
-	}
-	if header.SectionCount > limits.MaxSections {
+	if uint64(header.TotalByteLength) > limits.MaxBytes || header.SectionCount > limits.MaxSections {
 		return wire.Header{}, 0, 0, wire.ErrLimitExceeded
 	}
 	if header.SectionCount == 0 {
 		return wire.Header{}, 0, 0, wire.ErrNonCanonical
+	}
+	if header.Flags&wire.FlagCompactRoot != 0 {
+		return wire.Header{}, 0, 0, wire.ErrInvalidDirectory
+	}
+	if err := checkShuffledHeaderPolicy(header, limits); err != nil {
+		return wire.Header{}, 0, 0, err
 	}
 	headerSize = int(min(wire.HeaderByteSize(header.Flags), wire.HeaderSize))
 	dirEnd := uint64(headerSize) + uint64(header.SectionCount)*wire.SectionDescriptorSize
@@ -316,6 +376,26 @@ func parseShuffledHeader(raw []byte, limits *wire.VerifyLimits) (header wire.Hea
 		return wire.Header{}, 0, 0, wire.ErrTruncated
 	}
 	return header, headerSize, int(min(dirEnd, math.MaxInt)), nil
+}
+
+// minShuffledSectionBytes returns the fewest PWS1 payload bytes that can encode section.
+//
+// The caller uses it to reject truncated frames before it allocates the restored frame.
+//
+// Takes section (wire.SectionDescriptor) which describes the checked section layout.
+//
+// Returns uint64 which counts the mode byte and the shortest possible body.
+//
+//rocq:allocates 0 claim=P-ZSTD-FRAMING
+//rocq:nopanic claim=P-ZSTD-FRAMING
+func minShuffledSectionBytes(section wire.SectionDescriptor) uint64 {
+	if !isShuffleEligible(section) {
+		return uint64(section.ByteLength)
+	}
+	if section.Kind == wire.SectionKindStringSlab {
+		return 1 + uint64(section.RecordCount)
+	}
+	return 1 + uint64(section.ByteLength)
 }
 
 // validateShuffledDirectory checks every descriptor before restoration reads section
@@ -329,31 +409,34 @@ func parseShuffledHeader(raw []byte, limits *wire.VerifyLimits) (header wire.Hea
 // Takes directoryEnd (uint64) which marks the first byte after the directory.
 // Takes limits (*wire.VerifyLimits) which supplies per-section caps and mode.
 //
+// Returns uint64 which is the fewest PWS1 payload bytes that can encode all sections.
 // Returns error which reports the first descriptor, bounds or limit violation, or
 // wire.ErrNonCanonical for an invalid final length or no eligible section.
 //
 //rocq:allocates 0 claim=P-ZSTD-FRAMING
-func validateShuffledDirectory(directory []byte, totalLength uint32, directoryEnd uint64, limits *wire.VerifyLimits) error {
+func validateShuffledDirectory(directory []byte, totalLength uint32, directoryEnd uint64, limits *wire.VerifyLimits) (uint64, error) {
 	cursor := directoryEnd
 	var minimumID uint32
 	var totalRecords uint64
+	var minPayload uint64
 	hasEligible := false
 	for offset := 0; offset < len(directory); offset += wire.SectionDescriptorSize {
 		section, err := wire.ParseSectionDescriptor(directory[offset:])
 		if err != nil {
-			return err
+			return 0, err
 		}
 		if err := wire.CheckSectionDescriptor(section, cursor, minimumID, uint64(totalLength), limits, &totalRecords); err != nil {
-			return err
+			return 0, err
 		}
 		hasEligible = hasEligible || isShuffleEligible(section)
+		minPayload += minShuffledSectionBytes(section)
 		minimumID = uint32(section.ID) + 1
 		cursor = uint64(section.ByteOffset) + uint64(section.ByteLength)
 	}
 	if wire.Align8(cursor) != uint64(totalLength) || !hasEligible {
-		return wire.ErrNonCanonical
+		return 0, wire.ErrNonCanonical
 	}
-	return nil
+	return minPayload, nil
 }
 
 // restoreSections decodes every section payload and zeroes alignment padding.
@@ -533,10 +616,103 @@ func applyAdaptiveDelta(mask, transposed []byte, rows, stride int) {
 	}
 }
 
+// firstDifferentByte finds the first byte after position 0 that differs from first.
+//
+// Takes sample ([]byte) which holds the bytes to scan.
+// Takes first (byte) which is the value of the byte at position 0.
+//
+// Returns int which is the position of the byte, or 0 when every byte equals first.
+//
+//rocq:allocates 0 claim=P-ZSTD-FRAMING
+func firstDifferentByte(sample []byte, first byte) int {
+	const (
+		wordBytes     = 8
+		byteBroadcast = uint64(0x0101010101010101)
+	)
+	pattern := uint64(first) * byteBroadcast
+	index := 1
+	for index+wordBytes <= len(sample) {
+		if binary.LittleEndian.Uint64(sample[index:]) != pattern {
+			for sample[index] == first {
+				index++
+			}
+			return index
+		}
+		index += wordBytes
+	}
+	for ; index < len(sample); index++ {
+		if sample[index] != first {
+			return index
+		}
+	}
+	return 0
+}
+
+// accumulateDeltaHistograms counts raw byte values and wrapping byte differences in tail.
+//
+// Takes tail ([]byte) which holds the bytes to count.
+// Takes previous (byte) which is the byte before tail.
+// Takes rawCounts (*[byteAlphabetSize]uint16) which receives the count of each byte value.
+// Takes deltaCounts (*[byteAlphabetSize]uint16) which receives the count of each
+// difference.
+//
+//rocq:allocates 0 claim=P-ZSTD-FRAMING
+func accumulateDeltaHistograms(
+	tail []byte,
+	previous byte,
+	rawCounts, deltaCounts *[byteAlphabetSize]uint16,
+) {
+	const (
+		chunkBytes    = 4
+		chunkLast     = chunkBytes - 1
+		byteBroadcast = 0x01010101
+	)
+	index := 0
+	for index+chunkBytes <= len(tail) {
+		chunk := tail[index : index+chunkBytes]
+		b0 := chunk[0]
+		if binary.LittleEndian.Uint32(chunk) == uint32(b0)*byteBroadcast {
+			rawCounts[b0] += chunkBytes
+			deltaCounts[b0-previous]++
+			deltaCounts[0] += chunkBytes - 1
+			previous = b0
+			index += chunkBytes
+			continue
+		}
+		b1 := chunk[1]
+		b2 := chunk[2]
+		b3 := chunk[chunkLast]
+		rawCounts[b0]++
+		rawCounts[b1]++
+		rawCounts[b2]++
+		rawCounts[b3]++
+		d0 := b0 - previous
+		d1 := b1 - b0
+		d2 := b2 - b1
+		d3 := b3 - b2
+		if d0 == d1 && d1 == d2 && d2 == d3 {
+			deltaCounts[d0] += chunkBytes
+		} else {
+			deltaCounts[d0]++
+			deltaCounts[d1]++
+			deltaCounts[d2]++
+			deltaCounts[d3]++
+		}
+		previous = b3
+		index += chunkBytes
+	}
+	for ; index < len(tail); index++ {
+		current := tail[index]
+		rawCounts[current]++
+		deltaCounts[current-previous]++
+		previous = current
+	}
+}
+
 // shouldDeltaColumn compares how often byte values repeat before and after delta
 // encoding.
 //
-// The sample covers at most the first 65,535 bytes. Each score sums the squared
+// The sample covers at most the first 4,096 bytes. Each score sums the squared
 // frequencies of the raw bytes or their wrapping differences. Both counts start at the
 // second byte.
 //
@@ -549,18 +725,17 @@ func shouldDeltaColumn(column []byte) bool {
 	if len(column) < 2 {
 		return false
 	}
+	const (
+		deltaSampleLimit = 4096
+		energyStep       = 4
+		energyLast       = energyStep - 1
+	)
 	sample := column
-	if len(sample) > math.MaxUint16 {
-		sample = sample[:math.MaxUint16]
+	if len(sample) > deltaSampleLimit {
+		sample = sample[:deltaSampleLimit]
 	}
 	first := sample[0]
-	firstDiff := 0
-	for index, value := range sample[1:] {
-		if value != first {
-			firstDiff = index + 1
-			break
-		}
-	}
+	firstDiff := firstDifferentByte(sample, first)
 	if firstDiff == 0 {
 		return false
 	}
@@ -569,18 +744,15 @@ func shouldDeltaColumn(column []byte) bool {
 	prefixCount := uint16(min(uint64(max(firstDiff-1, 0)), math.MaxUint16))
 	rawCounts[first] = prefixCount
 	deltaCounts[0] = prefixCount
-	previous := first
-	for _, current := range sample[firstDiff:] {
-		rawCounts[current]++
-		deltaCounts[current-previous]++
-		previous = current
-	}
+	accumulateDeltaHistograms(sample[firstDiff:], first, &rawCounts, &deltaCounts)
 	var rawEnergy, deltaEnergy uint64
-	for index := range byteAlphabetSize {
-		rawCount := uint64(rawCounts[index])
-		deltaCount := uint64(deltaCounts[index])
-		rawEnergy += rawCount * rawCount
-		deltaEnergy += deltaCount * deltaCount
+	for index := 0; index+energyStep <= byteAlphabetSize; index += energyStep {
+		raw := rawCounts[index : index+energyStep]
+		r0, r1, r2, r3 := uint64(raw[0]), uint64(raw[1]), uint64(raw[2]), uint64(raw[energyLast])
+		rawEnergy += r0*r0 + r1*r1 + r2*r2 + r3*r3
+		delta := deltaCounts[index : index+energyStep]
+		d0, d1, d2, d3 := uint64(delta[0]), uint64(delta[1]), uint64(delta[2]), uint64(delta[energyLast])
+		deltaEnergy += d0*d0 + d1*d1 + d2*d2 + d3*d3
 	}
 	return deltaEnergy*renyiDeltaMultiplier > rawEnergy*renyiRawMultiplier
 }

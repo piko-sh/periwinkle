@@ -111,12 +111,10 @@ Qed.
 Theorem validateStringRef_contract : subject_goal.
 Proof.
   destruct stringRef_all as (Hholds & Hnopanic & _).
-  split; [| split].
-  - intros args heap results finalHeap Hpre Hrun.
-    exact (proj1 (Hholds args heap results finalHeap Hpre Hrun)).
-  - intros args heap results finalHeap Hpre Hrun.
-    exact (proj2 (Hholds args heap results finalHeap Hpre Hrun)).
-  - exact Hnopanic.
+  split; [| split; [| exact Hnopanic]].
+  all: intros args heap results finalHeap Hpre Hrun;
+    destruct (Hholds args heap results finalHeap Hpre Hrun) as [Hvalid Hinvalid];
+    lia.
 Qed.
 
 (**

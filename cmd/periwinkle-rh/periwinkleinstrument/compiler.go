@@ -39,8 +39,11 @@ import (
 )
 
 const (
-	// maxCommandBytes caps each captured stream before decoding.
+	// maxCommandBytes caps diagnostics and ordinary captured output.
 	maxCommandBytes = 64 << 20
+
+	// maxReportBytes caps a combined certification report, regardless of package count.
+	maxReportBytes = 256 << 20
 
 	// compilerTimeout limits one Go compiler invocation.
 	compilerTimeout = 2 * time.Minute
@@ -251,6 +254,38 @@ func (o *boundedOutput) Write(chunk []byte) (int, error) {
 // Returns []byte which contains the captured bytes, including any output before failure.
 // Returns error which combines cancellation, process, stream and clean-up failures.
 func RunCommand(ctx context.Context, command *exec.Cmd, standardError io.Writer) ([]byte, error) {
+	return runCommand(ctx, command, standardError, maxCommandBytes)
+}
+
+// RunCertifiedReport captures one JSON report under the rules of RunCommand.
+//
+// Each selected package allows 64 MiB of output, up to 256 MiB in total. Diagnostics keep
+// their own 64 MiB limit.
+//
+// Takes command (*exec.Cmd) which supplies a fresh checker command.
+// Takes standardError (io.Writer) which receives diagnostics, discarded if nil.
+// Takes packages (int) which counts the packages selected for this report.
+//
+// Returns []byte which contains the captured report bytes, possibly incomplete on error.
+// Returns error which combines cancellation, process, stream and clean-up failures.
+func RunCertifiedReport(ctx context.Context, command *exec.Cmd, standardError io.Writer, packages int) ([]byte, error) {
+	if standardError == nil {
+		standardError = io.Discard
+	}
+	units := min(max(packages, 1), maxReportBytes/maxCommandBytes)
+	return runCommand(ctx, command, standardError, units*maxCommandBytes)
+}
+
+// runCommand owns process-group cleanup for ordinary checks and certified reports.
+//
+// Takes command (*exec.Cmd) which supplies a fresh subprocess.
+// Takes standardError (io.Writer) which receives diagnostics or combines them with
+// stdout when nil.
+// Takes stdoutLimit (int) which bounds the captured output.
+//
+// Returns []byte which contains the bytes accepted before completion or failure.
+// Returns error which combines cancellation, process, stream and clean-up failures.
+func runCommand(ctx context.Context, command *exec.Cmd, standardError io.Writer, stdoutLimit int) ([]byte, error) {
 	if err := context.Cause(ctx); err != nil {
 		return nil, err
 	}
@@ -259,7 +294,7 @@ func RunCommand(ctx context.Context, command *exec.Cmd, standardError io.Writer)
 	}
 	startInOwnProcessGroup(command)
 	command.Cancel = interruptCommand(command)
-	output, err := runBounded(ctx, command, standardError)
+	output, err := runBounded(ctx, command, standardError, stdoutLimit)
 	if cleanupErr := killCommandTree(command); cleanupErr != nil {
 		err = errors.Join(err, fmt.Errorf("clean up command processes: %w", cleanupErr))
 	}
@@ -271,12 +306,13 @@ func RunCommand(ctx context.Context, command *exec.Cmd, standardError io.Writer)
 // Takes command (*exec.Cmd) which supplies a fresh command bound to cancellation.
 // Takes standardError (io.Writer) which receives diagnostics or selects combined output
 // when nil.
+// Takes stdoutLimit (int) which bounds the bytes retained for the caller.
 //
 // Returns []byte which contains the captured bytes, including any output before failure.
 // Returns error which combines cancellation, process and stream failures.
-func runBounded(ctx context.Context, command *exec.Cmd, standardError io.Writer) ([]byte, error) {
+func runBounded(ctx context.Context, command *exec.Cmd, standardError io.Writer, stdoutLimit int) ([]byte, error) {
 	var buffer bytes.Buffer
-	output := &boundedOutput{destination: &buffer, remaining: maxCommandBytes, err: nil}
+	output := &boundedOutput{destination: &buffer, remaining: stdoutLimit, err: nil}
 	diagnostic := output
 	if standardError != nil {
 		diagnostic = &boundedOutput{destination: standardError, remaining: maxCommandBytes, err: nil}

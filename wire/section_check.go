@@ -40,6 +40,9 @@ package wire
 //rocq:no-narrowing claim=P-WIRE-DIR
 //rocq:requires limits != nil && totalRecords != nil claim=P-WIRE-DIR
 func CheckSectionDescriptor(descriptor SectionDescriptor, cursor uint64, minimumID uint32, totalLength uint64, limits *VerifyLimits, totalRecords *uint64) error {
+	if limits == nil || totalRecords == nil {
+		return ErrInvalidValue
+	}
 	if !validSectionFlags(descriptor.Kind, descriptor.Flags) {
 		return ErrUnsupportedFlags
 	}
@@ -80,11 +83,10 @@ func CheckSectionDescriptor(descriptor SectionDescriptor, cursor uint64, minimum
 func descriptorEntry(descriptor SectionDescriptor) directoryEntry {
 	entry := directoryEntry{
 		offset: uint64(descriptor.ByteOffset), byteLength: uint64(descriptor.ByteLength),
-		recordCount: descriptor.RecordCount, recordStride: 0,
+		recordCount: descriptor.RecordCount, recordStride: descriptor.RecordStride,
 		id: descriptor.ID, kind: descriptor.Kind, flags: descriptor.Flags,
 	}
 	if descriptor.Kind == SectionKindRecordTable || descriptor.Kind == SectionKindFixedVector {
-		entry.recordStride = descriptor.RecordStride
 		entry.byteLength = uint64(descriptor.RecordCount) * uint64(descriptor.RecordStride)
 	}
 	return entry

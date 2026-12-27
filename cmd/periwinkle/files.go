@@ -43,6 +43,9 @@ const (
 )
 
 var (
+	// errNilImportLoader reports an unbound schema loader.
+	errNilImportLoader = errors.New("periwinkle: nil import loader")
+
 	// errNotRegularFile reports a path that does not identify a regular file.
 	errNotRegularFile = errors.New("path is not a regular file")
 )
@@ -73,7 +76,14 @@ type safediskImportLoader struct {
 // Returns []byte which contains the imported schema bytes on success.
 // Returns error which reports cancellation, confinement or read failures, or wraps
 // periwinkle.ErrSchemaLimit when a size limit is hit.
+//
+//rocq:requires ctx != nil claim=P-FS-CONFINED
+//rocq:ensures self == nil ==> result.1 != nil claim=P-FS-CONFINED
+//rocq:ensures result.1 != nil ==> len(result.0) == 0 claim=P-FS-CONFINED
 func (l *safediskImportLoader) LoadSchema(ctx context.Context, importPath string) ([]byte, error) {
+	if l == nil {
+		return nil, errNilImportLoader
+	}
 	return l.load(ctx, importPath, l.maxFileBytes)
 }
 
@@ -87,7 +97,15 @@ func (l *safediskImportLoader) LoadSchema(ctx context.Context, importPath string
 // Returns []byte which contains the imported schema bytes on success.
 // Returns error which reports cancellation, confinement or read failures, or wraps
 // periwinkle.ErrSchemaLimit when a size limit is hit.
+//
+//rocq:requires ctx != nil claim=P-FS-CONFINED
+//rocq:ensures self == nil ==> result.1 != nil claim=P-FS-CONFINED
+//rocq:ensures maxBytes > 0 ==> len(result.0) <= maxBytes claim=P-FS-CONFINED
+//rocq:ensures result.1 != nil ==> len(result.0) == 0 claim=P-FS-CONFINED
 func (l *safediskImportLoader) LoadSchemaWithLimit(ctx context.Context, importPath string, maxBytes int) ([]byte, error) {
+	if l == nil {
+		return nil, errNilImportLoader
+	}
 	limit := l.maxFileBytes
 	if maxBytes > 0 {
 		limit = min(limit, int64(maxBytes))
@@ -103,6 +121,10 @@ func (l *safediskImportLoader) LoadSchemaWithLimit(ctx context.Context, importPa
 // Returns []byte which contains the imported schema bytes on success.
 // Returns error which reports cancellation, confinement or read failures, or wraps
 // periwinkle.ErrSchemaLimit when a size limit is hit.
+//
+//rocq:requires self != nil && ctx != nil claim=P-FS-CONFINED
+//rocq:ensures limit > 0 ==> len(result.0) <= limit claim=P-FS-CONFINED
+//rocq:ensures result.1 != nil ==> len(result.0) == 0 claim=P-FS-CONFINED
 func (l *safediskImportLoader) load(ctx context.Context, importPath string, limit int64) ([]byte, error) {
 	if err := context.Cause(ctx); err != nil {
 		return nil, err
@@ -125,6 +147,9 @@ func (l *safediskImportLoader) load(ctx context.Context, importPath string, limi
 	if err != nil {
 		return nil, err
 	}
+	if err := context.Cause(ctx); err != nil {
+		return nil, err
+	}
 	if l.remaining != nil {
 		*l.remaining -= int64(len(data))
 	}
@@ -143,6 +168,8 @@ func (l *safediskImportLoader) load(ctx context.Context, importPath string, limi
 // Returns safedisk.Sandbox which the caller must close.
 // Returns string which names the file within the sandbox.
 // Returns error which reports a path or sandbox creation failure.
+//
+//rocq:requires mode == safedisk.ModeReadOnly || mode == safedisk.ModeReadWrite claim=P-FS-CONFINED
 func openFileSandbox(
 	rootDirectory string,
 	filePath string,
@@ -185,6 +212,9 @@ func openFileSandbox(
 // Returns string which names the root directory.
 // Returns string which gives the clean absolute form of targetPath.
 // Returns error which reports a failure to read the working directory.
+//
+//rocq:ensures result.2 == nil ==> len(result.0) > 0 && len(result.1) > 0 claim=P-FS-CONFINED
+//rocq:ensures (result.2 != nil) == (result.0 == "" && result.1 == "") claim=P-FS-CONFINED
 func implicitRoot(targetPath string) (root, absolutePath string, err error) {
 	workingDirectory, err := os.Getwd()
 	if err != nil {
@@ -213,6 +243,8 @@ func implicitRoot(targetPath string) (root, absolutePath string, err error) {
 //
 // Returns safedisk.Sandbox which the caller must close.
 // Returns error which reports a path, creation or sandbox failure.
+//
+//rocq:requires !createIfMissing || mode == safedisk.ModeReadWrite claim=P-FS-CONFINED
 func openDirectorySandbox(
 	rootDirectory string,
 	directory string,
@@ -241,6 +273,8 @@ func openDirectorySandbox(
 //
 // Returns string which names the existing directory.
 // Returns error which reports a failure other than a missing path.
+//
+//rocq:ensures result.1 == nil ==> len(result.0) > 0 claim=P-FS-CONFINED
 func nearestExistingDirectory(directory string) (string, error) {
 	candidate := directory
 	for {
@@ -253,7 +287,7 @@ func nearestExistingDirectory(directory string) (string, error) {
 			return candidate, probe.Close()
 		}
 		parent := filepath.Dir(candidate)
-		if !errors.Is(err, fs.ErrNotExist) || parent == candidate {
+		if !onlyFileError(err, fs.ErrNotExist) || parent == candidate {
 			return "", err
 		}
 		candidate = parent
@@ -272,6 +306,8 @@ func nearestExistingDirectory(directory string) (string, error) {
 //
 // Returns safedisk.Sandbox which the caller must close.
 // Returns error which reports a path or sandbox creation failure.
+//
+//rocq:requires !createIfMissing || mode == safedisk.ModeReadWrite claim=P-FS-CONFINED
 func openConfinedDirectorySandbox(
 	rootDirectory string,
 	directory string,
@@ -328,6 +364,8 @@ func openConfinedDirectorySandbox(
 //
 // Returns safedisk.Sandbox which the caller must close.
 // Returns error which reports a missing root or a sandbox creation failure.
+//
+//rocq:requires factory != nil claim=P-FS-CONFINED
 func createRootSandbox(
 	factory safedisk.Factory,
 	purpose string,
@@ -352,6 +390,8 @@ func createRootSandbox(
 // Takes displayPath (string) which identifies the path in diagnostics.
 //
 // Returns error which reports a symbolic link or a non-directory.
+//
+//rocq:requires metadata != nil claim=P-FS-CONFINED
 func verifyDirectoryFileInfo(metadata fs.FileInfo, displayPath string) error {
 	if metadata.Mode()&fs.ModeSymlink != 0 {
 		return fmt.Errorf(wrappedPathFormat, safedisk.ErrSymlinkNotAllowed, displayPath)
@@ -421,6 +461,9 @@ func absoluteDirectory(rootDirectory string) (string, error) {
 //
 // Returns string which locates the target within the root.
 // Returns error which reports an attempt to escape the root.
+//
+//rocq:ensures result.1 == nil ==> len(result.0) > 0 && result.0 != ".." claim=P-FS-CONFINED
+//rocq:ensures result.1 != nil ==> result.0 == "" claim=P-FS-CONFINED
 func resolveRelativeToRoot(absoluteRoot string, targetPath string) (string, error) {
 	cleanTarget := filepath.Clean(targetPath)
 	candidate := cleanTarget
@@ -442,6 +485,9 @@ func resolveRelativeToRoot(absoluteRoot string, targetPath string) (string, erro
 //
 // Returns string which gives the relative path when confined.
 // Returns bool which reports whether the target stays within the directory.
+//
+//rocq:ensures result.1 ==> len(result.0) > 0 && result.0 != ".." claim=P-FS-CONFINED
+//rocq:ensures !result.1 ==> result.0 == "" claim=P-FS-CONFINED
 func relativeWithinDirectory(directory string, target string) (string, bool) {
 	relativePath, err := filepath.Rel(directory, target)
 	if err != nil {
@@ -462,6 +508,10 @@ func relativeWithinDirectory(directory string, target string) (string, bool) {
 //
 // Returns []byte which contains the input bytes on success.
 // Returns error which reports access, size, read or close failures.
+//
+//rocq:ensures result.1 != nil ==> len(result.0) == 0 claim=P-FS-CONFINED
+//rocq:ensures maxBytes > 0 ==> len(result.0) <= maxBytes claim=P-FS-CONFINED
+//rocq:fixture tempdir rootDirectory
 func readFileBounded(rootDirectory string, filePath string, maxBytes int64) ([]byte, error) {
 	sandbox, relativeName, err := openFileSandbox(rootDirectory, filePath, safedisk.ModeReadOnly)
 	if err != nil {
@@ -487,19 +537,28 @@ func readFileBounded(rootDirectory string, filePath string, maxBytes int64) ([]b
 //
 // Returns []byte which contains the input bytes on success.
 // Returns error which reports a non-regular file, excessive size or read failure.
+//
+//rocq:requires sandbox != nil claim=P-FS-CONFINED
+//rocq:ensures result.1 != nil ==> len(result.0) == 0 claim=P-FS-CONFINED
+//rocq:ensures result.1 == nil ==> len(result.0) <= maxBytes claim=P-FS-CONFINED
+//rocq:ensures maxBytes <= 0 ==> result.1 != nil claim=P-FS-CONFINED
 func readFileInSandbox(sandbox safedisk.Sandbox, name string, maxBytes int64) ([]byte, error) {
 	if maxBytes <= 0 || maxBytes >= math.MaxInt {
 		return nil, fmt.Errorf("%w: invalid byte limit %d", errInputTooLarge, maxBytes)
 	}
 	data, size, err := sandbox.ReadFileLimit(name, maxBytes)
+	if err == nil && int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("%w (%d bytes): %s returned %d bytes", errInputTooLarge, maxBytes, name, len(data))
+	}
 	switch {
 	case err == nil:
 		return data, nil
 	case errors.Is(err, safedisk.ErrNotRegularFile):
 		return nil, fmt.Errorf("%w: %s: %w", errNotRegularFile, name, err)
-	case errors.Is(err, safedisk.ErrFileExceedsLimit) && size <= maxBytes:
-		return nil, fmt.Errorf("%w (%d bytes): %s grew during the read: %w", errInputTooLarge, maxBytes, name, err)
-	case errors.Is(err, safedisk.ErrFileExceedsLimit):
+	case onlyFileError(err, safedisk.ErrFileExceedsLimit):
+		if size <= maxBytes {
+			return nil, fmt.Errorf("%w (%d bytes): %s grew during the read: %w", errInputTooLarge, maxBytes, name, err)
+		}
 		return nil, fmt.Errorf("%w (%d bytes): %s is %d bytes: %w", errInputTooLarge, maxBytes, name, size, err)
 	default:
 		return nil, fmt.Errorf("read %s: %w", name, err)
@@ -514,6 +573,9 @@ func readFileInSandbox(sandbox safedisk.Sandbox, name string, maxBytes int64) ([
 //
 // Returns int64 which is the smaller of remaining and perFile.
 // Returns error which reports that the total budget is used up.
+//
+//rocq:ensures remaining <= 0 ==> result.0 == 0 && result.1 != nil claim=P-FS-CONFINED
+//rocq:ensures remaining > 0 ==> result.1 == nil && result.0 == min(remaining,perFile) claim=P-FS-CONFINED
 func limitWithinBudget(remaining, perFile int64, name string) (int64, error) {
 	if remaining <= 0 {
 		return 0, fmt.Errorf("%w: the total byte budget was used up before %s", errInputTooLarge, name)
@@ -531,6 +593,10 @@ func limitWithinBudget(remaining, perFile int64, name string) (int64, error) {
 // Returns []byte which contains the file contents on a successful read.
 // Returns bool which is false only for a nil sandbox or a missing file.
 // Returns error which reports access or size failures and is nil for missing files.
+//
+//rocq:ensures sandbox == nil ==> len(result.0) == 0 && !result.1 && result.2 == nil claim=P-FS-CONFINED
+//rocq:ensures result.2 != nil ==> result.1 && len(result.0) == 0 claim=P-FS-CONFINED
+//rocq:ensures !result.1 ==> len(result.0) == 0 && result.2 == nil claim=P-FS-CONFINED
 func readExistingSandboxFile(
 	sandbox safedisk.Sandbox,
 	name string,
@@ -541,7 +607,7 @@ func readExistingSandboxFile(
 	}
 	data, err := readFileInSandbox(sandbox, name, maxBytes)
 	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
+		if onlyFileError(err, fs.ErrNotExist) {
 			return nil, false, nil
 		}
 		return nil, true, err
@@ -556,6 +622,8 @@ func readExistingSandboxFile(
 // Takes content ([]byte) which supplies the replacement bytes.
 //
 // Returns error which reports a non-regular target or an atomic write failure.
+//
+//rocq:requires sandbox != nil claim=P-CLI-OUTPUT-PATH
 func rewriteFilePreservingMode(
 	sandbox safedisk.Sandbox,
 	name string,
@@ -581,6 +649,8 @@ func rewriteFilePreservingMode(
 // Takes files ([]periwinkle.GeneratedFile) which lists the generated files.
 //
 // Returns error which reports invalid paths, cancellation or write failures.
+//
+//rocq:requires sandbox == nil || ctx != nil claim=P-CLI-OUTPUT-PATH
 func writeFilesInSandbox(ctx context.Context,
 	sandbox safedisk.Sandbox,
 	files []periwinkle.GeneratedFile,
@@ -596,18 +666,47 @@ func writeFilesInSandbox(ctx context.Context,
 		if err := context.Cause(ctx); err != nil {
 			return err
 		}
-		name := files[index].Name
-		parent := path.Dir(name)
-		if parent != "." {
-			if err := sandbox.MkdirAll(filepath.FromSlash(parent), outputDirectoryMode); err != nil {
-				return err
-			}
+		name, err := validateGeneratedRelativePath(files[index].Name)
+		if err != nil {
+			return err
 		}
-		if err := sandbox.WriteFileAtomic(filepath.FromSlash(name), files[index].Content, modes[index]); err != nil {
+		if err := writeValidatedFileInSandbox(ctx, sandbox, name, files[index].Content, modes[index]); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// writeValidatedFileInSandbox creates any missing parent directories and writes a
+// validated relative output path atomically inside sandbox.
+//
+// Takes sandbox (safedisk.Sandbox) which controls file access.
+// Takes name (string) which holds the validated slash-separated path.
+// Takes content ([]byte) which supplies the file bytes.
+// Takes mode (fs.FileMode) which gives the permission bits to write.
+//
+// Returns error which reports cancellation, a directory failure or a write failure.
+//
+//rocq:requires ctx != nil && sandbox != nil claim=P-CLI-OUTPUT-PATH,P-FS-CONFINED
+//rocq:expects state=confined-rel-path name claim=P-FS-CONFINED
+//rocq:taint sink=cli-path name claim=P-FS-CONFINED
+func writeValidatedFileInSandbox(
+	ctx context.Context,
+	sandbox safedisk.Sandbox,
+	name string,
+	content []byte,
+	mode fs.FileMode,
+) error {
+	parent := path.Dir(name)
+	if parent != "." {
+		if err := sandbox.MkdirAll(filepath.FromSlash(parent), outputDirectoryMode); err != nil {
+			return err
+		}
+		if err := context.Cause(ctx); err != nil {
+			return err
+		}
+	}
+	return sandbox.WriteFileAtomic(filepath.FromSlash(name), content, mode)
 }
 
 // validateGeneratedPaths checks every destination before replacing any files.
@@ -617,9 +716,16 @@ func writeFilesInSandbox(ctx context.Context,
 //
 // Returns []fs.FileMode which gives the permission bits to write for each file.
 // Returns error which reports invalid or duplicate targets or cancellation.
+//
+//rocq:requires ctx != nil && (sandbox != nil || len(files) == 0) claim=P-CLI-OUTPUT-PATH
 func validateGeneratedPaths(ctx context.Context, sandbox safedisk.Sandbox, files []periwinkle.GeneratedFile) ([]fs.FileMode, error) {
-	seen := make(map[string]struct{}, len(files))
-
+	if err := context.Cause(ctx); err != nil {
+		return nil, err
+	}
+	if err := periwinkle.ValidateOutputPaths(ctx, files); err != nil {
+		return nil, err
+	}
+	modes := make([]fs.FileMode, len(files))
 	for index := range files {
 		if err := context.Cause(ctx); err != nil {
 			return nil, err
@@ -628,19 +734,9 @@ func validateGeneratedPaths(ctx context.Context, sandbox safedisk.Sandbox, files
 		if err != nil {
 			return nil, err
 		}
-		if _, duplicate := seen[name]; duplicate {
-			return nil, fmt.Errorf("%w: duplicate file %q", periwinkle.ErrInvalidPath, name)
-		}
-		seen[name] = struct{}{}
-	}
-	modes := make([]fs.FileMode, len(files))
-	for index := range files {
-		if err := context.Cause(ctx); err != nil {
-			return nil, err
-		}
-		mode, err := checkOutputTarget(sandbox, files[index].Name)
+		mode, err := checkOutputTarget(sandbox, name)
 		if err != nil {
-			return nil, fmt.Errorf("check destination %q: %w", files[index].Name, err)
+			return nil, fmt.Errorf("check destination %q: %w", name, err)
 		}
 		modes[index] = mode
 	}
@@ -657,13 +753,17 @@ func validateGeneratedPaths(ctx context.Context, sandbox safedisk.Sandbox, files
 // Returns fs.FileMode which keeps an existing file's permission bits or gives
 // generatedFileMode for a new file.
 // Returns error which reports an unsafe destination or a filesystem failure.
+//
+//rocq:requires sandbox != nil claim=P-CLI-OUTPUT-PATH
+//rocq:expects state=confined-rel-path name claim=P-FS-CONFINED
+//rocq:taint sink=cli-path name claim=P-FS-CONFINED
 func checkOutputTarget(sandbox safedisk.Sandbox, name string) (fs.FileMode, error) {
 	if err := checkOutputParents(sandbox, name); err != nil {
 		return 0, err
 	}
 	target := filepath.FromSlash(name)
 	metadata, err := sandbox.Lstat(target)
-	if errors.Is(err, fs.ErrNotExist) {
+	if onlyFileError(err, fs.ErrNotExist) {
 		return generatedFileMode, nil
 	}
 	if err != nil {
@@ -688,14 +788,16 @@ func checkOutputTarget(sandbox safedisk.Sandbox, name string) (fs.FileMode, erro
 //
 // Returns error which wraps periwinkle.ErrInvalidPath for a parent that is not a
 // directory, or reports a filesystem failure.
+//
+//rocq:requires sandbox != nil claim=P-CLI-OUTPUT-PATH
 func checkOutputParents(sandbox safedisk.Sandbox, name string) error {
-	for index, character := range name {
-		if character != '/' {
+	for index := range len(name) {
+		if name[index] != '/' {
 			continue
 		}
 		directory := name[:index]
 		metadata, err := sandbox.Lstat(filepath.FromSlash(directory))
-		if errors.Is(err, fs.ErrNotExist) {
+		if onlyFileError(err, fs.ErrNotExist) {
 			return nil
 		}
 		if err != nil {
@@ -727,4 +829,41 @@ func validateGeneratedRelativePath(name string) (string, error) {
 		return "", fmt.Errorf("%w: %q", periwinkle.ErrInvalidPath, name)
 	}
 	return name, nil
+}
+
+// onlyFileError reports whether every cause of err matches target.
+//
+// A second failure joined to a missing file or an end of directory is a real failure, so
+// it gives false. An error whose methods panic also gives false.
+//
+// Takes err (error) which may wrap or join several causes.
+// Takes target (error) which every cause must match.
+//
+// Returns bool which is false when err or target is nil.
+//
+//rocq:ensures err == nil || target == nil ==> !result claim=P-FS-CONFINED
+func onlyFileError(err, target error) (matches bool) {
+	defer func() {
+		if recover() != nil {
+			matches = false
+		}
+	}()
+	if err == nil || target == nil {
+		return false
+	}
+	type joinedFileError interface {
+		error
+		Unwrap() []error
+	}
+	joined, ok := errors.AsType[joinedFileError](err)
+	if !ok {
+		return errors.Is(err, target)
+	}
+	causes := joined.Unwrap()
+	for _, cause := range causes {
+		if !onlyFileError(cause, target) {
+			return false
+		}
+	}
+	return len(causes) != 0
 }

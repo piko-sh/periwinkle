@@ -25,6 +25,7 @@
 // wordMasksAVX2 checks bounds and zero words across full 96-byte blocks.
 //
 //rocq:abi go
+//rocq:premise table_no_wrap table_base + table_len >= table_base
 //rocq:preserves BP
 //rocq:writes none
 //rocq:terminates
@@ -80,6 +81,7 @@ compare:
 // wordMasksAVX512 checks bounds and zero words across full 192-byte blocks.
 //
 //rocq:abi go
+//rocq:premise table_no_wrap table_base + table_len >= table_base
 //rocq:preserves BP
 //rocq:writes none
 //rocq:terminates

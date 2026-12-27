@@ -789,6 +789,17 @@ func isEpoch0FlattenedAdditive(previous, current *schema.Schema) bool {
 	if !previousHasRoot || !currentHasRoot || previousRoot.Name != currentRoot.Name {
 		return false
 	}
+	for _, publishedRoot := range previous.RootRecords() {
+		currentRecord, ok := current.RecordByName(publishedRoot.Name)
+		if !ok || !currentRecord.IsRoot {
+			return false
+		}
+	}
+	for _, proposedRoot := range current.RootRecords() {
+		if previousRecord, existed := previous.RecordByName(proposedRoot.Name); existed && !previousRecord.IsRoot {
+			return false
+		}
+	}
 	if !structsAdditive(previous, current) {
 		return false
 	}
@@ -816,6 +827,7 @@ func structsAdditive(previous, current *schema.Schema) bool {
 		}
 		if previousStruct.Size != currentStruct.Size ||
 			previousStruct.Alignment != currentStruct.Alignment ||
+			previousStruct.SortedBy != currentStruct.SortedBy ||
 			len(previousStruct.Fields) != len(currentStruct.Fields) {
 			return false
 		}
@@ -891,10 +903,14 @@ func unionsAdditive(previous, current *schema.Schema) bool {
 		if !ok || len(previousUnion.Variants) != len(currentUnion.Variants) {
 			return false
 		}
+		currentVariants := make(map[string]*schema.UnionVariant, len(currentUnion.Variants))
+		for variantIndex := range currentUnion.Variants {
+			currentVariants[currentUnion.Variants[variantIndex].Name] = &currentUnion.Variants[variantIndex]
+		}
 		for variantIndex := range previousUnion.Variants {
 			previousVariant := &previousUnion.Variants[variantIndex]
-			currentVariant := &currentUnion.Variants[variantIndex]
-			if previousVariant.Name != currentVariant.Name ||
+			currentVariant, exists := currentVariants[previousVariant.Name]
+			if !exists ||
 				previousVariant.Tag != currentVariant.Tag ||
 				previousVariant.PayloadKind != currentVariant.PayloadKind ||
 				!typeExpressionEqual(previousVariant.Payload, currentVariant.Payload, 0) {

@@ -298,3 +298,18 @@ Theorem uvarint_boundary_vectors :
 Proof.
   repeat split; vm_compute; reflexivity.
 Qed.
+
+(**
+  [time_node_vectors] verifies exact 13-byte [KindTime] ([0x11]) big-endian encodings
+  for positive, zero, and two's-complement negative timestamps and zone offsets.
+*)
+Theorem time_node_vectors :
+  encode_node (NTime 0 0) =
+    [17; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0] /\
+  encode_node (NTime 72623859790382856 3600) =
+    [17; 1; 2; 3; 4; 5; 6; 7; 8; 0; 0; 14; 16] /\
+  encode_node (NTime 18446744073709551615 4294966784) =
+    [17; 255; 255; 255; 255; 255; 255; 255; 255; 255; 255; 254; 0].
+Proof.
+  repeat split; vm_compute; reflexivity.
+Qed.

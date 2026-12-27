@@ -58,6 +58,7 @@ periwinkle:
         - func ParseNamed(filename string, source []byte, options ...ParseOption) (*Schema, error)
         - func ParseNamedContext(ctx context.Context, filename string, source []byte, options ...ParseOption) (*Schema, error)
         - func ValidOutputPath(name string) bool
+        - func ValidateOutputPaths(ctx context.Context, files []GeneratedFile) error
         - func Vet(parsedSchema *Schema) []Diagnostic
         - func VetContext(ctx context.Context, parsedSchema *Schema) ([]Diagnostic, error)
         - func VetLineage(lineage *Lineage, options ...GenerateOption) []Diagnostic
@@ -704,6 +705,7 @@ wire:
         - func (v Value) AsMap() (map[string]Value, bool)
         - func (v Value) AsString() (string, bool)
         - func (v Value) AsTime() (time.Time, bool)
+        - func (v Value) AsTimeParts() (unixNanos int64, offsetSeconds int32, ok bool)
         - func (v Value) AsUint() (uint64, bool)
         - func (v Value) Kind() ValueKind
         - func (v Value) ToAny(options ...ValueOption) (any, error)
@@ -731,6 +733,7 @@ wire:
         - func (v ValueView) MapLen() int
         - func (v ValueView) MapValueAt(index int) ValueView
         - func (v ValueView) ToAny(options ...ValueOption) (any, error)
+        - func (v ValueView) Valid() bool
         - func (w *BlobWriter) Append(blob []byte) uint32
         - func (w *BlobWriter) Err() error
         - func (w *BlobWriter) Finish() error

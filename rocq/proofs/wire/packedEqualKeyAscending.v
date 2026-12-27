@@ -49,6 +49,7 @@ Local Definition packed_pre (args : E.env) (heap : Memory.heap) : Prop :=
   [packed_post] states that [packedEqualKeyAscending] compares entry lengths
   when either entry has at most eight bytes, and otherwise orders by the
   first byte past the equal eight-byte prefix whenever those bytes differ.
+  Both ninth bytes are in bounds whenever that comparison is reached.
 
   Takes [args] ([E.env]) which maps parameter names to argument values.
   Takes [heap] ([Memory.heap]) which is the entry memory heap.
@@ -65,6 +66,10 @@ Local Definition packed_post
    Sem.result_bool results = true <->
    (Sem.int args "previousEnd" - Sem.int args "previousStart" <
     Sem.int args "currentEnd" - Sem.int args "previousEnd")%Z) /\
+  (((Sem.int args "previousEnd" - Sem.int args "previousStart" > 8)%Z /\
+    (Sem.int args "currentEnd" - Sem.int args "previousEnd" > 8)%Z) ->
+   (0 <= Sem.int args "previousStart" + 8 < RSE.length (Sem.hseq heap args "data"))%Z /\
+   (0 <= Sem.int args "previousEnd" + 8 < RSE.length (Sem.hseq heap args "data"))%Z) /\
   (((Sem.int args "previousEnd" - Sem.int args "previousStart" > 8)%Z /\
     (Sem.int args "currentEnd" - Sem.int args "previousEnd" > 8)%Z) /\
    (RSE.index (Sem.hseq heap args "data") (Sem.int args "previousStart" + 8)%Z <
@@ -144,18 +149,33 @@ Qed.
 (**
   [packedEqualKeyAscending_contract] establishes the full contract for
   [wire.packedEqualKeyAscending], including panic-freedom.
+
+  Only entries longer than eight bytes evaluate the ninth-byte comparison.
 *)
 Theorem packedEqualKeyAscending_contract : subject_goal.
 Proof.
   destruct packed_all as (Hholds & Hnopanic & _).
   split; [| split; [| split]].
-  - intros args heap results finalHeap Hpre Hrun.
-    exact (proj1 (Hholds args heap results finalHeap Hpre Hrun)).
-  - intros args heap results finalHeap Hpre Hrun.
-    exact (proj1 (proj2 (Hholds args heap results finalHeap Hpre Hrun))).
-  - intros args heap results finalHeap Hpre Hrun.
-    exact (proj2 (proj2 (Hholds args heap results finalHeap Hpre Hrun))).
-  - exact Hnopanic.
+  4: exact Hnopanic.
+  all: intros args heap results finalHeap Hpre Hrun;
+    destruct (Hholds args heap results finalHeap Hpre Hrun)
+      as (Hshort & Hbounds & Hascending & Hdescending).
+  1: exact Hshort.
+  all: destruct (Z_lt_dec 8 (Sem.int args "previousEnd" - Sem.int args "previousStart"))
+      as [Hprev | Hprev]; [| left; left; lia];
+    destruct (Z_lt_dec 8 (Sem.int args "currentEnd" - Sem.int args "previousEnd"))
+      as [Hcurr | Hcurr]; [| left; left; lia];
+    specialize (Hbounds ltac:(split; lia));
+    set (previous := RSE.index (Sem.hseq heap args "data")
+                      (Sem.int args "previousStart" + 8)) in *;
+    set (current := RSE.index (Sem.hseq heap args "data")
+                     (Sem.int args "previousEnd" + 8)) in *.
+  - destruct (Z_lt_dec previous current) as [Hlt | Hlt].
+    + right; split; [lia | apply Hascending; lia].
+    + left; right; lia.
+  - destruct (Z_lt_dec current previous) as [Hgt | Hgt].
+    + right; split; [lia | apply Hdescending; lia].
+    + left; right; lia.
 Qed.
 
 (**

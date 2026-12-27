@@ -16,6 +16,11 @@
 // oppression. We built this to empower people, not to enable those who would
 // strip others of their rights and dignity.
 
+//rocq:generator map[uint16]periwinkle.SectionInfo generateInspectMap inputs=all
+//rocq:generator *periwinkle.Schema generateInspectSchema inputs=all
+//rocq:generator wire.VerifyLimits generateWireLimits inputs=all
+//rocq:generator wire.SectionMeta generateWireSection inputs=all
+//rocq:generator []wire.SectionSpec generateSectionSlots inputs=all
 package main
 
 import (
@@ -23,9 +28,11 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -575,11 +582,12 @@ func TestIsSchemaRootSectionAcceptsEveryRoot(t *testing.T) {
 		}
 	}
 	require.Len(t, rootIDs, 2)
+	schemaMap := buildSchemaSectionMap(parsed)
 	for _, id := range rootIDs {
-		assert.True(t, isSchemaRootSection(parsed, id), "root section %d", id)
+		assert.True(t, isSchemaRootSection(schemaMap, id), "root section %d", id)
 	}
 	for _, id := range otherIDs {
-		assert.False(t, isSchemaRootSection(parsed, id), "section %d", id)
+		assert.False(t, isSchemaRootSection(schemaMap, id), "section %d", id)
 	}
 }
 
@@ -944,4 +952,269 @@ func TestInspectSaltFlag(t *testing.T) {
 	code, _, stderr := runCLI([]string{"inspect", "--root", directory, "--salt", saltHex, "salted.pwkbin"}, "")
 	assert.Equal(t, exitUsage, code)
 	assert.Contains(t, stderr, "--salt requires --schema")
+}
+
+func generateInspectSchema(enabled bool) *periwinkle.Schema {
+	if !enabled {
+		return nil
+	}
+	schema, err := periwinkle.Parse([]byte(testSchemaV0))
+	if err != nil {
+		return nil
+	}
+	return schema
+}
+
+func generateInspectMap(id uint16, set, root bool) map[uint16]periwinkle.SectionInfo {
+	if !set {
+		return nil
+	}
+	return map[uint16]periwinkle.SectionInfo{id: {ID: id, IsRoot: root, IsRecursiveRoot: root}}
+}
+
+func generateWireLimits(maxBytes uint64) wire.VerifyLimits {
+	return wire.DefaultVerifyLimits(wire.WithMaxBytes(maxBytes))
+}
+
+func generateWireSection(start, size uint8, empty bool) wire.SectionMeta {
+	if empty {
+		return wire.SectionMeta{}
+	}
+	return wire.SectionMeta{Offset: uint32(start % 8), ByteLength: uint32(size % 8), Present: true}
+}
+
+//rocq:generator rawHeader generateRawHeader inputs=all
+func generateRawHeader(flags, id uint16, count uint8) rawHeader {
+	return rawHeader{flags: flags, rootSectionID: id, sectionCount: uint16(count % 4)}
+}
+
+//rocq:generator inspectFlags generateInspectionFlags inputs=all
+func generateInspectionFlags(strict bool, limit int64) inspectFlags {
+	return inspectFlags{strict: strict, maxBytes: limit}
+}
+
+//rocq:ensures result claim=P-CLI-INSPECT
+func probeInspectionLimits(flags uint16, strict bool, limit int64) bool {
+	maximum := wire.DefaultMaxBytes
+	if limit > 0 {
+		maximum = uint64(limit)
+	}
+	options := []wire.VerifyOption{wire.WithMaxBytes(maximum), wire.WithVerifyChecksum(true)}
+	if strict {
+		options = append(options, wire.WithStrictCanonical())
+		if flags&wire.FlagCompactRoot != 0 {
+			options = append(options, wire.WithStrictCompactRoot())
+		}
+		if flags&wire.FlagShortHeader != 0 {
+			options = append(options, wire.WithStrictShortHeader())
+		}
+		options = append(options, wire.WithRequireChecksum(flags&wire.FlagHasChecksum != 0))
+	}
+	expected := wire.DefaultVerifyLimits(options...)
+	return buildInspectLimits(generateInspectionFlags(strict, limit), rawHeader{flags: flags}) == expected
+}
+
+func inspectionTableFrame(count int, step int) ([]byte, rawHeader) {
+	frame := make([]byte, wire.HeaderSize+count*wire.SectionDescriptorSize)
+	for index := range count {
+		entry := frame[wire.HeaderSize+index*wire.SectionDescriptorSize:]
+		if step > 0 && index%step == 0 {
+			entry[rawDescriptorKindOffset] = wire.SectionKindRecordTable
+			if index%3 == 1 {
+				entry[rawDescriptorKindOffset] = wire.SectionKindFixedVector
+			}
+		}
+		binary.LittleEndian.PutUint16(entry[rawDescriptorIDOffset:], uint16(index)+wire.SectionIDFirstSchema)
+		binary.LittleEndian.PutUint32(entry[rawDescriptorLengthOrStrideOffset:], uint32(index+1)*8)
+	}
+	return frame, rawHeader{sectionCount: uint16(count)}
+}
+
+//rocq:ensures result claim=P-CLI-INSPECT
+func probeInspectionTables(length uint8, mode uint8) bool {
+	count, step := int(length), int(mode%4)
+	frame, header := inspectionTableFrame(count, step)
+	specs := inspectSectionSpecs(frame, header, nil)
+	if len(specs) < 2 || specs[0].ID != wire.SectionIDStringSlab || specs[1].ID != wire.SectionIDBlobSlab {
+		return false
+	}
+	if step == 0 {
+		return len(specs) == 2
+	}
+	if len(specs)-2 != (count+step-1)/step {
+		return false
+	}
+	for i, spec := range specs[2:] {
+		index := i * step
+		expected := uint32(index+1) * 8
+		if spec.ID != uint16(index)+wire.SectionIDFirstSchema || spec.Stride != expected || len(spec.Strides) != 1 || cap(spec.Strides) != 1 || spec.Strides[0] != expected {
+			return false
+		}
+		spec.Strides[0] = 0
+	}
+	return true
+}
+
+func TestCLIInspectionControls(t *testing.T) {
+	t.Parallel()
+	for flags := range uint16(16) {
+		for _, strict := range []bool{false, true} {
+			for _, limit := range []int64{math.MinInt64, -1, 0, 1, 4096, math.MaxInt64} {
+				require.True(t, probeInspectionLimits(flags, strict, limit), "flags=%d strict=%t max=%d", flags, strict, limit)
+			}
+		}
+	}
+	for count := range 256 {
+		for mode := range uint8(4) {
+			require.True(t, probeInspectionTables(uint8(count), mode), "count=%d mode=%d", count, mode)
+		}
+	}
+}
+
+func TestCLIInspectionAllocations(t *testing.T) {
+	var slots []wire.SectionSpec
+	for _, count := range []int{0, 1, 2, 8, 64, 256} {
+		for _, step := range []int{0, 1, 2} {
+			frame, header := inspectionTableFrame(count, step)
+			got := testing.AllocsPerRun(30, func() { slots = inspectSectionSpecs(frame, header, nil) })
+			require.LessOrEqual(t, got, float64(3), "allocations for count=%d step=%d", count, step)
+			if len(slots) == 2 {
+				require.LessOrEqual(t, got, float64(1), "allocations without tables for count=%d step=%d", count, step)
+				require.Equal(t, 2, cap(slots), "capacity without tables for count=%d step=%d", count, step)
+			}
+		}
+	}
+	var limits wire.VerifyLimits
+	for _, strict := range []bool{false, true} {
+		got := testing.AllocsPerRun(30, func() {
+			limits = buildInspectLimits(generateInspectionFlags(strict, 4096), rawHeader{flags: wire.FlagCompactRoot | wire.FlagShortHeader})
+		})
+		require.Zero(t, got, "allocations for strict=%t", strict)
+		require.Equal(t, uint64(4096), limits.MaxBytes, "strict=%t", strict)
+	}
+}
+
+func TestCLIInspectionSchemaSlots(t *testing.T) {
+	t.Parallel()
+	schema := generateInspectSchema(true)
+	require.NotNil(t, schema, "schema fixture")
+	index := buildSchemaSectionMap(schema)
+	specs := inspectSectionSpecs(nil, rawHeader{}, index)
+	require.Len(t, specs, len(index))
+	for i, spec := range specs {
+		original, ok := index[spec.ID]
+		require.True(t, ok, "slot %d has unknown section %d", i, spec.ID)
+		if i > 0 {
+			require.Less(t, specs[i-1].ID, spec.ID, "slot %d is out of order", i)
+		}
+		require.Equal(t, original.Kind, spec.Kind, "slot %d", i)
+		require.Equal(t, original.Stride, spec.Stride, "slot %d", i)
+		require.True(t, slices.Equal(spec.Strides, original.EpochStrides), "slot %d strides=%v original=%v", i, spec.Strides, original.EpochStrides)
+	}
+}
+
+//rocq:ensures result claim=P-CLI-INSPECT
+func probeInspectionTruncation(count, drop uint8, short, spare bool) bool {
+	frame, header := inspectionTableFrame(int(count), 1)
+	header.rootSectionID = wire.SectionIDFirstSchema
+	if count != 0 {
+		binary.LittleEndian.PutUint32(frame[wire.HeaderSize+rawDescriptorRecordCountOffset:], 7)
+	}
+	if short {
+		frame = frame[wire.HeaderSize-wire.ShortHeaderSize:]
+		header.flags |= wire.FlagShortHeader
+	}
+	frame = frame[:max(0, len(frame)-int(drop))]
+	if !spare {
+		frame = slices.Clip(frame)
+	}
+	slots := inspectSectionSpecs(frame, header, nil)
+	records := inspectRootCount(frame, header)
+	report, err := verifyInspectRoot(frame, header, false, nil)
+	if drop != 0 || count == 0 {
+		return len(slots) == 2 && records == 0 && errors.Is(err, wire.ErrInvalidDirectory) && report.SectionID == header.rootSectionID
+	}
+	return len(slots) == 2+int(count) && records == 7 && err == nil
+}
+
+func TestCLIInspectionTruncation(t *testing.T) {
+	t.Parallel()
+	for _, count := range []uint8{0, 1, 2, 3, 16, 255} {
+		for _, drop := range []uint8{0, 1, 7, 15, 16, 17, 23, 24, 48, 128, 255} {
+			for _, short := range []bool{false, true} {
+				for _, spare := range []bool{true, false} {
+					assert.True(t, probeInspectionTruncation(count, drop, short, spare), "count=%d drop=%d short=%t spare=%t", count, drop, short, spare)
+				}
+			}
+		}
+	}
+}
+
+func generateSectionSlots(length uint8, spare bool) []wire.SectionSpec {
+	n := int(length % 8)
+	if spare {
+		return make([]wire.SectionSpec, n, n+3)
+	}
+	return make([]wire.SectionSpec, n)
+}
+
+func TestCLIInspectionDirectoryLimits(t *testing.T) {
+	t.Parallel()
+	for _, flags := range []uint16{0, wire.FlagShortHeader} {
+		start := int(wire.HeaderByteSize(flags))
+		for _, count := range []uint16{0, 1, 255, 256, 257, math.MaxUint16} {
+			header := rawHeader{flags: flags, sectionCount: count}
+			needed := int(count) * wire.SectionDescriptorSize
+			frame := make([]byte, start+needed+1)
+			frame[start] = 7
+			assert.Nil(t, inspectDirectoryBytes(frame[:start+needed-1], header), "truncated flags=%d count=%d", flags, count)
+			got := inspectDirectoryBytes(frame, header)
+			require.Equal(t, needed, len(got), "length for flags=%d count=%d", flags, count)
+			require.Equal(t, needed, cap(got), "capacity for flags=%d count=%d", flags, count)
+			if needed > 0 {
+				require.Equal(t, byte(7), got[0], "flags=%d count=%d", flags, count)
+				frame[start] = 11
+				assert.Equal(t, byte(11), got[0], "copied for flags=%d count=%d", flags, count)
+			}
+		}
+	}
+}
+
+func TestCLIInspectionWriteFault(t *testing.T) {
+	t.Parallel()
+	definition := generateInspectSchema(true)
+	require.NotNil(t, definition, "schema fixture")
+	buffer := buildValidWireForSchema(t, definition, false)
+	limits := wire.DefaultVerifyLimits()
+	sink := &outputReceipt{mode: 6}
+	code := writeInspectJSON(definition, buffer, &limits, inspectFlags{maxJSONBytes: wire.DefaultMaxJSONBytes}, sink, io.Discard)
+	assert.Equal(t, exitInternal, code)
+	assert.Equal(t, 1, sink.calls)
+}
+
+func TestCLIInspectionRootMultiplicity(t *testing.T) {
+	t.Parallel()
+	frame, header := inspectionTableFrame(1, 1)
+	header.rootSectionID = wire.SectionIDFirstSchema
+	for _, count := range []uint32{0, 1, 2, math.MaxUint32} {
+		binary.LittleEndian.PutUint32(frame[wire.HeaderSize+rawDescriptorRecordCountOffset:], count)
+		for _, recursive := range []bool{false, true} {
+			info := map[uint16]periwinkle.SectionInfo{header.rootSectionID: {ID: header.rootSectionID, IsRoot: true, IsRecursiveRoot: recursive}}
+			diagnostic, err := verifyInspectRoot(frame, header, true, info)
+			var want error
+			switch {
+			case count == 0:
+				want = wire.ErrInvalidDirectory
+			case !recursive && count != 1:
+				want = wire.ErrNonCanonical
+			}
+			if want == nil {
+				assert.NoError(t, err, "count=%d recursive=%t", count, recursive)
+				continue
+			}
+			assert.ErrorIs(t, err, want, "count=%d recursive=%t", count, recursive)
+			assert.Equal(t, header.rootSectionID, diagnostic.SectionID, "count=%d recursive=%t", count, recursive)
+			assert.Equal(t, wire.PhaseDirectory, diagnostic.Phase, "count=%d recursive=%t", count, recursive)
+		}
+	}
 }

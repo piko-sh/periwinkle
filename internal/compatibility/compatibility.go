@@ -180,6 +180,22 @@ func (c *comparison) checkSchemaIdentity(oldSchema, newSchema *schema.Schema) {
 
 	c.checkRootSet(oldSchema, newSchema)
 
+	if oldSchema.UsesValue {
+		if !newSchema.UsesValue ||
+			newSchema.ValueNodeSectionID != oldSchema.ValueNodeSectionID ||
+			newSchema.ValueMapSectionID != oldSchema.ValueMapSectionID {
+			c.add(
+				schema.CodeFieldChanged,
+				"value",
+				fmt.Sprintf(
+					"dynamic value section IDs changed from (%d, %d) to (%d, %d)",
+					oldSchema.ValueNodeSectionID, oldSchema.ValueMapSectionID,
+					newSchema.ValueNodeSectionID, newSchema.ValueMapSectionID,
+				),
+			)
+		}
+	}
+
 	if oldSchema.CompatibilityID != newSchema.CompatibilityID {
 		c.add(
 			schema.CodeCompatibilityIDChanged,
@@ -526,6 +542,47 @@ func (c *comparison) checkOneRecordCompatibility(ctx context.Context, oldSchema,
 	c.checkRecordEpochsCompatibility(ctx, oldRecord, newRecord)
 }
 
+// checkExistingRecordField checks one published record field against its proposed version.
+//
+// Only the first problem of a field is reported.
+//
+// Takes oldSchema (*schema.Schema) which supplies the published schema.
+// Takes oldRecord (*schema.RecordDeclaration) which supplies the published record.
+// Takes oldField (*schema.FieldDeclaration) which supplies the published field.
+// Takes newField (*schema.FieldDeclaration) which supplies the proposed field, or is nil
+// when the field was deleted.
+// Takes oldID (uint64) which gives the published logical digest ID.
+// Takes newID (uint64) which gives the proposed logical digest ID.
+func (c *comparison) checkExistingRecordField(
+	ctx context.Context,
+	oldSchema *schema.Schema,
+	oldRecord *schema.RecordDeclaration,
+	oldField, newField *schema.FieldDeclaration,
+	oldID, newID uint64,
+) {
+	target := oldRecord.Name + "." + oldField.Name
+	switch {
+	case newField == nil:
+		c.add(schema.CodeFieldDeleted, target, fmt.Sprintf("field %s was deleted instead of marked deprecated", target))
+	case !recordFieldsWireCompatible(oldField, newField):
+		c.add(schema.CodeFieldChanged, target, fmt.Sprintf("field %s changed epoch, offset, width, alignment, type, bitmask, @nullable, @raw_ieee754, or default", target))
+	case oldField.Deprecated && !newField.Deprecated:
+		c.add(schema.CodeFieldChanged, target, fmt.Sprintf("deprecated field %s cannot be un-deprecated", target))
+	case newField.Deprecated && !oldField.Deprecated && !c.zeroValueReadable(ctx, oldSchema, &oldField.Type, 0):
+		c.add(
+			schema.CodeFieldZeroUnreadable,
+			target,
+			fmt.Sprintf("field %s cannot be deprecated because older readers reject the zero value that writers leave in a deprecated field", target),
+		)
+	case oldID != newID:
+		c.add(
+			schema.CodeDigestIdentity,
+			target,
+			fmt.Sprintf("field %s changed its logical digest ID from %d to %d; keep the ID so that digests of existing values stay the same", target, oldID, newID),
+		)
+	}
+}
+
 // checkRecordFieldsCompatibility checks field removal, layout changes, additions to
 // published epochs, readability of zero bytes and logical digest IDs.
 //
@@ -539,21 +596,18 @@ func (c *comparison) checkOneRecordCompatibility(ctx context.Context, oldSchema,
 // Takes newRecord (*schema.RecordDeclaration) which supplies the proposed record.
 func (c *comparison) checkRecordFieldsCompatibility(ctx context.Context, oldSchema, newSchema *schema.Schema, oldRecord, newRecord *schema.RecordDeclaration) {
 	newByName := make(map[string]*schema.FieldDeclaration, len(newRecord.Fields))
+	newIndex := make(map[string]int, len(newRecord.Fields))
 	for index := range newRecord.Fields {
 		if c.stopped(ctx) {
 			return
 		}
 		field := &newRecord.Fields[index]
 		newByName[field.Name] = field
+		newIndex[field.Name] = index
 	}
 
 	oldIDs := schema.FieldDigestIDs(oldRecord)
 	newIDs := schema.FieldDigestIDs(newRecord)
-	newIndex := make(map[string]int, len(newRecord.Fields))
-	for index := range newRecord.Fields {
-		newIndex[newRecord.Fields[index].Name] = index
-	}
-
 	oldNames := make(map[string]struct{}, len(oldRecord.Fields))
 	for index := range oldRecord.Fields {
 		if c.stopped(ctx) {
@@ -561,39 +615,12 @@ func (c *comparison) checkRecordFieldsCompatibility(ctx context.Context, oldSche
 		}
 		oldField := &oldRecord.Fields[index]
 		oldNames[oldField.Name] = struct{}{}
-		newField, exists := newByName[oldField.Name]
-		switch {
-		case !exists:
-			c.add(
-				schema.CodeFieldDeleted,
-				oldRecord.Name+"."+oldField.Name,
-				fmt.Sprintf("field %s.%s was deleted instead of marked deprecated", oldRecord.Name, oldField.Name),
-			)
-		case !recordFieldsWireCompatible(oldField, newField):
-			c.add(
-				schema.CodeFieldChanged,
-				oldRecord.Name+"."+oldField.Name,
-				fmt.Sprintf("field %s.%s changed epoch, offset, width, alignment, type, bitmask, @nullable, @raw_ieee754, or default", oldRecord.Name, oldField.Name),
-			)
-		case newField.Deprecated && !oldField.Deprecated && !c.zeroValueReadable(ctx, oldSchema, &oldField.Type, 0):
-			c.add(
-				schema.CodeFieldZeroUnreadable,
-				oldRecord.Name+"."+oldField.Name,
-				fmt.Sprintf(
-					"field %s.%s cannot be deprecated because older readers reject the zero value that writers leave in a deprecated field",
-					oldRecord.Name, oldField.Name,
-				),
-			)
-		case oldIDs[index] != newIDs[newIndex[oldField.Name]]:
-			c.add(
-				schema.CodeDigestIdentity,
-				oldRecord.Name+"."+oldField.Name,
-				fmt.Sprintf(
-					"field %s.%s changed its logical digest ID from %d to %d; keep the ID so that digests of existing values stay the same",
-					oldRecord.Name, oldField.Name, oldIDs[index], newIDs[newIndex[oldField.Name]],
-				),
-			)
+		newField := newByName[oldField.Name]
+		var newID uint64
+		if newField != nil {
+			newID = newIDs[newIndex[oldField.Name]]
 		}
+		c.checkExistingRecordField(ctx, oldSchema, oldRecord, oldField, newField, oldIDs[index], newID)
 	}
 
 	c.checkNewRecordFields(ctx, newSchema, oldRecord, newRecord, oldNames)

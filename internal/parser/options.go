@@ -42,7 +42,8 @@ const (
 	// DefaultMaxSchemaBytes is the default maximum input size accepted by Parse.
 	DefaultMaxSchemaBytes = 16 << 20
 
-	// DefaultMaxTokens caps the combined token and comment count per file by default.
+	// DefaultMaxTokens caps the combined token and comment count of the entry file and all
+	// its imports by default.
 	DefaultMaxTokens = 1_000_000
 
 	// DefaultMaxTypeDepth is the default maximum nesting depth of type expressions.
@@ -122,7 +123,8 @@ type ParseOptions struct {
 	// MaxSchemaBytes limits the byte count of the source.
 	MaxSchemaBytes int
 
-	// MaxTokens caps the number of scanned tokens and comments.
+	// MaxTokens caps the scanned tokens and comments across the entry file and all its
+	// imports together.
 	MaxTokens int
 
 	// MaxTypeDepth caps nesting of type expressions and inline structs.

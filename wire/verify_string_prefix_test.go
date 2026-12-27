@@ -21,6 +21,7 @@ package wire
 import (
 	"encoding/binary"
 	"fmt"
+	"math"
 	"math/rand/v2"
 	"testing"
 
@@ -219,4 +220,59 @@ func TestVerifyStringRecordsPrefixMatchesTail(t *testing.T) {
 			require.Equal(t, slowDiagnostic, fastDiagnostic, name)
 		}
 	}
+}
+
+func paddedStringRecords() ([]byte, SectionMeta, StringRecordSpec) {
+	const stride, records = 8, 200
+	buffer := make([]byte, records*stride)
+	meta := SectionMeta{Count: records, ByteLength: uint32(len(buffer)), Stride: stride, Present: true}
+	return buffer, meta, StringRecordSpec{
+		Stride:      stride,
+		SectionID:   2,
+		PadOffsets:  [4]uint32{4},
+		PadLengths:  [4]uint32{4},
+		PadCount:    1,
+		BoundedMask: 0x555555,
+	}
+}
+
+func TestVerifyStringRecordsChecksPaddingOutsideTheMask(t *testing.T) {
+	t.Parallel()
+	buffer, meta, spec := paddedStringRecords()
+	require.NoError(t, VerifyStringRecords1(buffer, meta, spec, 10, nil, nil))
+	buffer[10*spec.Stride+4] = 0xff
+	require.ErrorIs(t, VerifyStringRecords1(buffer, meta, spec, 10, nil, nil), ErrNonCanonical)
+}
+
+func TestVerifyStringRecordsReportsInvalidLayout(t *testing.T) {
+	t.Parallel()
+	const (
+		layoutMessage = "string record layout is invalid"
+		strideMessage = "record stride narrower than string record layout"
+	)
+	for _, testCase := range []struct {
+		change  func(*SectionMeta, *StringRecordSpec)
+		name    string
+		message string
+	}{
+		{name: "string outside the record", message: layoutMessage, change: func(_ *SectionMeta, spec *StringRecordSpec) { spec.StrOffsets[0] = spec.Stride - 2 }},
+		{name: "padding outside the record", message: layoutMessage, change: func(_ *SectionMeta, spec *StringRecordSpec) { spec.PadOffsets[0] = spec.Stride }},
+		{name: "zero layout stride", message: layoutMessage, change: func(_ *SectionMeta, spec *StringRecordSpec) { spec.Stride = 0 }},
+		{name: "narrow table stride", message: strideMessage, change: func(meta *SectionMeta, _ *StringRecordSpec) { meta.Stride = 4 }},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+			buffer, meta, spec := paddedStringRecords()
+			testCase.change(&meta, &spec)
+			var diagnostic VerifyDiagnostic
+			require.ErrorIs(t, VerifyStringRecords1(buffer, meta, spec, 10, nil, &diagnostic), ErrInvalidValue)
+			require.Equal(t, testCase.message, diagnostic.Message)
+		})
+	}
+}
+
+func TestScanCompatibleStringGroupsRejectsHugeStride(t *testing.T) {
+	t.Parallel()
+	buffer, _, spec := paddedStringRecords()
+	require.Zero(t, scanCompatibleStringGroups(buffer, &spec, 1, math.MaxInt/2, 10))
 }

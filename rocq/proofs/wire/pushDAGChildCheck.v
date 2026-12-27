@@ -43,6 +43,7 @@ Local Definition pushDAG_post
   (Sem.result_int_at 1 results = 0%Z /\ Sem.result_bool_at 0 results = true ->
    (RSE.wrap_u 64%Z (Sem.int args "id") <
     RSE.wrap_u 64%Z (RSE.length (Sem.seq args "visitState"))%Z)%Z /\
+   (0 <= Sem.int args "id" < RSE.length (Sem.seq args "visitState"))%Z /\
    (RSE.index (Sem.seq args "visitState") (Sem.int args "id") = 0)%Z).
 
 (**
@@ -95,14 +96,23 @@ Proof.
             [ lia
             | split;
               [ lia
-              | destruct ((0 <=? _) && (_ <? _))%bool;
+              | split; [lia |]; destruct ((0 <=? _) && (_ <? _))%bool;
                 [ assumption | reflexivity ] ] ] ] ]. }
   destruct Hall as (Hholds & Hnopanic & _).
   split; [| split].
   - intros args results Hpre Hrun.
-    exact (proj1 (Hholds args results Hpre Hrun)).
+    destruct (Z_ge_dec (wrap_u 64 (Sem.int args "id"))
+      (wrap_u 64 (RSE.length (Sem.seq args "visitState")))) as [Hge | Hlt].
+    + right. split; [exact Hge |].
+      exact (proj1 (Hholds args results Hpre Hrun) Hge).
+    + left. exact Hlt.
   - intros args results Hpre Hrun.
-    exact (proj2 (Hholds args results Hpre Hrun)).
+    destruct (Z.eq_dec (Sem.result_int_at 1 results) 0) as [Herr | Herr].
+    + destruct (Sem.result_bool_at 0 results) eqn:Hpush.
+      * right. split; [auto |].
+        exact (proj2 (Hholds args results Hpre Hrun) (conj Herr Hpush)).
+      * left. right. split; [assumption | discriminate].
+    + left. left. exact Herr.
   - exact Hnopanic.
 Qed.
 

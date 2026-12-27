@@ -147,20 +147,21 @@ Qed.
 (**
   [readEnumBits_contract] establishes the full contract for [wire.readEnumBits],
   including panic-freedom.
+
+  Each old read of [data] also needs its index to be valid at entry. The bound on the
+  width supplies all of these facts before decoding.
 *)
 Theorem readEnumBits_contract : subject_goal.
 Proof.
   destruct readEnum_all as (Hholds & Hnopanic & _).
   split; [| split; [| split; [| split]]].
-  - intros args heap results finalHeap Hpre Hrun.
-    exact (proj1 (Hholds args heap results finalHeap Hpre Hrun)).
-  - intros args heap results finalHeap Hpre Hrun.
-    exact (proj1 (proj2 (Hholds args heap results finalHeap Hpre Hrun))).
-  - intros args heap results finalHeap Hpre Hrun.
-    exact (proj1 (proj2 (proj2 (Hholds args heap results finalHeap Hpre Hrun)))).
-  - intros args heap results finalHeap Hpre Hrun.
-    exact (proj2 (proj2 (proj2 (Hholds args heap results finalHeap Hpre Hrun)))).
-  - exact Hnopanic.
+  5: exact Hnopanic.
+  all: intros args heap results finalHeap Hpre Hrun Hwidth;
+    destruct (Hholds args heap results finalHeap Hpre Hrun) as (H1 & H2 & H4 & H8);
+    destruct Hpre as (_ & (Hlen & _) & _);
+    repeat split;
+    first [exact (H1 Hwidth) | exact (H2 Hwidth) | exact (H4 Hwidth) |
+           exact (H8 Hwidth) | lia].
 Qed.
 
 (**

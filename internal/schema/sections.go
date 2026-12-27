@@ -262,7 +262,11 @@ func assignSections(definition *Schema) []Diagnostic {
 	if definition.diagnosticsExceeded(diagnostics) {
 		return diagnostics
 	}
-	if len(vectors) > maximumSections-len(definition.Records) {
+	hiddenSections := 0
+	if definition.UsesValue {
+		hiddenSections = valueSectionCount
+	}
+	if len(vectors)+hiddenSections > maximumSections-len(definition.Records) {
 		return append(diagnostics, newErrorDiagnostic(CodeLimit, definition.Position, "vector count exceeds available section IDs"))
 	}
 

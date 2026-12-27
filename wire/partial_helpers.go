@@ -376,7 +376,7 @@ func PartialRecordRawAt(
 	if end > uint64(len(section.buffer)) || start > math.MaxUint32 {
 		return nil, 0, 0, false
 	}
-	return section.buffer[start:end], uint32(min(start, math.MaxUint32)), section.descriptor.RecordStride, true
+	return section.buffer[start:end], uint32(start), section.descriptor.RecordStride, true
 }
 
 // PartialRefRawAt validates and borrows the epoch-0 bytes of a referenced record.

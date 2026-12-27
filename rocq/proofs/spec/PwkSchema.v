@@ -194,7 +194,12 @@ Inductive pwk_field_kind : Type :=
   (**
     [FKMap] represents a key-sorted map reference field.
   *)
-  | FKMap.
+  | FKMap
+
+  (**
+    [FKValue] represents a dynamic value reference field pointing into the value node table.
+  *)
+  | FKValue.
 
 (**
   [pwk_graph_kind] classifies the ownership and traversal kind of a record.

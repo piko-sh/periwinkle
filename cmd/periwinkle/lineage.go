@@ -38,6 +38,9 @@ import (
 )
 
 const (
+	// lineageReadBatch bounds one directory read even for the largest entry limit.
+	lineageReadBatch = 256
+
 	// defaultMaxLineageDirectoryEntries limits directory entries scanned by default.
 	defaultMaxLineageDirectoryEntries = 1024
 
@@ -98,6 +101,10 @@ type lineageOptions struct {
 // Takes flagSet (*flag.FlagSet) which holds the parsed command flags.
 //
 // Returns bool which reports whether the settings are usable.
+//
+//rocq:requires self != nil && flagSet != nil claim=P-LINEAGE-CAPS
+//rocq:ensures self.maxRevisions <= 0 || self.maxDirectoryEntries <= 0 ==> !result claim=P-LINEAGE-CAPS
+//rocq:ensures self.packageName == "_" ==> !result claim=P-LINEAGE-CAPS
 func (o *lineageOptions) validate(flagSet *flag.FlagSet) bool {
 	if o.packageName != "" && (!token.IsIdentifier(o.packageName) || o.packageName == "_") {
 		fmt.Fprintf(flagSet.Output(), "periwinkle %s: invalid package name %q for --pkg\n", flagSet.Name(), o.packageName)
@@ -131,6 +138,8 @@ type discoveredRevision struct {
 // Takes flagSet (*flag.FlagSet) which holds the command flags.
 // Takes lineage (*bool) which receives the flag selecting lineage mode.
 // Takes options (*lineageOptions) which receives the configured input limits.
+//
+//rocq:requires flagSet != nil && lineage != nil && options != nil claim=P-LINEAGE-CAPS
 func registerLineageFlags(
 	flagSet *flag.FlagSet,
 	lineage *bool,
@@ -151,6 +160,10 @@ func registerLineageFlags(
 //
 // Returns bool which reports whether the path identifies a directory.
 // Returns error which reports a path inspection failure.
+//
+//rocq:fixture tempdir rootDirectory
+//rocq:ensures targetPath == "" ==> !result.0 && result.1 == nil claim=P-LINEAGE-CONFINEMENT
+//rocq:ensures result.1 != nil ==> !result.0 claim=P-LINEAGE-CONFINEMENT
 func statPathConfined(rootDirectory, targetPath string) (bool, error) {
 	if targetPath == "" {
 		return false, nil
@@ -168,6 +181,9 @@ func statPathConfined(rootDirectory, targetPath string) (bool, error) {
 //
 // Returns bool which reports whether the path identifies a directory.
 // Returns error which reports a path inspection failure.
+//
+//rocq:fixture tempdir rootDirectory
+//rocq:ensures result.1 != nil ==> !result.0 claim=P-LINEAGE-CONFINEMENT
 func statPathInRoot(rootDirectory, targetPath string) (bool, error) {
 	factory, absoluteRoot, err := newStrictRootFactory(rootDirectory)
 	if err != nil {
@@ -184,7 +200,7 @@ func statPathInRoot(rootDirectory, targetPath string) (bool, error) {
 	metadata, statErr := sandbox.Lstat(relativePath)
 	closeErr := sandbox.Close()
 	if statErr != nil {
-		if errors.Is(statErr, fs.ErrNotExist) {
+		if onlyFileError(statErr, fs.ErrNotExist) {
 			return false, closeErr
 		}
 		return false, errors.Join(statErr, closeErr)
@@ -201,13 +217,16 @@ func statPathInRoot(rootDirectory, targetPath string) (bool, error) {
 //
 // Returns bool which reports whether the path identifies a directory.
 // Returns error which reports a path inspection failure.
+//
+//rocq:fixture tempdir targetPath
+//rocq:ensures result.0 ==> result.1 == nil claim=P-LINEAGE-CONFINEMENT
 func statPathDirect(targetPath string) (bool, error) {
 	root, absolutePath, err := implicitRoot(targetPath)
 	if err != nil {
 		return false, err
 	}
 	isDirectory, err := statPathInRoot(root, absolutePath)
-	if errors.Is(err, fs.ErrNotExist) {
+	if onlyFileError(err, fs.ErrNotExist) {
 		return false, nil
 	}
 	return isDirectory, err
@@ -220,6 +239,11 @@ func statPathDirect(targetPath string) (bool, error) {
 //
 // Returns int which counts paths identifying directories.
 // Returns error which reports a path inspection failure.
+//
+//rocq:fixture tempdir rootDirectory
+//rocq:requires ctx != nil claim=P-LINEAGE-CONFINEMENT
+//rocq:ensures 0 <= result.0 && result.0 <= len(paths) claim=P-LINEAGE-CONFINEMENT
+//rocq:ensures result.1 != nil ==> result.0 == 0 claim=P-LINEAGE-CONFINEMENT
 func countDirectoryPaths(ctx context.Context, rootDirectory string, paths []string) (int, error) {
 	directoryCount := 0
 	for _, targetPath := range paths {
@@ -245,6 +269,9 @@ func countDirectoryPaths(ctx context.Context, rootDirectory string, paths []stri
 //
 // Returns safedisk.Sandbox which the caller must close.
 // Returns error which reports a path or sandbox creation failure.
+//
+//rocq:generator string generateUnavailableDirectory
+//rocq:ensures directory == "" ==> result.1 != nil claim=P-LINEAGE-CONFINEMENT
 func openLineageSandbox(rootDirectory, directory string) (safedisk.Sandbox, error) {
 	if directory == "" {
 		return nil, fmt.Errorf("%w: empty directory path", errNotDirectory)
@@ -261,23 +288,101 @@ func openLineageSandbox(rootDirectory, directory string) (safedisk.Sandbox, erro
 
 // readDirectoryBounded rejects directories with more than maxEntries entries.
 //
+// Unlike safedisk.ReadDirLimit, it returns a close failure instead of only logging it. It
+// also reports a cancellation that arrives while the directory closes.
+//
 // Takes sandbox (safedisk.Sandbox) which controls file access.
 // Takes maxEntries (int) which caps the number of directory entries.
 //
 // Returns []fs.DirEntry which lists entries in directory order.
 // Returns error which reports open, read, limit, cancellation or close failures.
-func readDirectoryBounded(ctx context.Context, sandbox safedisk.Sandbox, maxEntries int) ([]fs.DirEntry, error) {
+//
+//rocq:requires ctx != nil claim=P-LINEAGE-CAPS
+//rocq:ensures result.1 != nil ==> len(result.0) == 0 claim=P-LINEAGE-CAPS
+//rocq:ensures maxEntries > 0 ==> len(result.0) <= maxEntries claim=P-LINEAGE-CAPS
+//rocq:ensures maxEntries <= 0 || sandbox == nil ==> result.1 != nil claim=P-LINEAGE-CAPS
+func readDirectoryBounded(ctx context.Context, sandbox safedisk.Sandbox, maxEntries int) (entries []fs.DirEntry, err error) {
 	if maxEntries <= 0 {
 		return nil, fmt.Errorf("%w: invalid directory entry limit %d", errTooManyDirectoryEntries, maxEntries)
 	}
-	entries, err := safedisk.ReadDirLimit(ctx, sandbox, ".", maxEntries)
-	if errors.Is(err, safedisk.ErrDirectoryExceedsLimit) {
-		return nil, fmt.Errorf("%w (max %d): %w", errTooManyDirectoryEntries, maxEntries, err)
+	if err := context.Cause(ctx); err != nil {
+		return nil, err
 	}
+	if sandbox == nil {
+		return nil, periwinkle.ErrNilRoot
+	}
+	directory, err := sandbox.Open(".")
 	if err != nil {
 		return nil, err
 	}
-	return entries, nil
+	defer func() {
+		if directory == nil {
+			return
+		}
+		if closeErr := directory.Close(); closeErr != nil {
+			entries = nil
+			err = errors.Join(err, closeErr)
+		}
+		if cause := context.Cause(ctx); cause != nil && !errors.Is(err, cause) {
+			entries = nil
+			err = errors.Join(err, cause)
+		}
+	}()
+	if directory == nil {
+		return nil, fs.ErrInvalid
+	}
+	return collectLineageEntries(ctx, directory, maxEntries)
+}
+
+// collectLineageEntries reads an open directory in pages until its end.
+//
+// Each page asks for one entry more than the limit allows, so a directory that is too
+// large is found without reading all of it. Unlike safedisk.ReadDirLimit, it rejects a nil
+// entry and reports an error that is joined with io.EOF.
+//
+// Takes directory (safedisk.FileHandle) which supplies the entries. The caller closes it.
+// Takes maxEntries (int) which caps the number of directory entries.
+//
+// Returns []fs.DirEntry which lists entries in directory order.
+// Returns error which reports read, limit or cancellation failures, or a directory that
+// keeps returning no entries.
+//
+//rocq:requires ctx != nil && directory != nil && maxEntries > 0 claim=P-LINEAGE-CAPS
+//rocq:ensures len(result.0) <= maxEntries claim=P-LINEAGE-CAPS
+//rocq:ensures result.1 != nil ==> len(result.0) == 0 claim=P-LINEAGE-CAPS
+func collectLineageEntries(ctx context.Context, directory safedisk.FileHandle, maxEntries int) ([]fs.DirEntry, error) {
+	var entries []fs.DirEntry
+	empty := 0
+	for empty < maxEmptyReads {
+		remaining := maxEntries - len(entries)
+		page, err := directory.ReadDir(min(remaining, lineageReadBatch-1) + 1)
+		var failure error
+		if err != nil && !onlyFileError(err, io.EOF) {
+			failure = fmt.Errorf("read lineage directory: %w", err)
+		}
+		if len(page) > remaining {
+			failure = errors.Join(failure, fmt.Errorf("%w (max %d): %w", errTooManyDirectoryEntries, maxEntries, safedisk.ErrDirectoryExceedsLimit))
+		}
+		if cause := context.Cause(ctx); cause != nil {
+			failure = errors.Join(failure, cause)
+		}
+		switch {
+		case failure != nil:
+			return nil, failure
+		case slices.Contains(page, nil):
+			return nil, fs.ErrInvalid
+		}
+		entries = append(entries, page...)
+		if err != nil {
+			return entries, nil
+		}
+		if len(page) == 0 {
+			empty++
+		} else {
+			empty = 0
+		}
+	}
+	return nil, io.ErrNoProgress
 }
 
 // parseRevisionFilename parses a canonical v<N>[_<label>].pwk revision filename.
@@ -288,6 +393,7 @@ func readDirectoryBounded(ctx context.Context, sandbox safedisk.Sandbox, maxEntr
 // Returns bool which reports whether the filename is valid.
 //
 //rocq:allocates 0 claim=P-PERF-ZEROALLOC
+//rocq:generator string generateRevisionFilename
 //rocq:terminates claim=P-LINEAGE-CONFINEMENT
 //rocq:ensures len(name) < minimumRevisionNameLength ==> !result.1 claim=P-LINEAGE-CONFINEMENT
 //rocq:ensures result.1 ==> result.0 >= 1 claim=P-LINEAGE-CONFINEMENT
@@ -337,7 +443,6 @@ func parseRevisionFilename(name string) (uint32, bool) {
 //
 // Returns bool which reports whether the byte is permitted in a revision label.
 //
-//rocq:inline claim=P-PERF-INLINE
 //rocq:allocates 0 claim=P-PERF-ZEROALLOC
 //rocq:nopanic claim=P-LINEAGE-CONFINEMENT
 //rocq:ensures result == (('a' <= symbol && symbol <= 'z') || ('A' <= symbol && symbol <= 'Z') || ('0' <= symbol && symbol <= '9') || symbol == '_' || symbol == '-') claim=P-LINEAGE-CONFINEMENT
@@ -358,11 +463,19 @@ func isRevisionLabelByte(symbol byte) bool {
 //
 // Returns []discoveredRevision which lists revision files in ascending version order.
 // Returns error which reports invalid revisions, limits or access failures.
+//
+//rocq:requires ctx != nil claim=P-LINEAGE-CAPS
+//rocq:ensures maxEntries <= 0 || maxRevisions <= 0 ==> result.1 != nil claim=P-LINEAGE-CAPS
+//rocq:ensures result.1 != nil ==> len(result.0) == 0 claim=P-LINEAGE-CAPS
+//rocq:ensures result.1 == nil ==> len(result.0) > 0 && len(result.0) <= min(maxEntries,maxRevisions) claim=P-LINEAGE-CAPS
 func discoverLineageRevisions(ctx context.Context,
 	sandbox safedisk.Sandbox,
 	maxEntries int,
 	maxRevisions int,
 ) ([]discoveredRevision, error) {
+	if maxRevisions <= 0 {
+		return nil, fmt.Errorf("%w: invalid revision limit %d", periwinkle.ErrTooManyRevisions, maxRevisions)
+	}
 	entries, err := readDirectoryBounded(ctx, sandbox, maxEntries)
 	if err != nil {
 		return nil, err
@@ -403,6 +516,9 @@ func discoverLineageRevisions(ctx context.Context,
 // Returns discoveredRevision which identifies the revision when accepted.
 // Returns bool which reports whether the entry is a revision.
 // Returns error which reports an unsafe entry or invalid revision filename.
+//
+//rocq:requires sandbox != nil && entry != nil claim=P-LINEAGE-CONFINEMENT
+//rocq:ensures result.1 ==> result.2 == nil && result.0.version > 0 claim=P-LINEAGE-CONFINEMENT
 func validateDiscoveredEntry(
 	sandbox safedisk.Sandbox,
 	entry fs.DirEntry,
@@ -434,6 +550,8 @@ func validateDiscoveredEntry(
 // Takes name (string) which identifies the file.
 //
 // Returns error which reports a non-regular directory entry.
+//
+//rocq:ensures (mode & fs.ModeType == 0) == (result == nil) claim=P-LINEAGE-CONFINEMENT
 func verifyRegularEntryType(mode fs.FileMode, name string) error {
 	if mode&fs.ModeSymlink != 0 {
 		return fmt.Errorf(wrappedPathFormat, safedisk.ErrSymlinkNotAllowed, name)
@@ -449,6 +567,9 @@ func verifyRegularEntryType(mode fs.FileMode, name string) error {
 // Takes discovered ([]discoveredRevision) which lists the discovered revisions.
 //
 // Returns error which reports a duplicate version or a gap in the sequence.
+//
+//rocq:ensures len(discovered) == 0 ==> result != nil claim=P-LINEAGE-CONFINEMENT
+//rocq:ensures len(discovered) == 1 ==> result == nil claim=P-LINEAGE-CONFINEMENT
 func validateDiscoveredOrder(discovered []discoveredRevision) error {
 	if len(discovered) == 0 {
 		return errEmptyLineageDirectory
@@ -491,6 +612,8 @@ func validateDiscoveredOrder(discovered []discoveredRevision) error {
 //
 // Returns *periwinkle.Lineage which contains the ordered schema revisions.
 // Returns error which reports directory, parsing, limit or revision errors.
+//
+//rocq:requires ctx != nil claim=P-LINEAGE-CONFINEMENT
 func loadLineageDirectory(ctx context.Context, directory string, options lineageOptions) (*periwinkle.Lineage, error) {
 	sandbox, err := openLineageSandbox(options.rootDirectory, directory)
 	if err != nil {
@@ -515,6 +638,8 @@ func loadLineageDirectory(ctx context.Context, directory string, options lineage
 //
 // Returns *periwinkle.Lineage which contains the ordered schema revisions.
 // Returns error which reports invalid revisions, access failures or cancellation.
+//
+//rocq:requires ctx != nil && sandbox != nil claim=P-LINEAGE-CONFINEMENT
 func loadLineageFromSandbox(ctx context.Context,
 	sandbox safedisk.Sandbox,
 	directory string,
@@ -541,6 +666,8 @@ func loadLineageFromSandbox(ctx context.Context,
 //
 // Returns []periwinkle.LineageRevision which pairs parsed schemas with their versions.
 // Returns error which reports read, parsing, limit or cancellation failures.
+//
+//rocq:requires ctx != nil && sandbox != nil claim=P-LINEAGE-CAPS
 func readAndParseLineageRevisions(ctx context.Context,
 	sandbox safedisk.Sandbox,
 	directory string,
@@ -584,8 +711,13 @@ func readAndParseLineageRevisions(ctx context.Context,
 // Takes err (error) which supplies the error to classify.
 //
 // Returns int which gives the command exit status.
+//
+//rocq:ensures result == exitFailure || result == exitInternal claim=P-CLI-EXIT
+//rocq:ensures err == nil ==> result == exitInternal claim=P-CLI-EXIT
 func classifyLineageError(err error) int {
 	switch {
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		return exitInternal
 	case errors.Is(err, errNotDirectory),
 		errors.Is(err, errEmptyLineageDirectory),
 		errors.Is(err, errInvalidRevisionFilename),
@@ -613,6 +745,7 @@ func classifyLineageError(err error) int {
 // diagnostic or exitInternal when vetting itself fails or is cancelled.
 //
 //rocq:ensures result == exitSuccess || result == exitFailure || result == exitInternal claim=P-CLI-EXIT
+//rocq:ensures lineage == nil ==> result == exitInternal claim=P-CLI-EXIT
 func reportLineageDiagnostics(ctx context.Context,
 	lineage *periwinkle.Lineage,
 	stderr io.Writer,
@@ -623,7 +756,11 @@ func reportLineageDiagnostics(ctx context.Context,
 		fmt.Fprintf(stderr, "periwinkle: %v\n", err)
 		return exitInternal
 	}
-	if printDiagnostics(ctx, diagnostics, stderr) {
+	failed := printDiagnostics(ctx, diagnostics, stderr)
+	if ctx.Err() != nil {
+		return exitInternal
+	}
+	if failed {
 		return exitFailure
 	}
 	return exitSuccess
@@ -635,6 +772,8 @@ func reportLineageDiagnostics(ctx context.Context,
 // Takes stderr (io.Writer) which receives diagnostics.
 //
 // Returns bool which reports a fatal diagnostic or cancellation.
+//
+//rocq:requires ctx != nil && stderr != nil claim=P-CLI-EXIT
 func printDiagnostics(ctx context.Context, diagnostics []periwinkle.Diagnostic, stderr io.Writer) bool {
 	hasError := false
 	for index := range diagnostics {
@@ -646,7 +785,7 @@ func printDiagnostics(ctx context.Context, diagnostics []periwinkle.Diagnostic, 
 			hasError = true
 		}
 	}
-	return hasError
+	return hasError || ctx.Err() != nil
 }
 
 // runVetLineage loads and semantically vets a multi-revision lineage directory.
@@ -656,6 +795,8 @@ func printDiagnostics(ctx context.Context, diagnostics []periwinkle.Diagnostic, 
 // Takes stderr (io.Writer) which receives diagnostics.
 //
 // Returns int which gives the command exit status.
+//
+//rocq:requires ctx != nil && stderr != nil claim=P-CLI-EXIT
 func runVetLineage(ctx context.Context, directory string, options lineageOptions, stderr io.Writer) int {
 	lineage, err := loadLineageDirectory(ctx, directory, options)
 	if err != nil {
@@ -673,6 +814,8 @@ func runVetLineage(ctx context.Context, directory string, options lineageOptions
 // Takes stderr (io.Writer) which receives diagnostics.
 //
 // Returns int which gives the command exit status.
+//
+//rocq:requires ctx != nil && stderr != nil && (!configuration.diff || stdout != nil) claim=P-CLI-EXIT
 func runGenerateLineage(ctx context.Context,
 	configuration generateFlags,
 	directory string,
@@ -686,12 +829,7 @@ func runGenerateLineage(ctx context.Context,
 	generateOptions := configuration.generateOptions(configuration.maxGeneratedTotalBytes)
 	result, generationErr := periwinkle.GenerateLineageWithDiagnosticsContext(ctx, lineage, generateOptions...)
 	if generationErr != nil {
-		if vetErr, ok := errors.AsType[*periwinkle.VetError](generationErr); ok {
-			printDiagnostics(ctx, vetErr.Diagnostics, stderr)
-			return exitFailure
-		}
-		fmt.Fprintf(stderr, "periwinkle generate: %s: %v\n", directory, generationErr)
-		return configuration.classifyGenerationError(generationErr)
+		return configuration.reportGenerationError(ctx, directory, generationErr, stderr)
 	}
 	printDiagnostics(ctx, result.Diagnostics, stderr)
 	return publishGeneratedFiles(ctx, configuration, result.Files, stdout, stderr)
@@ -704,6 +842,8 @@ func runGenerateLineage(ctx context.Context,
 // Takes stderr (io.Writer) which receives diagnostics.
 //
 // Returns int which gives the command exit status.
+//
+//rocq:requires ctx != nil && stderr != nil claim=P-CLI-EXIT
 func runCompatibilityLineageSingle(ctx context.Context,
 	directory string,
 	options lineageOptions,
@@ -726,6 +866,8 @@ func runCompatibilityLineageSingle(ctx context.Context,
 // Takes stderr (io.Writer) which receives diagnostics.
 //
 // Returns int which gives the command exit status.
+//
+//rocq:requires ctx != nil && stderr != nil claim=P-CLI-EXIT
 func runCompatibilityLineageCompare(ctx context.Context,
 	oldDirectory string,
 	newDirectory string,
@@ -775,6 +917,8 @@ func runCompatibilityLineageCompare(ctx context.Context,
 // fails or is cancelled.
 //
 //rocq:ensures result == exitSuccess || result == exitFailure || result == exitInternal claim=P-CLI-EXIT
+//rocq:ensures len(oldRevisions) == 0 ==> result != exitFailure claim=P-CLI-EXIT
+//rocq:ensures len(oldRevisions) > 0 && len(newByVersion) == 0 ==> result != exitSuccess claim=P-CLI-EXIT
 func checkPreservedRevisions(ctx context.Context,
 	oldRevisions []periwinkle.LineageRevision,
 	newByVersion map[uint32]*periwinkle.Schema,
@@ -806,9 +950,15 @@ func checkPreservedRevisions(ctx context.Context,
 			return exitInternal
 		}
 		for errorIndex := range compatibilityErrors {
+			if ctx.Err() != nil {
+				return exitInternal
+			}
 			fmt.Fprintf(stderr, "V%d: %s\n", oldRevision.Version, compatibilityErrors[errorIndex].String())
 			code = exitFailure
 		}
+	}
+	if ctx.Err() != nil {
+		return exitInternal
 	}
 	return code
 }

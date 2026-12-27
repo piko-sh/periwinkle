@@ -16,7 +16,7 @@
 // oppression. We built this to empower people, not to enable those who would
 // strip others of their rights and dignity.
 
-//go:build unix || (js && wasm) || wasip1
+//go:build unix
 
 package periwinkle
 
@@ -38,6 +38,8 @@ const (
 // Takes info (fs.FileInfo) which holds the metadata from Lstat.
 //
 // Returns error which wraps ErrInvalidPath when the link count is absent or unsafe.
+//
+//rocq:requires info != nil claim=P-FS-CONFINED
 func validateOutputLinks(_ *os.Root, target string, info fs.FileInfo) error {
 	stat, ok := info.Sys().(*syscall.Stat_t)
 	if !ok || stat == nil || stat.Nlink != 1 {

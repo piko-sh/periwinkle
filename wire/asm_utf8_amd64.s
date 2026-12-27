@@ -25,6 +25,8 @@
 // utf8ValidateAVX2 validates UTF-8 bytes and reports whether all bytes are ASCII.
 //
 //rocq:abi go
+//rocq:premise data_min data_len >= 32
+//rocq:premise data_no_wrap data_base + data_len >= data_base
 //rocq:preserves BP
 //rocq:writes none
 //rocq:terminates
@@ -209,6 +211,8 @@ GLOBL utf8Incomplete32<>(SB), RODATA|NOPTR, $32
 // utf8ValidateAVX512 validates UTF-8 bytes in 64-byte chunks and reports whether all bytes are ASCII.
 //
 //rocq:abi go
+//rocq:premise data_min data_len >= 64
+//rocq:premise data_no_wrap data_base + data_len >= data_base
 //rocq:preserves BP
 //rocq:writes none
 //rocq:terminates

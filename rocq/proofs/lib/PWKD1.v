@@ -108,6 +108,12 @@ Definition kind_record : Z := 15.
 Definition kind_tagged : Z := 16.
 
 (**
+  [kind_time] tags a timestamp (8-byte big-endian Unix nanos plus 4-byte big-endian
+  zone offset seconds).
+*)
+Definition kind_time : Z := 17.
+
+(**
   [root_prefix] is ["PWKD\x01R"], starting every v1 root digest input.
 *)
 Definition root_prefix : list Z := [80; 87; 75; 68; 1; 82].
@@ -691,7 +697,13 @@ Inductive Node : Type :=
   (**
     [NTagged] represents a union variant tag paired with its payload node.
   *)
-  | NTagged : Z -> Node -> Node.
+  | NTagged : Z -> Node -> Node
+
+  (**
+    [NTime] represents a timestamp as unsigned 64-bit nanos bit pattern and unsigned
+    32-bit zone offset bit pattern.
+  *)
+  | NTime   : Z -> Z -> Node.
 
 (**
   [node_wf] enforces the PWKD1 range and length bounds on a [Node].
@@ -735,6 +747,8 @@ Fixpoint node_wf (node : Node) : Prop :=
          end) fields
   | NTagged tag payload =>
       0 <= tag < u64_bound /\ node_wf payload
+  | NTime nanos offset =>
+      0 <= nanos < u64_bound /\ 0 <= offset < u32_bound
   end.
 
 (**
@@ -783,6 +797,8 @@ Fixpoint encode_node (node : Node) : list Z :=
          end) fields
   | NTagged tag payload =>
       kind_tagged :: uvarint tag ++ encode_node payload
+  | NTime nanos offset =>
+      kind_time :: encode_u64_be nanos ++ encode_u32_be offset
   end.
 
 (**
@@ -825,13 +841,14 @@ Lemma Node_ind_nested :
     (forall digest, P (NLink digest)) ->
     (forall fields, Forall (fun fv => P (snd fv)) fields -> P (NRecord fields)) ->
     (forall tag payload, P payload -> P (NTagged tag payload)) ->
+    (forall nanos offset, P (NTime nanos offset)) ->
     forall n, P n.
 Proof.
   intros P Hunit Hbool Huint Hnint Hflt Hraw32 Hraw64 Hstr Hbytes
-    Hlist Hmap Hlink Hrec Htag.
+    Hlist Hmap Hlink Hrec Htag Htime.
   fix IH 1.
   intros [| b | v | m | bits | bits | bits | bs | bs
-          | items | entries | digest | fields | tag payload].
+          | items | entries | digest | fields | tag payload | nanos offset].
   - exact Hunit.
   - exact (Hbool b).
   - exact (Huint v).
@@ -850,11 +867,14 @@ Proof.
     induction fields as [| [fid v] fs IHfs]; constructor; [apply IH | exact IHfs].
   - apply Htag.
     apply IH.
+  - exact (Htime nanos offset).
 Qed.
 
 (**
   [encode_node_prefix_free] proves that PWKD1 node encodings are prefix-free and
   injective across all 15 node kinds.
+
+  The proof has one case for each constructor of [Node], in declaration order.
 
   Takes [n1] ([Node]) which is the first well-formed node.
   Takes [n2] ([Node]) which is the second well-formed node.
@@ -871,73 +891,65 @@ Proof.
   intros n1.
   induction n1 as
     [ | b1 | v1 | m1 | bits1 | bits1 | bits1 | bs1 | bs1
-    | items1 IHitems | entries1 IHentries | d1 | fields1 IHfields | tag1 p1 IHp]
+    | items1 IHitems | entries1 IHentries | d1 | fields1 IHfields | tag1 p1 IHp | nanos1 off1]
     using Node_ind_nested;
     intros n2 r1 r2 Hwf1 Hwf2 Heq;
     destruct n2 as
       [ | b2 | v2 | m2 | bits2 | bits2 | bits2 | bs2 | bs2
-      | items2 | entries2 | d2 | fields2 | tag2 p2];
+      | items2 | entries2 | d2 | fields2 | tag2 p2 | nanos2 off2];
     try (destruct b1; cbn [encode_node app] in Heq;
          try destruct b2; cbn [encode_node app] in Heq;
          unfold kind_unit, kind_false, kind_true, kind_uint, kind_nint,
                 kind_float, kind_raw32, kind_raw64, kind_string, kind_bytes,
-                kind_list, kind_map, kind_link, kind_record, kind_tagged in Heq;
+                kind_list, kind_map, kind_link, kind_record, kind_tagged, kind_time in Heq;
          discriminate Heq);
     try (destruct b2; cbn [encode_node app] in Heq;
          unfold kind_unit, kind_false, kind_true, kind_uint, kind_nint,
                 kind_float, kind_raw32, kind_raw64, kind_string, kind_bytes,
-                kind_list, kind_map, kind_link, kind_record, kind_tagged in Heq;
+                kind_list, kind_map, kind_link, kind_record, kind_tagged, kind_time in Heq;
          discriminate Heq);
     try (cbn [encode_node app] in Heq;
          unfold kind_unit, kind_false, kind_true, kind_uint, kind_nint,
                 kind_float, kind_raw32, kind_raw64, kind_string, kind_bytes,
-                kind_list, kind_map, kind_link, kind_record, kind_tagged in Heq;
+                kind_list, kind_map, kind_link, kind_record, kind_tagged, kind_time in Heq;
          discriminate Heq).
-  - (* NUnit *)
-    cbn [encode_node app] in Heq.
+  - cbn [encode_node app] in Heq.
     injection Heq as ->.
     split; reflexivity.
-  - (* NBool *)
-    destruct b1, b2; cbn [encode_node app] in Heq;
+  - destruct b1, b2; cbn [encode_node app] in Heq;
       unfold kind_false, kind_true in Heq; try discriminate Heq;
       injection Heq as ->; split; reflexivity.
-  - (* NUint *)
-    cbn [encode_node app] in Heq.
+  - cbn [encode_node app] in Heq.
     assert (Htail : uvarint v1 ++ r1 = uvarint v2 ++ r2)
       by exact (f_equal (@tl Z) Heq).
     apply uvarint_prefix_free in Htail; [| exact Hwf1 | exact Hwf2].
     destruct Htail as [-> ->].
     split; reflexivity.
-  - (* NNint *)
-    cbn [encode_node app] in Heq.
+  - cbn [encode_node app] in Heq.
     assert (Htail : uvarint m1 ++ r1 = uvarint m2 ++ r2)
       by exact (f_equal (@tl Z) Heq).
     apply uvarint_prefix_free in Htail; [| exact Hwf1 | exact Hwf2].
     destruct Htail as [-> ->].
     split; reflexivity.
-  - (* NFloat *)
-    cbn [encode_node app] in Heq.
+  - cbn [encode_node app] in Heq.
     assert (Htail : encode_u64_be bits1 ++ r1 = encode_u64_be bits2 ++ r2)
       by exact (f_equal (@tl Z) Heq).
     apply encode_u64_be_prefix_free in Htail; [| exact Hwf1 | exact Hwf2].
     destruct Htail as [-> ->].
     split; reflexivity.
-  - (* NRaw32 *)
-    cbn [encode_node app] in Heq.
+  - cbn [encode_node app] in Heq.
     assert (Htail : encode_u32_be bits1 ++ r1 = encode_u32_be bits2 ++ r2)
       by exact (f_equal (@tl Z) Heq).
     apply encode_u32_be_prefix_free in Htail; [| exact Hwf1 | exact Hwf2].
     destruct Htail as [-> ->].
     split; reflexivity.
-  - (* NRaw64 *)
-    cbn [encode_node app] in Heq.
+  - cbn [encode_node app] in Heq.
     assert (Htail : encode_u64_be bits1 ++ r1 = encode_u64_be bits2 ++ r2)
       by exact (f_equal (@tl Z) Heq).
     apply encode_u64_be_prefix_free in Htail; [| exact Hwf1 | exact Hwf2].
     destruct Htail as [-> ->].
     split; reflexivity.
-  - (* NString *)
-    cbn [encode_node app] in Heq.
+  - cbn [encode_node app] in Heq.
     assert (Htail : (uvarint (Z.of_nat (length bs1)) ++ bs1) ++ r1 =
                     (uvarint (Z.of_nat (length bs2)) ++ bs2) ++ r2)
       by exact (f_equal (@tl Z) Heq).
@@ -947,8 +959,7 @@ Proof.
     apply app_eq_of_len in Hrest; [| lia].
     destruct Hrest as [-> ->].
     split; reflexivity.
-  - (* NBytes *)
-    cbn [encode_node app] in Heq.
+  - cbn [encode_node app] in Heq.
     assert (Htail : (uvarint (Z.of_nat (length bs1)) ++ bs1) ++ r1 =
                     (uvarint (Z.of_nat (length bs2)) ++ bs2) ++ r2)
       by exact (f_equal (@tl Z) Heq).
@@ -958,8 +969,7 @@ Proof.
     apply app_eq_of_len in Hrest; [| lia].
     destruct Hrest as [-> ->].
     split; reflexivity.
-  - (* NList *)
-    cbn [node_wf] in Hwf1, Hwf2.
+  - cbn [node_wf] in Hwf1, Hwf2.
     destruct Hwf1 as [Hlen1 Hall1].
     destruct Hwf2 as [Hlen2 Hall2].
     cbn [encode_node app] in Heq.
@@ -988,8 +998,7 @@ Proof.
         split; reflexivity. }
     destruct Hitems as [-> ->].
     split; reflexivity.
-  - (* NMap *)
-    cbn [node_wf] in Hwf1, Hwf2.
+  - cbn [node_wf] in Hwf1, Hwf2.
     destruct Hwf1 as [Hlen1 Hall1].
     destruct Hwf2 as [Hlen2 Hall2].
     cbn [encode_node app] in Heq.
@@ -1022,15 +1031,13 @@ Proof.
         split; reflexivity. }
     destruct Hentries as [-> ->].
     split; reflexivity.
-  - (* NLink *)
-    cbn [node_wf] in Hwf1, Hwf2.
+  - cbn [node_wf] in Hwf1, Hwf2.
     cbn [encode_node app] in Heq.
     assert (Htail : d1 ++ r1 = d2 ++ r2) by exact (f_equal (@tl Z) Heq).
     apply app_eq_of_len in Htail; [| lia].
     destruct Htail as [-> ->].
     split; reflexivity.
-  - (* NRecord *)
-    cbn [node_wf] in Hwf1, Hwf2.
+  - cbn [node_wf] in Hwf1, Hwf2.
     destruct Hwf1 as [Hlen1 Hall1].
     destruct Hwf2 as [Hlen2 Hall2].
     cbn [encode_node app] in Heq.
@@ -1061,8 +1068,7 @@ Proof.
         split; reflexivity. }
     destruct Hfields as [-> ->].
     split; reflexivity.
-  - (* NTagged *)
-    cbn [node_wf] in Hwf1, Hwf2.
+  - cbn [node_wf] in Hwf1, Hwf2.
     destruct Hwf1 as [Ht1 Hp1].
     destruct Hwf2 as [Ht2 Hp2].
     cbn [encode_node app] in Heq.
@@ -1073,6 +1079,18 @@ Proof.
     destruct Heq as [<- Hafter_t].
     apply IHp in Hafter_t; [| exact Hp1 | exact Hp2].
     destruct Hafter_t as [<- <-].
+    split; reflexivity.
+  - cbn [node_wf] in Hwf1, Hwf2.
+    destruct Hwf1 as [Hn1 Ho1].
+    destruct Hwf2 as [Hn2 Ho2].
+    cbn [encode_node app] in Heq.
+    apply (f_equal (@tl Z)) in Heq.
+    cbn [tl] in Heq.
+    rewrite <- !app_assoc in Heq.
+    apply encode_u64_be_prefix_free in Heq; [| exact Hn1 | exact Hn2].
+    destruct Heq as [<- Hafter_n].
+    apply encode_u32_be_prefix_free in Hafter_n; [| exact Ho1 | exact Ho2].
+    destruct Hafter_n as [<- <-].
     split; reflexivity.
 Qed.
 

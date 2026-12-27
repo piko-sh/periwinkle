@@ -275,6 +275,24 @@ var (
 //
 // Returns asmgen.FileGroup[Port] holding the UTF-8 validators.
 func utf8FileGroup() asmgen.FileGroup[Port] {
+	avx2Contract := asmarch.RocqContract{
+		Premises:   []string{"data_min data_len >= 32", "data_no_wrap data_base + data_len >= data_base"},
+		Writes:     asmarch.WritesNone,
+		Alias:      "",
+		Terminates: true,
+	}
+	avx512Contract := asmarch.RocqContract{
+		Premises:   []string{"data_min data_len >= 64", "data_no_wrap data_base + data_len >= data_base"},
+		Writes:     asmarch.WritesNone,
+		Alias:      "",
+		Terminates: true,
+	}
+	neonContract := asmarch.RocqContract{
+		Premises:   []string{"data_min data_len >= 16", "data_no_wrap data_base + data_len >= data_base"},
+		Writes:     asmarch.WritesNone,
+		Alias:      "",
+		Terminates: true,
+	}
 	return asmgen.FileGroup[Port]{
 		BaseName:        utf8BaseName,
 		OutputDir:       wireOutputDir,
@@ -282,13 +300,13 @@ func utf8FileGroup() asmgen.FileGroup[Port] {
 		Includes:        asmarch.StandardIncludes,
 		Handlers: []asmgen.HandlerDefinition[Port]{
 			asmarch.KernelHandler("utf8ValidateAVX2", "utf8ValidateAVX2 validates UTF-8 bytes and reports whether all bytes are ASCII.",
-				asmarch.MustFrameSize(utf8ValidateSignature, utf8AVX2Locals), asmarch.OnlyAMD64, asmarch.ReadOnlyLoopContract,
+				asmarch.MustFrameSize(utf8ValidateSignature, utf8AVX2Locals), asmarch.OnlyAMD64, avx2Contract,
 				func(e *asmgen.Emitter, arch Port) { arch.EmitUTF8Validate(e, asmarch.AVX2Lanes) }),
 			asmarch.KernelHandler("utf8ValidateAVX512", "utf8ValidateAVX512 validates UTF-8 bytes in 64-byte chunks and reports whether all bytes are ASCII.",
-				asmarch.MustFrameSize(utf8ValidateSignature, utf8AVX512Locals), asmarch.OnlyAMD64, asmarch.ReadOnlyLoopContract,
+				asmarch.MustFrameSize(utf8ValidateSignature, utf8AVX512Locals), asmarch.OnlyAMD64, avx512Contract,
 				func(e *asmgen.Emitter, arch Port) { arch.EmitUTF8Validate(e, asmarch.AVX512Lanes) }),
 			asmarch.KernelHandler("utf8ValidateNEON", "utf8ValidateNEON validates UTF-8 bytes and reports whether all bytes are ASCII.",
-				asmarch.MustFrameSize(utf8ValidateSignature, utf8NEONLocals), asmarch.OnlyARM64, asmarch.ReadOnlyLoopContract,
+				asmarch.MustFrameSize(utf8ValidateSignature, utf8NEONLocals), asmarch.OnlyARM64, neonContract,
 				func(e *asmgen.Emitter, arch Port) { arch.EmitUTF8Validate(e, asmarch.NEONLanes) }),
 		},
 	}

@@ -577,6 +577,8 @@ func rocqFieldKind(resolved *schema.Schema, expression *schema.TypeExpression) s
 		return "FKString"
 	case schema.TypeBytes:
 		return "FKBytes"
+	case schema.TypeValue:
+		return "FKValue"
 	case schema.TypeArray:
 		return "FKArray"
 	case schema.TypeSlice:

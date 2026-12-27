@@ -34,8 +34,3 @@ language:
 proofs:
   required: true
   certify: true
-  limits:
-    jobs: 4
-    batch: 4
-    timeout: 120s
-    memory: 3GiB

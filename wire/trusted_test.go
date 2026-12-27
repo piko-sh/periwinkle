@@ -384,3 +384,63 @@ func buildTrustedFrame(t testing.TB, descriptors []SectionDescriptor, rootID uin
 	require.NoError(t, WriteFrameDirectory(frame, header, descriptors))
 	return frame
 }
+
+//rocq:ensures result.0 claim=P-WIRE-SLAB
+//rocq:ensures result.1 claim=P-WIRE-SLAB
+//rocq:ensures result.2 claim=P-WIRE-SLAB
+func probeTrustedWindow(frame []byte, start, length, count uint32, present, narrow bool) (bool, bool, bool) {
+	meta := SectionMeta{Offset: start, ByteLength: length, Count: count, Present: present}
+	width := uint32(4)
+	if narrow {
+		width = 2
+		meta.Flags = SectionFlagOffsets16
+	}
+	offsets, payload, ok := TrustedSlabSlices(frame, meta, narrow)
+	want := present && uint64(start) <= uint64(len(frame)) && uint64(length) <= uint64(len(frame))-uint64(start) && count < length/width
+	if !want || !ok {
+		return ok == want, offsets == nil, payload == nil
+	}
+	cut := int(count+1) * int(width)
+	base := int(start)
+	return len(offsets) == cut && len(payload) == int(length)-cut,
+		len(offsets) > 0 && &offsets[0] == &frame[base],
+		len(payload) == 0 || cut < int(length) && &payload[0] == &frame[base+cut]
+}
+
+func TestTrustedWindows(t *testing.T) {
+	t.Parallel()
+	sizes := [...]uint32{0, 1, 2, 3, 4, 5, 7, 8, 15, 16, 17, 32, 63, 64, 65, math.MaxInt32, math.MaxUint32 - 1, math.MaxUint32}
+	var frame [64]byte
+	const modes = 4
+	for _, size := range []int{0, 1, 2, 3, 4, 5, 7, 8, 15, 16, 17, 32, 63, 64} {
+		for index := range len(sizes) * len(sizes) * len(sizes) * modes {
+			k := index / modes
+			start, length, count := sizes[k%len(sizes)], sizes[k/len(sizes)%len(sizes)], sizes[k/len(sizes)/len(sizes)]
+			valid, table, payload := probeTrustedWindow(frame[:size], start, length, count, index&1 != 0, index&2 != 0)
+			if !valid || !table || !payload {
+				require.Failf(t, "wrong slab window", "size=%d offset=%d length=%d count=%d mode=%d valid=%t table=%t payload=%t", size, start, length, count, index%modes, valid, table, payload)
+			}
+		}
+	}
+}
+
+func TestTrustedSlabSlicesClipCapacity(t *testing.T) {
+	t.Parallel()
+	meta := SectionMeta{Offset: 8, ByteLength: 16, Count: 1, Present: true}
+	offsets, data, ok := TrustedSlabSlices(make([]byte, 64), meta, false)
+	require.True(t, ok)
+	require.Equal(t, len(offsets), cap(offsets), "an append must not reach the string data")
+	require.Equal(t, len(data), cap(data), "an append must not reach the next section")
+}
+
+func TestTrustedRootRecordScanRejectsMisalignedStride(t *testing.T) {
+	t.Parallel()
+	directory := make([]byte, SectionDescriptorSize)
+	directory[0] = SectionKindRecordTable
+	binary.LittleEndian.PutUint16(directory[2:], 2)
+	binary.LittleEndian.PutUint32(directory[4:], 32)
+	binary.LittleEndian.PutUint32(directory[8:], 1)
+	binary.LittleEndian.PutUint32(directory[12:], 12)
+	_, err := trustedRootRecordScan(make([]byte, 64), directory, 1, 2, 8)
+	require.ErrorIs(t, err, ErrInvalidDirectory)
+}

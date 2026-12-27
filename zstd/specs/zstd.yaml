@@ -1,0 +1,100 @@
+schema: rh.conformance/1
+policy: ZSTD
+title: Zstandard PWK1/PWS1 framing, codec lifecycle, and limit enforcement
+
+sources:
+  doc:
+    title: "zstd package documentation"
+    code: doc.go
+  codec:
+    title: "zstd codec errors and constants"
+    code: codec.go
+
+flows:
+  codecFrame:
+    enter: codec mode (plain vs shuffled), payload mode (PWK1 vs PWS1), closed flag, and tight MaxBytes flag
+    leave: whether Decompress succeeded, the sentinel error class, and whether the restored bytes matched input
+    takes:
+      readerShuffled: bool
+      sendPWS1: bool
+      closeFirst: bool
+      tightLimit: bool
+    gives:
+      accepted: bool
+      errClass: text
+      matched: bool
+
+inputs:
+  plainReadsPWK1: {readerShuffled: false, sendPWS1: false, closeFirst: false, tightLimit: false}
+  plainReadsPWS1: {readerShuffled: false, sendPWS1: true, closeFirst: false, tightLimit: false}
+  shuffledReadsPWK1: {readerShuffled: true, sendPWS1: false, closeFirst: false, tightLimit: false}
+  shuffledReadsPWS1: {readerShuffled: true, sendPWS1: true, closeFirst: false, tightLimit: false}
+  closedCodec: {readerShuffled: false, sendPWS1: false, closeFirst: true, tightLimit: false}
+  limitExceeded: {readerShuffled: true, sendPWS1: true, closeFirst: false, tightLimit: true}
+
+rules:
+  - id: either-reads-pwk1
+    level: must
+    flow: codecFrame
+    from: {source: doc}
+    quote: "Either codec reads plain PWK1 streams."
+    reading: Both New and NewShuffled decompress valid PWK1 streams identically when open and within limits.
+    when: "!sendPWS1 && !closeFirst && !tightLimit"
+    then:
+      - accepted == true
+      - matched == true
+    always: [plainReadsPWK1, shuffledReadsPWK1]
+    must-refuse:
+      - {input: plainReadsPWK1, gives: {accepted: false, errClass: "", matched: true}}
+      - {input: plainReadsPWK1, gives: {accepted: true, errClass: "", matched: false}}
+
+  - id: plain-rejects-pws1
+    level: must
+    flow: codecFrame
+    from: {source: doc}
+    quote: "Use it only when both peers read PWS1."
+    reading: A plain codec created with New rejects shuffled PWS1 frames with ErrInvalidMagic.
+    when: "!readerShuffled && sendPWS1 && !closeFirst && !tightLimit"
+    then:
+      - accepted == false
+      - errClass == "ErrInvalidMagic"
+    always: [plainReadsPWS1]
+    controls:
+      - {input: shuffledReadsPWS1, gives: {accepted: true, errClass: "", matched: true}}
+    must-refuse:
+      - {input: plainReadsPWS1, gives: {accepted: true, errClass: "ErrInvalidMagic", matched: false}}
+      - {input: plainReadsPWS1, gives: {accepted: false, errClass: "ErrCorrupt", matched: false}}
+
+  - id: closed-codec-refused
+    level: must
+    flow: codecFrame
+    from: {source: codec}
+    quote: "ErrClosed reports use of a closed or uninitialised codec."
+    reading: Calling Decompress on a closed codec fails with ErrClosed.
+    when: closeFirst
+    then:
+      - accepted == false
+      - errClass == "ErrClosed"
+    always: [closedCodec]
+    controls:
+      - {input: plainReadsPWK1, gives: {accepted: true, errClass: "", matched: true}}
+    must-refuse:
+      - {input: closedCodec, gives: {accepted: true, errClass: "ErrClosed", matched: false}}
+      - {input: closedCodec, gives: {accepted: false, errClass: "", matched: false}}
+
+  - id: max-bytes-enforced
+    level: must
+    flow: codecFrame
+    from: {source: doc}
+    quote: "The [wire.VerifyLimits] passed to New bound the decoded frame, and [Codec.MaxCompressedSize] bounds the compressed input."
+    reading: Decompressing a frame larger than MaxBytes fails with ErrLimitExceeded.
+    when: "!closeFirst && tightLimit"
+    then:
+      - accepted == false
+      - errClass == "ErrLimitExceeded"
+    always: [limitExceeded]
+    controls:
+      - {input: shuffledReadsPWS1, gives: {accepted: true, errClass: "", matched: true}}
+    must-refuse:
+      - {input: limitExceeded, gives: {accepted: true, errClass: "ErrLimitExceeded", matched: false}}
+      - {input: limitExceeded, gives: {accepted: false, errClass: "ErrTruncated", matched: false}}

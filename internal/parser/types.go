@@ -35,6 +35,11 @@ import (
 // Returns schema.TypeExpression which describes the parsed type.
 // Returns int which gives the one-based line of the final token on success.
 // Returns bool which reports whether parsing succeeded.
+//
+//rocq:generator *parser generateTypeInput
+//rocq:ensures result.2 ==> result.1 > 0 claim=P-PARSER-LIMITS
+//rocq:ensures !result.2 ==> result.0.Name == "" && result.0.Qualifier == "" && !result.0.Optional claim=P-PARSER-LIMITS
+//rocq:requires ctx != nil && leading != nil claim=P-PARSER-LIMITS
 func (p *parser) parseTypeExpression(ctx context.Context, depth int, leading *[]commentTrivia) (schema.TypeExpression, int, bool) {
 	position := p.current.position
 	if depth > p.options.MaxTypeDepth {
@@ -64,8 +69,7 @@ func (p *parser) parseTypeExpression(ctx context.Context, depth int, leading *[]
 	if p.current.literal == keywordMap {
 		return p.parseMapType(ctx, position, optional, depth, leading)
 	}
-	expression, endLine := p.parseLeafType(ctx, position, optional)
-	return expression, endLine, true
+	return p.parseLeafType(ctx, position, optional)
 }
 
 // parseBracketType parses []byte, ?[]byte, a slice []T, or a fixed array [N]T.
@@ -78,6 +82,12 @@ func (p *parser) parseTypeExpression(ctx context.Context, depth int, leading *[]
 // Returns schema.TypeExpression which describes the parsed type.
 // Returns int which gives the last source line of the item.
 // Returns bool which reports whether parsing succeeded.
+//
+//rocq:generator *parser generateTypeInput
+//rocq:ensures result.2 ==> result.0.Kind == schema.TypeBytes || result.0.Kind == schema.TypeSlice || result.0.Kind == schema.TypeArray claim=P-PARSER-LIMITS
+//rocq:ensures result.2 ==> result.0.Optional == optional claim=P-PARSER-LIMITS
+//rocq:ensures !result.2 ==> result.0.Name == "" && result.0.Qualifier == "" && !result.0.Optional claim=P-PARSER-LIMITS
+//rocq:requires ctx != nil && leading != nil claim=P-PARSER-LIMITS
 func (p *parser) parseBracketType(ctx context.Context,
 	position schema.Position,
 	optional bool,
@@ -133,6 +143,12 @@ func (p *parser) parseBracketType(ctx context.Context,
 // Returns schema.TypeExpression which describes the parsed type.
 // Returns int which gives the last source line of the item.
 // Returns bool which reports whether parsing succeeded.
+//
+//rocq:generator *parser generateTypeInput
+//rocq:ensures result.2 ==> result.0.Kind == schema.TypeSlice || result.0.Kind == schema.TypeBytes claim=P-PARSER-LIMITS
+//rocq:ensures result.2 && optional ==> result.0.Optional && result.0.Kind == schema.TypeBytes claim=P-PARSER-LIMITS
+//rocq:ensures !result.2 ==> result.0.Name == "" && result.0.Qualifier == "" && !result.0.Optional claim=P-PARSER-LIMITS
+//rocq:requires ctx != nil && leading != nil claim=P-PARSER-LIMITS
 func (p *parser) parseSliceOrBytesType(ctx context.Context,
 	position schema.Position,
 	optional bool,
@@ -192,6 +208,12 @@ func (p *parser) parseSliceOrBytesType(ctx context.Context,
 // Returns schema.TypeExpression which describes the parsed type.
 // Returns int which gives the last source line of the item.
 // Returns bool which reports whether parsing succeeded.
+//
+//rocq:generator *parser generateTypeInput
+//rocq:ensures optional ==> !result.2 claim=P-PARSER-LIMITS
+//rocq:ensures result.2 ==> result.0.Kind == schema.TypeMap && !result.0.Optional claim=P-PARSER-LIMITS
+//rocq:ensures !result.2 ==> result.0.Name == "" && result.0.Qualifier == "" && !result.0.Optional claim=P-PARSER-LIMITS
+//rocq:requires ctx != nil && leading != nil claim=P-PARSER-LIMITS
 func (p *parser) parseMapType(ctx context.Context,
 	position schema.Position,
 	optional bool,
@@ -242,7 +264,14 @@ func (p *parser) parseMapType(ctx context.Context,
 //
 // Returns schema.TypeExpression which describes the parsed type.
 // Returns int which gives the last source line of the item.
-func (p *parser) parseLeafType(ctx context.Context, position schema.Position, optional bool) (schema.TypeExpression, int) {
+// Returns bool which is false when a qualified name is incomplete.
+//
+//rocq:generator params=self,ctx generateTypePair
+//rocq:requires self != nil && self.lexer != nil && ctx != nil claim=P-PARSER-LIMITS
+//rocq:ensures result.2 ==> result.0.Optional == optional && result.0.ArrayLength == 0 claim=P-PARSER-LIMITS
+//rocq:ensures result.2 ==> result.0.Kind == schema.TypeScalar || result.0.Kind == schema.TypeString || result.0.Kind == schema.TypeValue || result.0.Kind == schema.TypeNamed claim=P-PARSER-LIMITS
+//rocq:ensures !result.2 ==> result.0.Name == "" && result.0.Qualifier == "" && !result.0.Optional claim=P-PARSER-LIMITS
+func (p *parser) parseLeafType(ctx context.Context, position schema.Position, optional bool) (schema.TypeExpression, int, bool) {
 	literal := p.current.literal
 	endLine := p.current.position.Line
 	p.advance(ctx)
@@ -251,15 +280,15 @@ func (p *parser) parseLeafType(ctx context.Context, position schema.Position, op
 		return p.parseQualifiedType(ctx, position, literal, optional)
 	}
 	if scalar, ok := schema.ParseScalarKind(literal); ok {
-		return newLeafTypeExpression(schema.TypeScalar, scalar, "", position, optional), endLine
+		return newLeafTypeExpression(schema.TypeScalar, scalar, "", position, optional), endLine, true
 	}
 	switch literal {
 	case keywordString:
-		return newLeafTypeExpression(schema.TypeString, schema.ScalarNone, "", position, optional), endLine
+		return newLeafTypeExpression(schema.TypeString, schema.ScalarNone, "", position, optional), endLine, true
 	case keywordValue:
-		return newLeafTypeExpression(schema.TypeValue, schema.ScalarNone, "", position, optional), endLine
+		return newLeafTypeExpression(schema.TypeValue, schema.ScalarNone, "", position, optional), endLine, true
 	default:
-		return newLeafTypeExpression(schema.TypeNamed, schema.ScalarNone, literal, position, optional), endLine
+		return newLeafTypeExpression(schema.TypeNamed, schema.ScalarNone, literal, position, optional), endLine, true
 	}
 }
 
@@ -272,6 +301,11 @@ func (p *parser) parseLeafType(ctx context.Context, position schema.Position, op
 // Takes optional (bool) which marks an optional type when true.
 //
 // Returns schema.TypeExpression which describes the leaf type.
+//
+//rocq:inline claim=P-PERF-INLINE
+//rocq:allocates 0 claim=P-PERF-ZEROALLOC
+//rocq:ensures result.Kind == kind && result.Scalar == scalar && result.Name == name claim=P-PARSER-LIMITS
+//rocq:ensures result.Qualifier == "" && result.ArrayLength == 0 && result.Optional == optional claim=P-PARSER-LIMITS
 func newLeafTypeExpression(
 	kind schema.TypeKind,
 	scalar schema.ScalarKind,
@@ -301,11 +335,18 @@ func newLeafTypeExpression(
 //
 // Returns schema.TypeExpression which describes the qualified named type.
 // Returns int which gives the last source line of the type.
-func (p *parser) parseQualifiedType(ctx context.Context, position schema.Position, qualifier string, optional bool) (schema.TypeExpression, int) {
+// Returns bool which reports whether an identifier follows the dot.
+//
+//rocq:generator params=self,ctx generateTypePair
+//rocq:requires self != nil && self.lexer != nil && ctx != nil claim=P-PARSER-LIMITS
+//rocq:ensures result.2 ==> result.0.Kind == schema.TypeNamed && result.0.Qualifier == qualifier && result.0.Name != "" claim=P-PARSER-LIMITS
+//rocq:ensures result.2 ==> result.0.Optional == optional && result.0.Scalar == schema.ScalarNone claim=P-PARSER-LIMITS
+//rocq:ensures !result.2 ==> result.0.Name == "" && result.0.Qualifier == "" && !result.0.Optional claim=P-PARSER-LIMITS
+func (p *parser) parseQualifiedType(ctx context.Context, position schema.Position, qualifier string, optional bool) (schema.TypeExpression, int, bool) {
 	p.advance(ctx)
 	typeName, nameLine, ok := p.expectIdentifierWithLine(ctx, "imported type name")
 	if !ok {
-		return schema.TypeExpression{}, nameLine
+		return schema.TypeExpression{}, nameLine, false
 	}
 	return schema.TypeExpression{
 		Element:     nil,
@@ -318,7 +359,7 @@ func (p *parser) parseQualifiedType(ctx context.Context, position schema.Positio
 		Kind:        schema.TypeNamed,
 		Scalar:      schema.ScalarNone,
 		Optional:    optional,
-	}, nameLine
+	}, nameLine, true
 }
 
 // parseDefaultLiteral parses a scalar, boolean, string, or enum default literal.
@@ -326,6 +367,11 @@ func (p *parser) parseQualifiedType(ctx context.Context, position schema.Positio
 // Returns schema.DefaultLiteral which contains the parsed default.
 // Returns int which gives the last source line of the item.
 // Returns bool which reports whether parsing succeeded.
+//
+//rocq:generator params=self,ctx generateDefaultPair
+//rocq:requires self != nil && self.lexer != nil && ctx != nil claim=P-PARSER-LIMITS
+//rocq:ensures result.2 == (result.0.Kind != schema.DefaultNone) claim=P-PARSER-LIMITS
+//rocq:ensures result.2 ==> result.1 > 0 claim=P-PARSER-LIMITS
 func (p *parser) parseDefaultLiteral(ctx context.Context) (schema.DefaultLiteral, int, bool) {
 	position := p.current.position
 
@@ -365,6 +411,12 @@ func (p *parser) parseDefaultLiteral(ctx context.Context) (schema.DefaultLiteral
 // Returns schema.DefaultLiteral which contains the parsed default.
 // Returns int which gives the last source line of the item.
 // Returns bool which reports whether parsing succeeded.
+//
+//rocq:generator params=self,ctx generateDefaultPair
+//rocq:requires self != nil && self.lexer != nil && ctx != nil claim=P-PARSER-LIMITS
+//rocq:ensures result.2 ==> result.0.Kind == schema.DefaultInt || result.0.Kind == schema.DefaultFloat claim=P-PARSER-LIMITS
+//rocq:ensures !result.2 ==> result.0.Kind == schema.DefaultNone claim=P-PARSER-LIMITS
+//rocq:generator schema.Position generateLiteralPosition
 func (p *parser) parseNegativeDefault(ctx context.Context, position schema.Position) (schema.DefaultLiteral, int, bool) {
 	p.advance(ctx)
 	if !p.numberFollowsMinus(position) {
@@ -404,35 +456,26 @@ func (p *parser) parseNegativeDefault(ctx context.Context, position schema.Posit
 // Returns schema.DefaultLiteral which contains the parsed default.
 // Returns int which gives the last source line of the item.
 // Returns bool which reports whether parsing succeeded.
+//
+//rocq:generator params=self,ctx generateDefaultPair
+//rocq:requires self != nil && self.lexer != nil && ctx != nil claim=P-PARSER-LIMITS
+//rocq:ensures result.2 ==> result.0.Kind == schema.DefaultInt || result.0.Kind == schema.DefaultUint claim=P-PARSER-LIMITS
+//rocq:ensures result.0.Kind == schema.DefaultInt ==> result.0.IntValue >= 0 && result.0.UintValue == 0 claim=P-PARSER-LIMITS
+//rocq:ensures result.0.Kind == schema.DefaultUint ==> result.0.UintValue > 9223372036854775807 && result.0.IntValue == 0 claim=P-PARSER-LIMITS
+//rocq:ensures !result.2 ==> result.0.Kind == schema.DefaultNone claim=P-PARSER-LIMITS
 func (p *parser) parsePositiveIntegerDefault(ctx context.Context, position schema.Position) (schema.DefaultLiteral, int, bool) {
 	raw := p.current.literal
 	endLine := p.current.position.Line
 	p.advance(ctx)
-	if value, err := parseSignedLiteral(raw); err == nil {
-		return schema.DefaultLiteral{
-			StringValue: "",
-			EnumValue:   "",
-			IntValue:    value,
-			UintValue:   0,
-			FloatValue:  0,
-			Kind:        schema.DefaultInt,
-			BoolValue:   false,
-		}, endLine, true
+	value, err := parseUnsignedLiteral(raw)
+	if err != nil {
+		p.addIntegerError(position, "integer literal", raw, err)
+		return schema.DefaultLiteral{}, endLine, false
 	}
-	unsignedValue, err := parseUnsignedLiteral(raw)
-	if err == nil {
-		return schema.DefaultLiteral{
-			StringValue: "",
-			EnumValue:   "",
-			IntValue:    0,
-			UintValue:   unsignedValue,
-			FloatValue:  0,
-			Kind:        schema.DefaultUint,
-			BoolValue:   false,
-		}, endLine, true
+	if value <= math.MaxInt64 {
+		return schema.DefaultLiteral{StringValue: "", EnumValue: "", IntValue: int64(value), UintValue: 0, FloatValue: 0, Kind: schema.DefaultInt, BoolValue: false}, endLine, true
 	}
-	p.addIntegerError(position, "integer literal", raw, err)
-	return schema.DefaultLiteral{}, endLine, false
+	return schema.DefaultLiteral{StringValue: "", EnumValue: "", IntValue: 0, UintValue: value, FloatValue: 0, Kind: schema.DefaultUint, BoolValue: false}, endLine, true
 }
 
 // parseFloatDefault parses a float64 default literal with optional negative sign.
@@ -443,6 +486,11 @@ func (p *parser) parsePositiveIntegerDefault(ctx context.Context, position schem
 // Returns schema.DefaultLiteral which contains the parsed default.
 // Returns int which gives the last source line of the item.
 // Returns bool which reports whether parsing succeeded.
+//
+//rocq:generator *parser generateDefaultInput
+//rocq:requires self != nil && self.lexer != nil && ctx != nil claim=P-PARSER-LIMITS
+//rocq:ensures result.2 ==> result.0.Kind == schema.DefaultFloat claim=P-PARSER-LIMITS
+//rocq:ensures !result.2 ==> result.0.Kind == schema.DefaultNone claim=P-PARSER-LIMITS
 func (p *parser) parseFloatDefault(ctx context.Context, position schema.Position, negative bool) (schema.DefaultLiteral, int, bool) {
 	raw := p.current.literal
 	endLine := p.current.position.Line
@@ -470,6 +518,12 @@ func (p *parser) parseFloatDefault(ctx context.Context, position schema.Position
 //
 // Returns schema.DefaultLiteral which contains the parsed default.
 // Returns int which gives the last source line of the item.
+//
+//rocq:generator *parser generateDefaultInput
+//rocq:requires self != nil && self.lexer != nil && ctx != nil claim=P-PARSER-LIMITS
+//rocq:ensures result.0.Kind == schema.DefaultBool || result.0.Kind == schema.DefaultEnum claim=P-PARSER-LIMITS
+//rocq:ensures result.0.Kind == schema.DefaultBool ==> result.0.EnumValue == "" claim=P-PARSER-LIMITS
+//rocq:ensures result.0.Kind == schema.DefaultEnum ==> !result.0.BoolValue claim=P-PARSER-LIMITS
 func (p *parser) parseIdentifierDefault(ctx context.Context) (schema.DefaultLiteral, int) {
 	literal := p.current.literal
 	endLine := p.current.position.Line
@@ -503,6 +557,11 @@ func (p *parser) parseIdentifierDefault(ctx context.Context) (schema.DefaultLite
 // Returns int64 which gives the signed integer.
 // Returns int which gives the last source line of the item.
 // Returns bool which reports whether parsing succeeded.
+//
+//rocq:generator params=self,ctx generateDefaultPair
+//rocq:requires self != nil && self.lexer != nil && ctx != nil claim=P-PARSER-LIMITS
+//rocq:ensures !result.2 ==> result.0 == 0 claim=P-PARSER-LIMITS
+//rocq:ensures result.2 ==> result.1 > 0 claim=P-PARSER-LIMITS
 func (p *parser) parseSignedInt64(ctx context.Context, contextLabel string) (int64, int, bool) {
 	position := p.current.position
 	negative := false
@@ -538,6 +597,11 @@ func (p *parser) parseSignedInt64(ctx context.Context, contextLabel string) (int
 // Takes minus (schema.Position) which locates the consumed '-'.
 //
 // Returns bool which reports whether the current token may complete the literal.
+//
+//rocq:generator *parser generateDefaultInput
+//rocq:requires self != nil && self.lexer != nil claim=P-PARSER-LIMITS
+//rocq:ensures result == (self.current.kind != tokenEOF && self.current.position.Line == minus.Line && len(self.current.leading) == 0) claim=P-PARSER-LIMITS
+//rocq:generator schema.Position generateLiteralPosition
 func (p *parser) numberFollowsMinus(minus schema.Position) bool {
 	if p.current.kind != tokenEOF && p.current.position.Line == minus.Line && len(p.current.leading) == 0 {
 		return true
@@ -554,10 +618,19 @@ func (p *parser) numberFollowsMinus(minus schema.Position) bool {
 // Returns int64 which gives the parsed integer, clamped to the signed 64-bit range on
 // overflow.
 // Returns error which wraps strconv.ErrRange or strconv.ErrSyntax.
+//
+//rocq:generator string generateIntegerRaw
+//rocq:ensures raw == "" ==> result.1 != nil claim=P-PARSER-LIMITS
+//rocq:ensures raw == "0" ==> result.1 == nil && result.0 == 0 claim=P-PARSER-LIMITS
+//rocq:ensures result.1 == nil && raw[0] == '-' ==> result.0 <= 0 claim=P-PARSER-LIMITS
+//rocq:codegen boundschecks == 0 claim=P-PARSER-LIMITS
 func parseSignedLiteral(raw string) (int64, error) {
 	if raw != "" && raw[0] == '-' {
 		digits, base := integerLiteralBase(raw[1:])
-		return strconv.ParseInt("-"+digits, base, 64)
+		if base == decimalBase {
+			return strconv.ParseInt(raw, decimalBase, 64)
+		}
+		return strconv.ParseInt("-"+digits, hexadecimalBase, 64)
 	}
 	digits, base := integerLiteralBase(raw)
 	return strconv.ParseInt(digits, base, 64)
@@ -569,6 +642,11 @@ func parseSignedLiteral(raw string) (int64, error) {
 //
 // Returns uint64 which gives the parsed integer or math.MaxUint64 on overflow.
 // Returns error which wraps strconv.ErrRange or strconv.ErrSyntax.
+//
+//rocq:generator string generateIntegerRaw
+//rocq:ensures raw == "" ==> result.1 != nil claim=P-PARSER-LIMITS
+//rocq:ensures raw == "0" ==> result.1 == nil && result.0 == 0 claim=P-PARSER-LIMITS
+//rocq:ensures len(raw) != 0 && raw[0] == '-' ==> result.1 != nil claim=P-PARSER-LIMITS
 func parseUnsignedLiteral(raw string) (uint64, error) {
 	digits, base := integerLiteralBase(raw)
 	return strconv.ParseUint(digits, base, 64)
@@ -584,6 +662,11 @@ func parseUnsignedLiteral(raw string) (uint64, error) {
 //rocq:inline claim=P-PERF-INLINE
 //rocq:allocates 0 claim=P-PERF-ZEROALLOC
 //rocq:nopanic claim=P-PARSER-LIMITS
+//rocq:generator string generateIntegerRaw
+//rocq:ensures result.1 == decimalBase || result.1 == hexadecimalBase claim=P-PARSER-LIMITS
+//rocq:ensures result.1 == decimalBase ==> result.0 == raw claim=P-PARSER-LIMITS
+//rocq:ensures result.1 == hexadecimalBase ==> len(result.0) + 2 == len(raw) && len(result.0) > 0 claim=P-PARSER-LIMITS
+//rocq:codegen boundschecks == 0 claim=P-PARSER-LIMITS
 func integerLiteralBase(raw string) (string, int) {
 	if len(raw) > 2 && raw[0] == '0' && (raw[1] == 'x' || raw[1] == 'X') {
 		return raw[2:], hexadecimalBase

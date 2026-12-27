@@ -130,6 +130,12 @@ var (
 // Returns asmgen.FileGroup[Port] holding the 32-bit and 16-bit offset scanners.
 func blobOffsetsFileGroup() asmgen.FileGroup[Port] {
 	frameSize := asmarch.MustFrameSize(blobOffsetsSignature, 0)
+	contract := asmarch.RocqContract{
+		Premises:   []string{"offsets_no_wrap offsets_base + offsets_len >= offsets_base"},
+		Writes:     asmarch.WritesNone,
+		Alias:      "",
+		Terminates: true,
+	}
 	return asmgen.FileGroup[Port]{
 		BaseName:        blobOffsetsBaseName,
 		OutputDir:       wireOutputDir,
@@ -139,37 +145,37 @@ func blobOffsetsFileGroup() asmgen.FileGroup[Port] {
 			asmarch.KernelHandler(
 				"blobOffsetsAVX2",
 				"blobOffsetsAVX2 checks offset order and entry lengths in eight lanes.",
-				frameSize, asmarch.OnlyAMD64, asmarch.ReadOnlyLoopContract,
+				frameSize, asmarch.OnlyAMD64, contract,
 				func(e *asmgen.Emitter, arch Port) { arch.EmitBlobOffsets(e, asmarch.AVX2Lanes) },
 			),
 			asmarch.KernelHandler(
 				"blobOffsetsAVX512",
 				"blobOffsetsAVX512 checks offset order and entry lengths in sixteen lanes.",
-				frameSize, asmarch.OnlyAMD64, asmarch.ReadOnlyLoopContract,
+				frameSize, asmarch.OnlyAMD64, contract,
 				func(e *asmgen.Emitter, arch Port) { arch.EmitBlobOffsets(e, asmarch.AVX512Lanes) },
 			),
 			asmarch.KernelHandler(
 				"blobOffsetsNEON",
 				"blobOffsetsNEON checks offset order and entry lengths in eight lanes.",
-				frameSize, asmarch.OnlyARM64, asmarch.ReadOnlyLoopContract,
+				frameSize, asmarch.OnlyARM64, contract,
 				func(e *asmgen.Emitter, arch Port) { arch.EmitBlobOffsets(e, asmarch.NEONLanes) },
 			),
 			asmarch.KernelHandler(
 				"blobOffsets16AVX2",
 				"blobOffsets16AVX2 checks 16-bit offset order and entry lengths in sixteen lanes.",
-				frameSize, asmarch.OnlyAMD64, asmarch.ReadOnlyLoopContract,
+				frameSize, asmarch.OnlyAMD64, contract,
 				func(e *asmgen.Emitter, arch Port) { arch.EmitBlobOffsets16(e, asmarch.AVX2Lanes) },
 			),
 			asmarch.KernelHandler(
 				"blobOffsets16AVX512",
 				"blobOffsets16AVX512 checks 16-bit offset order and entry lengths in thirty-two lanes.",
-				frameSize, asmarch.OnlyAMD64, asmarch.ReadOnlyLoopContract,
+				frameSize, asmarch.OnlyAMD64, contract,
 				func(e *asmgen.Emitter, arch Port) { arch.EmitBlobOffsets16(e, asmarch.AVX512Lanes) },
 			),
 			asmarch.KernelHandler(
 				"blobOffsets16NEON",
 				"blobOffsets16NEON checks 16-bit offset order and entry lengths in sixteen lanes.",
-				frameSize, asmarch.OnlyARM64, asmarch.ReadOnlyLoopContract,
+				frameSize, asmarch.OnlyARM64, contract,
 				func(e *asmgen.Emitter, arch Port) { arch.EmitBlobOffsets16(e, asmarch.NEONLanes) },
 			),
 		},

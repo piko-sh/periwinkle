@@ -73,6 +73,9 @@ Qed.
 (**
   [validateSectionBoundsCore_contract] proves section-offset alignment, length bounds,
   and panic-freedom for [validateSectionBoundsCore].
+
+  On the success path the test [offset != aligned] is false. The proof recovers the
+  equality from the negated Boolean before it substitutes.
 *)
 Theorem validateSectionBoundsCore_contract : subject_goal.
 Proof.
@@ -80,6 +83,7 @@ Proof.
     [split | unfold subject_goal; tauto].
   - rh_subject_vc rh_specs rh_invariants.
     all: repeat match goal with
+    | Heq : Z.eqb _ _ <> false |- _ => apply Bool.not_false_iff_true in Heq
     | Heq : Z.eqb ?x ?y = true |- _ => apply Z.eqb_eq in Heq; subst x
     | |- context [Z.ldiff (?c + 7) 7] => rewrite (ldiff_7_eq_mul8 (c + 7)) by lia
     | Hctx : context [Z.ldiff (?c + 7) 7] |- _ =>

@@ -1,0 +1,110 @@
+schema: rh.conformance/1
+policy: COMPAT
+title: Schema compatibility evolution and lineage rules
+
+sources:
+  compat:
+    title: "Schema compatibility and lineages reference"
+    copy: reference/schema-compatibility.md
+    sections: ["Compatible layout changes", "Lineages"]
+
+flows:
+  evolve:
+    enter: a named schema evolution scenario
+    leave: whether compatibility.Check accepted the change and the diagnostic codes returned
+    takes:
+      scenario: text
+    gives:
+      compatible: bool
+      codes: list of text
+
+inputs:
+  addSinceField: {scenario: "add-since-field"}
+  deprecateScalar: {scenario: "deprecate-scalar"}
+  undeprecateScalar: {scenario: "undeprecate-scalar"}
+  changeRecordSort: {scenario: "change-record-sort"}
+  changeStructSort: {scenario: "change-struct-sort"}
+  shiftValueSections: {scenario: "shift-value-sections"}
+  dropLineageRoot: {scenario: "drop-lineage-root"}
+
+rules:
+  - id: sorted-by-record-break
+    level: must
+    flow: evolve
+    from: {source: compat, section: "Compatible layout changes"}
+    quote: "On a record this yields `P086`, and on an inline struct it yields `P082`."
+    reading: Changing @sorted_by on a record is rejected with P086.
+    when: scenario == "change-record-sort"
+    then:
+      - compatible == false
+      - "exists i in [0, length(codes)): codes[i] == \"P086\""
+    always: [changeRecordSort]
+    controls:
+      - {input: addSinceField, gives: {compatible: true, codes: []}}
+    must-refuse:
+      - {input: changeRecordSort, gives: {compatible: true, codes: ["P086"]}}
+      - {input: changeRecordSort, gives: {compatible: false, codes: ["P082"]}}
+
+  - id: sorted-by-struct-break
+    level: must
+    flow: evolve
+    from: {source: compat, section: "Compatible layout changes"}
+    quote: "On a record this yields `P086`, and on an inline struct it yields `P082`."
+    reading: Changing @sorted_by on an inline struct is rejected with P082.
+    when: scenario == "change-struct-sort"
+    then:
+      - compatible == false
+      - "exists i in [0, length(codes)): codes[i] == \"P082\""
+    always: [changeStructSort]
+    controls:
+      - {input: addSinceField, gives: {compatible: true, codes: []}}
+    must-refuse:
+      - {input: changeStructSort, gives: {compatible: true, codes: ["P082"]}}
+      - {input: changeStructSort, gives: {compatible: false, codes: ["P086"]}}
+
+  - id: value-section-ids-stable
+    level: must
+    flow: evolve
+    from: {source: compat, section: "Compatible layout changes"}
+    quote: "The hidden `_Value` and `_ValueMapEntry` sections get section IDs after all epoch 0 sections, so existing section IDs do not move."
+    reading: Shifting _Value/_ValueMapEntry section IDs between revisions is rejected as incompatible.
+    when: scenario == "shift-value-sections"
+    then:
+      - compatible == false
+    always: [shiftValueSections]
+    controls:
+      - {input: deprecateScalar, gives: {compatible: true, codes: []}}
+    must-refuse:
+      - {input: shiftValueSections, gives: {compatible: true, codes: []}}
+
+  - id: undeprecate-refused
+    level: must
+    flow: evolve
+    from: {source: compat, section: "Compatible layout changes"}
+    quote: "Writers leave the field as zero bytes, so older readers must accept zero there."
+    reading: Removing @deprecated from a previously deprecated field is rejected so new readers do not misread old zero bytes.
+    when: scenario == "undeprecate-scalar"
+    then:
+      - compatible == false
+    always: [undeprecateScalar]
+    controls:
+      - {input: deprecateScalar, gives: {compatible: true, codes: []}}
+    must-refuse:
+      - {input: undeprecateScalar, gives: {compatible: true, codes: []}}
+
+  - id: lineage-no-dropped-root
+    level: must
+    flow: evolve
+    from: {source: compat, section: "Lineages"}
+    quote: "A later revision cannot drop or rename a root from an earlier revision (`P062`)."
+    reading: Dropping a root record in a later lineage revision is rejected with P062.
+    when: scenario == "drop-lineage-root"
+    then:
+      - compatible == false
+      - "exists i in [0, length(codes)): codes[i] == \"P062\""
+    always: [dropLineageRoot]
+    controls:
+      - {input: addSinceField, gives: {compatible: true, codes: []}}
+    must-refuse:
+      - {input: dropLineageRoot, gives: {compatible: true, codes: ["P062"]}}
+      - {input: dropLineageRoot, gives: {compatible: false, codes: []}}

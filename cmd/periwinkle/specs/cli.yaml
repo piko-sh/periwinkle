@@ -1,0 +1,72 @@
+schema: rh.conformance/1
+policy: CLI
+title: Periwinkle CLI exit codes and argument validation
+
+sources:
+  doc:
+    title: "cmd/periwinkle package documentation"
+    code: doc.go
+
+flows:
+  cliExit:
+    enter: CLI argument list
+    leave: process exit status code
+    takes:
+      args: list of text
+    gives:
+      exitCode: int
+
+inputs:
+  helpCmd: {args: ["help"]}
+  versionCmd: {args: ["version"]}
+  badFlag: {args: ["inspect", "--unknown-flag"]}
+  saltWithoutSchema: {args: ["inspect", "--salt", "0a0b", "frame.pwkbin"]}
+  invalidHexSalt: {args: ["inspect", "--schema", "s.pwk", "--salt", "zz", "frame.pwkbin"]}
+  zeroMaxJSON: {args: ["inspect", "--schema", "s.pwk", "--json", "--max-json-bytes", "0", "frame.pwkbin"]}
+  missingSchema: {args: ["vet", "does-not-exist-conformance.pwk"]}
+
+rules:
+  - id: help-and-version-exit-zero
+    level: must
+    flow: cliExit
+    from: {source: doc}
+    quote: "Exit status 0 means success or a help request, 1 a failed check, a schema error or a rejected path, 2 invalid arguments, and 3 cancellation or an operational failure."
+    reading: Running help or version exits with status 0.
+    when: length(args) == 1 && (args[0] == "help" || args[0] == "version")
+    then:
+      - exitCode == 0
+    always: [helpCmd, versionCmd]
+    controls:
+      - {input: badFlag, gives: {exitCode: 2}}
+    must-refuse:
+      - {input: helpCmd, gives: {exitCode: 1}}
+
+  - id: invalid-args-exit-two
+    level: must
+    flow: cliExit
+    from: {source: doc}
+    quote: "Exit status 0 means success or a help request, 1 a failed check, a schema error or a rejected path, 2 invalid arguments, and 3 cancellation or an operational failure."
+    reading: Unknown flags, --salt without --schema, invalid hex salt, and non-positive --max-json-bytes exit with status 2.
+    when: length(args) >= 2 && args[0] == "inspect"
+    then:
+      - exitCode == 2
+    always: [badFlag, saltWithoutSchema, invalidHexSalt, zeroMaxJSON]
+    controls:
+      - {input: versionCmd, gives: {exitCode: 0}}
+    must-refuse:
+      - {input: badFlag, gives: {exitCode: 1}}
+
+  - id: missing-input-exit-one
+    level: must
+    flow: cliExit
+    from: {source: doc}
+    quote: "Exit status 0 means success or a help request, 1 a failed check, a schema error or a rejected path, 2 invalid arguments, and 3 cancellation or an operational failure."
+    reading: Passing a missing schema path to vet exits with status 1.
+    when: length(args) == 2 && args[0] == "vet" && args[1] == "does-not-exist-conformance.pwk"
+    then:
+      - exitCode == 1
+    always: [missingSchema]
+    controls:
+      - {input: versionCmd, gives: {exitCode: 0}}
+    must-refuse:
+      - {input: missingSchema, gives: {exitCode: 3}}

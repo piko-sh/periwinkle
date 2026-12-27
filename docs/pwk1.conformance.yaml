@@ -1,0 +1,141 @@
+schema: rh.conformance/1
+policy: PWK1
+title: PWK1 wire framing, header flags, directory and slab bounds
+
+sources:
+  pwk1:
+    title: "PWK1 wire layout reference"
+    copy: reference/pwk1.md
+    sections: ["Header flags", "Short headers", "Section kinds"]
+
+flows:
+  headerFlags:
+    enter: a PWK1 header flag byte, whether explicit directory entries exist, and whether a CRC is attached
+    leave: whether OpenHeader accepted the frame, the error class, and the header byte width
+    takes:
+      flags: byte
+      hasDir: bool
+      hasCRC: bool
+    gives:
+      accepted: bool
+      errClass: text
+      headerSize: int
+
+  directoryShape:
+    enter: a PWK1 frame with one explicit section descriptor having the given section ID, flags byte, and trailing padding byte
+    leave: whether VerifyDirectory accepted the frame and its sentinel error class
+    takes:
+      sectionID: int
+      flags: byte
+      tailPad: byte
+    gives:
+      accepted: bool
+      errClass: text
+
+  trustedSlab:
+    enter: a valid slab section metadata count and offset-width flag
+    leave: whether TrustedSlabSlices succeeded, whether returned slice capacities match lengths, and whether input bytes stayed unchanged
+    takes:
+      count: int
+      offsets16: bool
+    gives:
+      ok: bool
+      capEqLen: bool
+      unchanged: bool
+
+inputs:
+  plainFull: {flags: 0, hasDir: true, hasCRC: false}
+  compactWithDir: {flags: 2, hasDir: true, hasCRC: false}
+  shortWithCRC: {flags: 5, hasDir: true, hasCRC: true}
+  unknownFlag: {flags: 8, hasDir: true, hasCRC: false}
+  shortPlain: {flags: 4, hasDir: true, hasCRC: false}
+  validSection: {sectionID: 2, flags: 0, tailPad: 0}
+  reservedID: {sectionID: 65535, flags: 0, tailPad: 0}
+  nonzeroTailPad: {sectionID: 2, flags: 0, tailPad: 1}
+  slabSmall32: {count: 4, offsets16: false}
+  slabSmall16: {count: 4, offsets16: true}
+
+rules:
+  - id: unsupported-header-flags
+    level: must
+    flow: headerFlags
+    from: {source: pwk1, section: "Header flags"}
+    quote: "Unknown flag bits, a compact root with explicit directory entries, or a short header with a checksum give `wire.ErrUnsupportedFlags`."
+    reading: OpenHeader rejects unknown flag bits, compact roots with explicit directory entries, and short headers with the checksum bit using ErrUnsupportedFlags.
+    when: (flags & 248) != 0 || ((flags & 2) != 0 && hasDir) || ((flags & 4) != 0 && (flags & 1) != 0)
+    then:
+      - accepted == false
+      - errClass == "ErrUnsupportedFlags"
+    always: [compactWithDir, shortWithCRC, unknownFlag]
+    controls:
+      - {input: plainFull, gives: {accepted: true, errClass: "", headerSize: 48}}
+      - {input: shortPlain, gives: {accepted: true, errClass: "", headerSize: 24}}
+    must-refuse:
+      - {input: unknownFlag, gives: {accepted: true, errClass: "ErrUnsupportedFlags", headerSize: 48}}
+      - {input: unknownFlag, gives: {accepted: false, errClass: "ErrNonCanonical", headerSize: 48}}
+
+  - id: short-header-width
+    level: must
+    flow: headerFlags
+    from: {source: pwk1, section: "Short headers"}
+    quote: "The short header takes 24 bytes."
+    reading: Accepted frames with FlagShortHeader set have a 24-byte header.
+    when: accepted && (flags & 4) != 0
+    then:
+      - headerSize == 24
+    always: [shortPlain]
+    controls:
+      - {input: plainFull, gives: {accepted: true, errClass: "", headerSize: 48}}
+    must-refuse:
+      - {input: shortPlain, gives: {accepted: true, errClass: "", headerSize: 48}}
+
+  - id: reserved-section-id
+    level: must
+    flow: directoryShape
+    from: {source: pwk1, section: "Section kinds"}
+    quote: "An explicit descriptor with ID 65,535 is invalid."
+    reading: VerifyDirectory rejects any explicit descriptor carrying section ID 65535.
+    when: sectionID == 65535 && flags == 0 && tailPad == 0
+    then:
+      - accepted == false
+      - errClass == "ErrInvalidDirectory"
+    always: [reservedID]
+    controls:
+      - {input: validSection, gives: {accepted: true, errClass: ""}}
+    must-refuse:
+      - {input: reservedID, gives: {accepted: true, errClass: "ErrInvalidDirectory"}}
+      - {input: reservedID, gives: {accepted: false, errClass: ""}}
+
+  - id: zero-padding
+    level: must
+    flow: directoryShape
+    from: {source: pwk1, section: "Section kinds"}
+    quote: "Inter-section and tail padding must be zero in both verification modes."
+    reading: Non-zero tail padding after a valid section is rejected with ErrNonCanonical.
+    when: sectionID == 2 && flags == 0 && tailPad != 0
+    then:
+      - accepted == false
+      - errClass == "ErrNonCanonical"
+    always: [nonzeroTailPad]
+    controls:
+      - {input: validSection, gives: {accepted: true, errClass: ""}}
+    must-refuse:
+      - {input: nonzeroTailPad, gives: {accepted: true, errClass: "ErrNonCanonical"}}
+      - {input: nonzeroTailPad, gives: {accepted: false, errClass: "ErrInvalidDirectory"}}
+
+  - id: trusted-slab-clipped
+    level: must
+    flow: trustedSlab
+    from: {source: pwk1, section: "Section kinds"}
+    quote: "Slabs have a starting offset and one terminal offset per entry."
+    reading: TrustedSlabSlices returns clipped slices whose capacity equals their length without mutating the backing buffer.
+    when: count >= 0 && count <= 64
+    then:
+      - ok == true
+      - capEqLen == true
+      - unchanged == true
+    always: [slabSmall32, slabSmall16]
+    must-refuse:
+      - {input: slabSmall32, gives: {ok: false, capEqLen: true, unchanged: true}}
+      - {input: slabSmall32, gives: {ok: true, capEqLen: false, unchanged: true}}
+      - {input: slabSmall32, gives: {ok: true, capEqLen: true, unchanged: false}}

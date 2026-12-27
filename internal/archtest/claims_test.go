@@ -58,7 +58,7 @@ var (
 	definitionPattern     = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9._-]*$`)
 	testNamePattern       = regexp.MustCompile(`^(Test|Fuzz|Benchmark|Example)[A-Za-z0-9_]*$`)
 	benchmarkPattern      = regexp.MustCompile(`^([A-Z][A-Za-z0-9]*)/([A-Za-z0-9_]+)$`)
-	declarationPattern    = regexp.MustCompile(`(?m)((?:^//.*\n)*)^(?:func(?:[ \t]+\([^)]*\))?|type)[ \t]+([A-Za-z_][A-Za-z0-9_]*)`)
+	declarationPattern    = regexp.MustCompile(`(?m)((?:^//.*\n)*)^(?:func(?:[ \t]+\((?:[A-Za-z_][A-Za-z0-9_]*[ \t]+)?\*?([A-Za-z_][A-Za-z0-9_]*)\))?|type)[ \t]+([A-Za-z_][A-Za-z0-9_]*)`)
 	directivePattern      = regexp.MustCompile(`//rocq:([^\n]*)`)
 	checkerPattern        = regexp.MustCompile(`"(periwinkle/[a-z-]+)"`)
 	makeTargetPattern     = regexp.MustCompile(`(?m)^([A-Za-z0-9_-]+):`)
@@ -232,7 +232,7 @@ func TestClaimEvidenceResolution(t *testing.T) {
 		"wire/header.go": "package wire\n\nconst MaxWireBytesV1 = 8\n\ntype VerifyLimits struct{ Scratch []byte }\n\n" +
 			"//rocq:allocates 0 claim=P-WIRE-ALIGN\nfunc Align8(size uint64) uint64 { return size }\n\n" +
 			"func (l *VerifyLimits) Reset() {}\n",
-		"wire/header_test.go": "package wire\n\nfunc TestAlign8(t *testing.T) {}\n\nfunc probeAlign8() {}\n",
+		"wire/header_test.go": "package wire\n\nfunc TestAlign8(t *testing.T) {}\n\n//rocq:ensures result claim=P-WIRE-ALIGN\nfunc probeAlign8() bool { return true }\n\nfunc plainHelper() {}\n",
 	}
 	names := make([]string, 0, len(files))
 	for name, content := range files {
@@ -280,8 +280,9 @@ func TestClaimEvidenceResolution(t *testing.T) {
 		{name: "test name that is not a test", mutate: func(c *claim) { c.Evidence.Tests = []string{"probeAlign8"} }},
 		{name: "generated test nothing emits", mutate: func(c *claim) { c.Evidence.GeneratedTests = []string{"Fuzz<Root>Missing"} }},
 		{name: "missing probe", mutate: func(c *claim) { c.Evidence.Probes = []string{"rhProbeMissing"} }},
+		{name: "probe without directives", mutate: func(c *claim) { c.Evidence.Probes = []string{"plainHelper"} }},
 		{name: "unknown instrument", mutate: func(c *claim) { c.Evidence.Checks = []string{"periwinkle.missing"} }},
-		{name: "contract without directives", mutate: func(c *claim) { c.Evidence.Contracts = []string{"probeAlign8"} }},
+		{name: "contract without directives", mutate: func(c *claim) { c.Evidence.Contracts = []string{"plainHelper"} }},
 		{name: "unused directive", mutate: func(c *claim) { c.Evidence.Directives = []string{"allocates 1"} }},
 		{name: "directive as a check", mutate: func(c *claim) { c.Evidence.Checks = []string{"allocates 0"} }},
 		{name: "directive written with its prefix", mutate: func(c *claim) { c.Evidence.Directives = []string{"rocq:allocates 0"} }},
@@ -475,10 +476,15 @@ func indexRepository(t *testing.T, root string, files []string) *repositoryIndex
 			index.directives = append(index.directives, string(match[1]))
 		}
 		for _, match := range declarationPattern.FindAllSubmatch(content, -1) {
-			declared := string(match[2])
+			receiver := string(match[2])
+			declared := string(match[3])
 			index.declarations[declared] = append(index.declarations[declared], name)
 			if isGo && bytes.Contains(match[1], []byte("//rocq:")) {
 				index.contracts[declared] = struct{}{}
+				if receiver != "" {
+					index.contracts[receiver] = struct{}{}
+					index.contracts[receiver+"."+declared] = struct{}{}
+				}
 			}
 			switch {
 			case isTemplate:
@@ -519,7 +525,7 @@ func (r *repositoryIndex) check(entry *claim) error {
 		{resolve: func(name string) error { _, err := r.match(name); return err }, items: cited.Files},
 		{resolve: known(r.tests, "test, fuzz, benchmark or example function"), items: cited.Tests},
 		{resolve: r.resolveGeneratedTest, items: cited.GeneratedTests},
-		{resolve: known(r.declarations, "function or type"), items: cited.Probes},
+		{resolve: known(r.contracts, "probe with //rocq: directives"), items: cited.Probes},
 		{resolve: known(r.contracts, "function or type with //rocq: directives"), items: cited.Contracts},
 		{resolve: known(r.instruments, "RocqHopper instrument"), items: cited.Checks},
 		{resolve: r.resolveDirective, items: cited.Directives},

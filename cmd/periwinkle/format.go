@@ -43,6 +43,11 @@ const (
 	writeStdoutFailureFormat = "periwinkle fmt: write stdout: %v\n"
 )
 
+var (
+	// errInvalidReadCount rejects a reader count outside the supplied buffer.
+	errInvalidReadCount = errors.New("invalid input reader byte count")
+)
+
 // formatFlags holds parsed flags for the fmt subcommand.
 type formatFlags struct {
 	// schemaInputFlags sets the input directory and byte limits.
@@ -88,6 +93,8 @@ type inputReader func([]byte) (int, error)
 //
 // Returns int which counts the bytes read.
 // Returns error which reports cancellation, a read failure or repeated empty reads.
+//
+//rocq:ensures result.0 != 0 || result.1 != nil claim=P-CLI-EXIT
 func (r inputReader) Read(buffer []byte) (int, error) {
 	for range maxEmptyReads {
 		count, err := r(buffer)
@@ -106,6 +113,9 @@ func (r inputReader) Read(buffer []byte) (int, error) {
 // Takes stderr (io.Writer) which receives diagnostics.
 //
 // Returns int which gives the command exit status.
+//
+//rocq:requires ctx != nil && stdin != nil && stdout != nil && stderr != nil claim=P-CLI-EXIT
+//rocq:ensures exitSuccess <= result && result <= exitInternal claim=P-CLI-EXIT
 func runFormat(ctx context.Context, arguments []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	configuration, paths, code, proceed := parseFormatFlags(arguments, stderr)
 	if !proceed {
@@ -126,6 +136,10 @@ func runFormat(ctx context.Context, arguments []string, stdin io.Reader, stdout,
 // Returns []string which lists the remaining input paths.
 // Returns int which gives the exit status when the command stops.
 // Returns bool which reports whether the command should run.
+//
+//rocq:requires stderr != nil claim=P-CLI-EXIT
+//rocq:ensures result.2 == exitSuccess || result.2 == exitUsage claim=P-CLI-EXIT
+//rocq:ensures result.3 ==> result.2 == exitSuccess claim=P-CLI-EXIT
 func parseFormatFlags(arguments []string, stderr io.Writer) (formatFlags, []string, int, bool) {
 	var configuration formatFlags
 	flagSet := flag.NewFlagSet("fmt", flag.ContinueOnError)
@@ -160,6 +174,8 @@ func parseFormatFlags(arguments []string, stderr io.Writer) (formatFlags, []stri
 // Takes stderr (io.Writer) which receives diagnostics.
 //
 // Returns int which gives the command exit status.
+//
+//rocq:requires ctx != nil && stdin != nil && stdout != nil && stderr != nil claim=P-CLI-EXIT
 func formatStdin(ctx context.Context,
 	configuration formatFlags,
 	stdin io.Reader,
@@ -203,18 +219,16 @@ func formatStdin(ctx context.Context,
 // Takes stderr (io.Writer) which receives diagnostics.
 //
 // Returns int which gives the command exit status.
+//
+//rocq:requires ctx != nil && stdout != nil && stderr != nil && len(paths) > 0 claim=P-CLI-EXIT
 func formatFiles(ctx context.Context,
 	configuration formatFlags,
 	paths []string,
 	stdout, stderr io.Writer,
 ) int {
-	mode := safedisk.ModeReadOnly
-	if configuration.write {
-		mode = safedisk.ModeReadWrite
-	}
 	failed, unformatted := false, false
 	for _, schemaPath := range paths {
-		code, changed := formatOneFile(ctx, &configuration, schemaPath, mode, stdout, stderr)
+		code, changed := formatOneFile(ctx, &configuration, schemaPath, stdout, stderr)
 		switch code {
 		case exitSuccess:
 		case exitFailure:
@@ -236,20 +250,24 @@ func formatFiles(ctx context.Context,
 //
 // Takes configuration (*formatFlags) which tracks the remaining input budget.
 // Takes schemaPath (string) which identifies the schema file.
-// Takes mode (safedisk.Mode) which specifies the access mode.
 // Takes stdout (io.Writer) which receives command output.
 // Takes stderr (io.Writer) which receives diagnostics.
 //
 // Returns int which gives the command exit status.
 // Returns bool which reports whether formatting changes the source.
+//
+//rocq:requires ctx != nil && configuration != nil && stdout != nil && stderr != nil claim=P-CLI-EXIT
 func formatOneFile(ctx context.Context,
 	configuration *formatFlags,
 	schemaPath string,
-	mode safedisk.Mode,
 	stdout, stderr io.Writer,
 ) (int, bool) {
 	if ctx.Err() != nil {
 		return exitInternal, false
+	}
+	mode := safedisk.ModeReadOnly
+	if configuration.write {
+		mode = safedisk.ModeReadWrite
 	}
 	sandbox, relativeName, err := openFileSandbox(configuration.rootDirectory, schemaPath, mode)
 	if err != nil {
@@ -270,8 +288,11 @@ func formatOneFile(ctx context.Context,
 	}
 	formatted, err := periwinkle.FormatContext(ctx, source, schemaParseOptions(configuration.maxBytes)...)
 	if err != nil {
-		err = errors.Join(err, sandbox.Close())
-		fmt.Fprintf(stderr, "periwinkle fmt: %s: %v\n", schemaPath, err)
+		closeErr := sandbox.Close()
+		fmt.Fprintf(stderr, "periwinkle fmt: %s: %v\n", schemaPath, errors.Join(err, closeErr))
+		if ctx.Err() != nil || closeErr != nil {
+			return exitInternal, false
+		}
 		return exitFailure, false
 	}
 	target := formatTarget{
@@ -300,6 +321,8 @@ func formatOneFile(ctx context.Context,
 //
 // Returns int which gives the command exit status.
 // Returns bool which reports whether formatting changes the source.
+//
+//rocq:requires ctx != nil && stdout != nil && stderr != nil claim=P-CLI-EXIT
 func applyFormattedFile(ctx context.Context,
 	configuration formatFlags,
 	target formatTarget,
@@ -344,6 +367,11 @@ func applyFormattedFile(ctx context.Context,
 // Returns []byte which contains the input bytes on success.
 // Returns error which reports an invalid limit, oversized input, cancellation or a read
 // error.
+//
+//rocq:requires ctx != nil && reader != nil claim=P-CLI-EXIT
+//rocq:ensures result.1 != nil ==> len(result.0) == 0 claim=P-CLI-EXIT
+//rocq:ensures result.1 == nil ==> int64(len(result.0)) <= maxBytes claim=P-CLI-EXIT
+//rocq:ensures maxBytes <= 0 ==> result.1 != nil claim=P-CLI-EXIT
 func readBounded(ctx context.Context, reader io.Reader, maxBytes int64) ([]byte, error) {
 	if maxBytes <= 0 || maxBytes >= math.MaxInt {
 		return nil, fmt.Errorf("%w: invalid byte limit %d", errInputTooLarge, maxBytes)
@@ -359,7 +387,11 @@ func readBounded(ctx context.Context, reader io.Reader, maxBytes int64) ([]byte,
 		if err := context.Cause(ctx); err != nil {
 			return 0, err
 		}
-		return reader.Read(buffer)
+		count, err := reader.Read(buffer)
+		if count < 0 || count > len(buffer) {
+			return 0, errors.Join(errInvalidReadCount, err)
+		}
+		return count, err
 	})
 	data, err := io.ReadAll(io.LimitReader(read, maxBytes+1))
 	if cause := context.Cause(ctx); cause != nil && !errors.Is(err, cause) {

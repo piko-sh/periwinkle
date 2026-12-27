@@ -203,6 +203,12 @@ map keys. With `wire.WithValueZeroCopy(true)`, keep the source alive and
 unchanged while any borrowed data is in use. Builds with the `safe` tag
 still copy strings and map keys.
 
+Both `wire.Value.AsTimeParts` and `wire.ValueView.AsTimeParts` return
+the Unix timestamp in nanoseconds, the offset east of UTC in seconds
+and a success flag. Use them to read or re-encode an instant without
+allocating a time zone. A different value kind or an invalid offset
+returns `0, 0, false`.
+
 Pass options to `ValueFromAny` to change the defaults.
 
 | Option | Effect |
@@ -229,8 +235,15 @@ nodes and enforces `MaxDepth`, `MaxSliceLength` and `MaxRecordsTotal`.
 
 Each dynamic value counts its depth from 1, whatever the depth of the record
 that holds it. Strict verification also rejects map entries that are shared
-or that no map uses. Verification does not allocate for values of up to
-2,048 nodes and a depth of up to 256.
+or that no map uses. The dynamic value verifier has inline storage for
+2,048 nodes, 2,048 map entries and depth 256. A fresh verifier needs
+no heap allocation for its traversal within all three limits. Count map
+entries separately because a null value needs no extra node.
+
+`ValueVerifier.VerifyRef` checks blob order from the supplied cursor.
+In compatible mode, `Finish` checks the structure and depth of remaining
+roots from newer schemas. It has no cursor for those omitted roots and
+does not check their blob order.
 
 ## Decoding
 

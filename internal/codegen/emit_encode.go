@@ -59,17 +59,12 @@ func (e *emitter) anyVariableRoot() bool {
 	if !e.multiRoot() {
 		return !e.fixedRoot()
 	}
-	savedRoot, savedName := e.root, e.rootName
 	variable := false
-	for _, root := range e.roots {
-		e.root = root
-		e.rootName = e.scopedType(root.Name)
+	e.forEachRoot(func() {
 		if !e.fixedRoot() {
 			variable = true
-			break
 		}
-	}
-	e.root, e.rootName = savedRoot, savedName
+	})
 	return variable
 }
 

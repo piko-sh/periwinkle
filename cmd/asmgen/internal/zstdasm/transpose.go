@@ -64,20 +64,41 @@ const (
 	// premiseRowsMin requires at least eight rows for 8x16 strips.
 	premiseRowsMin = "rows_min rows >= 8"
 
-	// premiseRowsBound caps rows to keep stride arithmetic within 32 bits.
-	premiseRowsBound = "rows_bound rows <= 0x10000"
+	// premiseRowsBound caps rows to keep 64-bit stride arithmetic well within v1 wire limits.
+	premiseRowsBound = "rows_bound rows <= 0x10000000"
 
 	// premiseColsMin requires at least eight columns for 16x8 strips.
 	premiseColsMin = "cols_min columns >= 8"
 
-	// premiseColsBound caps columns to keep stride arithmetic within 32 bits.
+	// premiseColsBound caps columns to keep stride arithmetic within 16 bits.
 	premiseColsBound = "cols_bound columns <= 0x10000"
 
 	// premiseOutputFits requires output_len to cover the full transposed matrix.
 	premiseOutputFits = "output_fits output_len >= rows * columns"
 
+	// premiseInputFits requires input_len to cover the full input matrix.
+	premiseInputFits = "input_fits input_len >= rows * columns"
+
+	// premiseOutputStrip16x8 requires output_len to cover an 8-column strip of all rows.
+	premiseOutputStrip16x8 = "output_fits output_len >= 8 * rows"
+
+	// premiseOutputStrip8x16 requires output_len to cover an 8-row strip across columns.
+	premiseOutputStrip8x16 = "output_fits output_len >= (columns - 1) * rows + 8"
+
+	// premiseInputStrip8x16 requires input_len to cover 8 full rows.
+	premiseInputStrip8x16 = "input_fits input_len >= 8 * columns"
+
+	// premiseOutputStrip16x32 requires output_len to cover a 16-row strip across columns.
+	premiseOutputStrip16x32 = "output_fits output_len >= (columns - 1) * rows + 16"
+
+	// premiseInputStrip16x32 requires input_len to cover 16 full rows.
+	premiseInputStrip16x32 = "input_fits input_len >= 16 * columns"
+
 	// premiseOutputNoWrap guarantees the output slice address does not wrap.
 	premiseOutputNoWrap = "output_no_wrap output_base + output_len >= output_base"
+
+	// premiseInputNoWrap guarantees the input slice address does not wrap.
+	premiseInputNoWrap = "input_no_wrap input_base + input_len >= input_base"
 
 	// transposeWrites names the output slice written by every transpose kernel.
 	transposeWrites = "range(output_base, output_len)"
@@ -113,7 +134,7 @@ type neonZipStage struct {
 var (
 	// transpose16x16Contract states the Go ABI0 contract for 16x16 tile transposes.
 	transpose16x16Contract = asmarch.RocqContract{
-		Premises:   []string{premiseRowsBound, premiseColsBound, premiseOutputFits, premiseOutputNoWrap},
+		Premises:   []string{premiseRowsBound, premiseColsBound, premiseOutputFits, premiseInputFits, premiseOutputNoWrap, premiseInputNoWrap},
 		Writes:     transposeWrites,
 		Alias:      transposeAlias,
 		Terminates: true,
@@ -121,7 +142,7 @@ var (
 
 	// transpose16x8Contract states the Go ABI0 contract for 16x8 strip transposes.
 	transpose16x8Contract = asmarch.RocqContract{
-		Premises:   []string{premiseRowsBound, premiseColsMin, premiseColsBound, premiseOutputFits, premiseOutputNoWrap},
+		Premises:   []string{premiseRowsBound, premiseColsMin, premiseColsBound, premiseOutputStrip16x8, premiseOutputNoWrap, premiseInputNoWrap},
 		Writes:     transposeWrites,
 		Alias:      transposeAlias,
 		Terminates: true,
@@ -129,7 +150,7 @@ var (
 
 	// transpose16x32Contract states the Go ABI0 contract for 16x32 strip transposes.
 	transpose16x32Contract = asmarch.RocqContract{
-		Premises:   []string{premiseRowsMin16, premiseRowsBound, premiseColsBound, premiseOutputFits, premiseOutputNoWrap},
+		Premises:   []string{premiseRowsMin16, premiseRowsBound, premiseColsBound, premiseOutputStrip16x32, premiseInputStrip16x32, premiseOutputNoWrap, premiseInputNoWrap},
 		Writes:     transposeWrites,
 		Alias:      transposeAlias,
 		Terminates: true,
@@ -137,7 +158,7 @@ var (
 
 	// transpose8x16Contract states the Go ABI0 contract for 8x16 strip transposes.
 	transpose8x16Contract = asmarch.RocqContract{
-		Premises:   []string{premiseRowsMin, premiseRowsBound, premiseColsBound, premiseOutputFits, premiseOutputNoWrap},
+		Premises:   []string{premiseRowsMin, premiseRowsBound, premiseColsBound, premiseOutputStrip8x16, premiseInputStrip8x16, premiseOutputNoWrap, premiseInputNoWrap},
 		Writes:     transposeWrites,
 		Alias:      transposeAlias,
 		Terminates: true,

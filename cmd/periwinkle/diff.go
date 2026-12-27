@@ -24,6 +24,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math"
 )
 
 const (
@@ -42,6 +43,8 @@ const (
 // Takes exists (bool) which reports whether the file exists.
 //
 // Returns error which reports cancellation or output failure.
+//
+//rocq:requires ctx != nil && writer != nil claim=P-FS-CONFINED
 func writeUnifiedDiff(ctx context.Context, writer io.Writer, name string, existing, generated []byte, exists bool) error {
 	prefix, existing, generated := changedLines(ctx, existing, generated)
 	if err := context.Cause(ctx); err != nil {
@@ -69,7 +72,17 @@ func writeUnifiedDiff(ctx context.Context, writer io.Writer, name string, existi
 	if err := output.Flush(); err != nil {
 		return fmt.Errorf("flush diff: %w", err)
 	}
-	return nil
+	return context.Cause(ctx)
+}
+
+// contextCancelledPeriodically checks ctx for cancellation on every 256th iteration.
+//
+// Takes iteration (int) which counts from zero.
+//
+// Returns bool which is true when this iteration checks ctx and ctx is cancelled.
+func contextCancelledPeriodically(ctx context.Context, iteration int) bool {
+	const cancelCheckStride = 256
+	return iteration&(cancelCheckStride-1) == 0 && context.Cause(ctx) != nil
 }
 
 // changedLines isolates the hunk and counts the unchanged prefix.
@@ -80,9 +93,17 @@ func writeUnifiedDiff(ctx context.Context, writer io.Writer, name string, existi
 // Returns int which counts unchanged leading lines.
 // Returns []byte which aliases the changed part of existing.
 // Returns []byte which aliases the changed part of generated.
+//
+//rocq:requires ctx != nil claim=P-FS-CONFINED
+//rocq:ensures 0 <= result.0 && result.0 <= len(existing) && result.0 <= len(generated) claim=P-FS-CONFINED
+//rocq:ensures len(result.1) <= len(existing) - result.0 && len(result.2) <= len(generated) - result.0 claim=P-FS-CONFINED
+//rocq:ensures len(existing) == 0 || len(generated) == 0 ==> result.0 == 0 && len(result.1) == len(existing) && len(result.2) == len(generated) claim=P-FS-CONFINED
 func changedLines(ctx context.Context, existing, generated []byte) (prefix int, removed, added []byte) {
+	if err := context.Cause(ctx); err != nil {
+		return 0, nil, nil
+	}
 	for len(existing) > 0 && len(generated) > 0 {
-		if err := context.Cause(ctx); err != nil {
+		if contextCancelledPeriodically(ctx, prefix) {
 			return 0, nil, nil
 		}
 		end := bytes.IndexByte(existing, '\n') + 1
@@ -93,8 +114,8 @@ func changedLines(ctx context.Context, existing, generated []byte) (prefix int, 
 		generated = generated[end:]
 		prefix++
 	}
-	for len(existing) > 0 && len(generated) > 0 {
-		if err := context.Cause(ctx); err != nil {
+	for suffix := 0; len(existing) > 0 && len(generated) > 0; suffix++ {
+		if contextCancelledPeriodically(ctx, suffix) {
 			return 0, nil, nil
 		}
 		oldStart := lastLineStart(existing)
@@ -117,17 +138,25 @@ func changedLines(ctx context.Context, existing, generated []byte) (prefix int, 
 //
 //rocq:nopanic claim=P-FS-CONFINED
 //rocq:ensures result >= 0 && result <= len(data) claim=P-FS-CONFINED
+//rocq:allocates 0 claim=P-PERF-ZEROALLOC
 func lastLineStart(data []byte) int {
 	return bytes.LastIndexByte(bytes.TrimSuffix(data, []byte{'\n'}), '\n') + 1
 }
 
 // hunkRange uses the preceding line number when a hunk has no lines on one side.
 //
+// The line number stops at math.MaxInt instead of wrapping.
+//
 // Takes prefix (int) which counts unchanged leading lines.
 // Takes data ([]byte) which supplies the bytes to process.
 //
 // Returns int which gives the first line number in the hunk header.
 // Returns int which counts lines on this side of the hunk.
+//
+//rocq:ensures len(data) == 0 ==> result.0 == prefix && result.1 == 0 claim=P-FS-CONFINED
+//rocq:ensures len(data) != 0 ==> 1 <= result.1 && result.1 <= len(data) claim=P-FS-CONFINED
+//rocq:ensures len(data) != 0 && prefix < math.MaxInt ==> result.0 == prefix + 1 claim=P-FS-CONFINED
+//rocq:ensures prefix == math.MaxInt ==> result.0 == math.MaxInt claim=P-FS-CONFINED
 func hunkRange(prefix int, data []byte) (start, count int) {
 	if len(data) == 0 {
 		return prefix, 0
@@ -136,7 +165,10 @@ func hunkRange(prefix int, data []byte) (start, count int) {
 	if data[len(data)-1] != '\n' {
 		lines++
 	}
-	return prefix + 1, lines
+	if prefix < math.MaxInt {
+		prefix++
+	}
+	return prefix, lines
 }
 
 // writeChangedLines preserves line endings and marks an unterminated last line.
@@ -146,22 +178,29 @@ func hunkRange(prefix int, data []byte) (start, count int) {
 // Takes data ([]byte) which supplies the bytes to process.
 //
 // Returns error which reports cancellation or output failure.
+//
+//rocq:requires ctx != nil && writer != nil claim=P-FS-CONFINED
 func writeChangedLines(ctx context.Context, writer *bufio.Writer, marker byte, data []byte) error {
+	if err := context.Cause(ctx); err != nil {
+		return err
+	}
+	lineIndex := 0
 	for line := range bytes.Lines(data) {
-		if err := context.Cause(ctx); err != nil {
-			return err
+		if contextCancelledPeriodically(ctx, lineIndex) {
+			return context.Cause(ctx)
 		}
+		lineIndex++
 		if err := writer.WriteByte(marker); err != nil {
 			return err
 		}
 		if _, err := writer.Write(line); err != nil {
 			return err
 		}
-		if line[len(line)-1] != '\n' {
+		if !bytes.HasSuffix(line, []byte{'\n'}) {
 			if _, err := writer.WriteString("\n\\ No newline at end of file\n"); err != nil {
 				return err
 			}
 		}
 	}
-	return nil
+	return context.Cause(ctx)
 }

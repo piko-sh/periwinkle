@@ -63,6 +63,9 @@ const (
 	// inspectMaxUint16 is the largest canonical 16-bit union payload.
 	inspectMaxUint16 = 0xFFFF
 
+	// inspectSlotBits is the number of section slots indexed by a bitmap word.
+	inspectSlotBits = 64
+
 	// inspectBitsPerByte converts presence mask bytes to bits.
 	inspectBitsPerByte = 8
 )
@@ -98,7 +101,10 @@ type inspectValueChecker struct {
 	// frame supplies the verified frame bytes, sections and slab counts.
 	frame wire.JSONFrame
 
-	// strict rejects unknown values of open enums.
+	// maxSliceLength caps the element count of each slice or map field when non-zero.
+	maxSliceLength uint32
+
+	// strict rejects unknown values of open enums and non-zero starts on empty slices.
 	strict bool
 }
 
@@ -107,6 +113,8 @@ type inspectValueChecker struct {
 // Takes vectors ([]inspectVectorTarget) which lists the slice target sections.
 //
 // Returns error which reports the first invalid value, reference or padding byte.
+//
+//rocq:requires self != nil && self.definition != nil && self.jsonSchema != nil claim=P-INSPECT-JSON
 func (c *inspectValueChecker) checkFrame(vectors []inspectVectorTarget) error {
 	for recordIndex := range c.jsonSchema.Records {
 		record := &c.jsonSchema.Records[recordIndex]
@@ -128,16 +136,21 @@ func (c *inspectValueChecker) checkFrame(vectors []inspectVectorTarget) error {
 // Takes slot (uint16) which locates the table in the frame directory.
 //
 // Returns error which reports the first invalid row.
+//
+//rocq:requires self != nil && self.definition != nil && self.jsonSchema != nil claim=P-INSPECT-JSON
 func (c *inspectValueChecker) checkRecordTable(recordIndex int, slot uint16) error {
 	meta, ok := c.section(slot)
 	if !ok {
 		return nil
 	}
+	if recordIndex < 0 || recordIndex >= len(c.definition.Records) || recordIndex >= len(c.jsonSchema.Records) {
+		return wire.ErrInvalidValue
+	}
+	if !inspectRowsFit(c.frame.Buffer, meta) {
+		return wire.ErrBoundsViolation
+	}
 	for rowIndex := range meta.Count {
 		rowOffset := uint64(meta.Offset) + uint64(rowIndex)*uint64(meta.Stride)
-		if rowOffset+uint64(meta.Stride) > uint64(len(c.frame.Buffer)) {
-			return wire.ErrBoundsViolation
-		}
 		if err := c.checkRecordRow(recordIndex, rowOffset, meta.Stride); err != nil {
 			return fmt.Errorf("record %q row %d: %w", c.definition.Records[recordIndex].Name, rowIndex, err)
 		}
@@ -152,6 +165,9 @@ func (c *inspectValueChecker) checkRecordTable(recordIndex int, slot uint16) err
 // Takes stride (uint32) which gives the row width written by the encoder.
 //
 // Returns error which reports the first invalid byte or value in the row.
+//
+//rocq:requires self != nil && self.definition != nil && self.jsonSchema != nil claim=P-INSPECT-JSON
+//rocq:requires recordIndex >= 0 && recordIndex < len(self.definition.Records) && recordIndex < len(self.jsonSchema.Records) claim=P-INSPECT-JSON
 func (c *inspectValueChecker) checkRecordRow(recordIndex int, rowOffset uint64, stride uint32) error {
 	if err := c.checkRecordEpochs(&c.definition.Records[recordIndex], rowOffset, stride); err != nil {
 		return err
@@ -179,6 +195,8 @@ func (c *inspectValueChecker) checkRecordRow(recordIndex int, rowOffset uint64, 
 // Takes stride (uint32) which gives the row width written by the encoder.
 //
 // Returns error which reports the first non-zero padding byte or unused presence bit.
+//
+//rocq:requires self != nil && declaration != nil claim=P-INSPECT-JSON
 func (c *inspectValueChecker) checkRecordEpochs(declaration *schema.RecordDeclaration, rowOffset uint64, stride uint32) error {
 	for epochIndex := range declaration.Epochs {
 		epoch := &declaration.Epochs[epochIndex]
@@ -201,8 +219,16 @@ func (c *inspectValueChecker) checkRecordEpochs(declaration *schema.RecordDeclar
 // Takes epoch (*schema.EpochLayout) which describes the mask position and field count.
 //
 // Returns error which is wire.ErrNonCanonical when an unused bit is set.
+//
+//rocq:requires self != nil && epoch != nil claim=P-INSPECT-JSON
 func (c *inspectValueChecker) checkPresenceMask(rowOffset uint64, epoch *schema.EpochLayout) error {
-	if epoch.BitmaskSize == 0 || uint32(epoch.BitmaskFieldCount) >= epoch.BitmaskSize*inspectBitsPerByte {
+	if epoch.BitmaskSize == 0 {
+		return nil
+	}
+	if rowOffset > uint64(len(c.frame.Buffer)) || epoch.BitmaskSize > inspectWidth8 {
+		return wire.ErrBoundsViolation
+	}
+	if uint32(epoch.BitmaskFieldCount) >= epoch.BitmaskSize*inspectBitsPerByte {
 		return nil
 	}
 	mask, ok := readUintBits(c.frame.Buffer, rowOffset+uint64(epoch.BitmaskOffset), epoch.BitmaskSize)
@@ -220,6 +246,8 @@ func (c *inspectValueChecker) checkPresenceMask(rowOffset uint64, epoch *schema.
 // Takes target (*inspectVectorTarget) which describes the section and element type.
 //
 // Returns error which reports the first invalid element.
+//
+//rocq:requires self != nil && self.definition != nil && self.jsonSchema != nil && target != nil claim=P-INSPECT-JSON
 func (c *inspectValueChecker) checkVector(target *inspectVectorTarget) error {
 	if int(target.elementType) >= len(c.jsonSchema.Types) {
 		return wire.ErrInvalidValue
@@ -231,6 +259,9 @@ func (c *inspectValueChecker) checkVector(target *inspectVectorTarget) error {
 	meta, ok := c.section(target.slot)
 	if !ok {
 		return nil
+	}
+	if !inspectRowsFit(c.frame.Buffer, meta) {
+		return wire.ErrBoundsViolation
 	}
 	required := *elementSpec
 	required.Optional = false
@@ -249,8 +280,10 @@ func (c *inspectValueChecker) checkVector(target *inspectVectorTarget) error {
 // Takes slot (uint16) which locates the vector section.
 //
 // Returns error which reports the first invalid row.
+//
+//rocq:requires self != nil && self.definition != nil && self.jsonSchema != nil claim=P-INSPECT-JSON
 func (c *inspectValueChecker) checkRecordVector(recordIndex int, slot uint16) error {
-	if recordIndex >= len(c.jsonSchema.Records) {
+	if recordIndex < 0 || recordIndex >= len(c.jsonSchema.Records) {
 		return wire.ErrInvalidValue
 	}
 	if c.jsonSchema.Records[recordIndex].Slot == slot {
@@ -265,6 +298,8 @@ func (c *inspectValueChecker) checkRecordVector(recordIndex int, slot uint16) er
 // Takes byteOffset (uint64) which locates the value in the frame.
 //
 // Returns error which reports an invalid value, reference or padding byte.
+//
+//rocq:requires self != nil && self.definition != nil && self.jsonSchema != nil && spec != nil claim=P-INSPECT-JSON
 func (c *inspectValueChecker) checkValue(spec *wire.JSONTypeSpec, byteOffset uint64) error {
 	switch spec.Kind {
 	case wire.JSONKindBool:
@@ -314,12 +349,15 @@ func (c *inspectValueChecker) checkValue(spec *wire.JSONTypeSpec, byteOffset uin
 // Takes label (string) which names the slab in errors.
 //
 // Returns error which is wire.ErrBoundsViolation for an out-of-range reference.
+//
+//rocq:requires self != nil claim=P-INSPECT-JSON
+//rocq:codegen boundschecks == 0 claim=P-PERF-ZEROALLOC
 func (c *inspectValueChecker) checkSlabRef(byteOffset uint64, count uint32, label string) error {
-	reference, ok := readUintBits(c.frame.Buffer, byteOffset, inspectRefWidth)
+	reference, ok := readReference(c.frame.Buffer, byteOffset)
 	if !ok {
 		return wire.ErrBoundsViolation
 	}
-	if reference > uint64(count) {
+	if reference > count {
 		return fmt.Errorf("%s reference %d exceeds %d entries: %w", label, reference, count, wire.ErrBoundsViolation)
 	}
 	return nil
@@ -331,6 +369,9 @@ func (c *inspectValueChecker) checkSlabRef(byteOffset uint64, count uint32, labe
 // Takes byteOffset (uint64) which locates the value.
 //
 // Returns error which reports a value outside the declared set.
+//
+//rocq:requires self != nil && self.jsonSchema != nil && self.definition != nil claim=P-INSPECT-JSON
+//rocq:codegen boundschecks == 0 claim=P-PERF-ZEROALLOC
 func (c *inspectValueChecker) checkEnumAt(enumIndex uint16, byteOffset uint64) error {
 	if int(enumIndex) >= len(c.jsonSchema.Enums) || int(enumIndex) >= len(c.definition.Enums) {
 		return wire.ErrInvalidValue
@@ -351,6 +392,8 @@ func (c *inspectValueChecker) checkEnumAt(enumIndex uint16, byteOffset uint64) e
 // Takes bits (uint64) which holds the raw stored value.
 //
 // Returns error which is wire.ErrInvalidValue for a rejected value.
+//
+//rocq:requires self != nil && self.jsonSchema != nil && self.definition != nil claim=P-INSPECT-JSON
 func (c *inspectValueChecker) checkEnumBits(enumIndex uint16, bits uint64) error {
 	if int(enumIndex) >= len(c.jsonSchema.Enums) || int(enumIndex) >= len(c.definition.Enums) {
 		return wire.ErrInvalidValue
@@ -373,12 +416,14 @@ func (c *inspectValueChecker) checkEnumBits(enumIndex uint16, bits uint64) error
 // Takes byteOffset (uint64) which locates the struct.
 //
 // Returns error which reports the first invalid byte or value.
+//
+//rocq:requires self != nil && self.jsonSchema != nil && self.definition != nil claim=P-INSPECT-JSON
 func (c *inspectValueChecker) checkStruct(structIndex uint16, byteOffset uint64) error {
 	if int(structIndex) >= len(c.jsonSchema.Structs) || int(structIndex) >= len(c.definition.Structs) {
 		return wire.ErrInvalidValue
 	}
 	spec := &c.jsonSchema.Structs[structIndex]
-	if byteOffset+uint64(spec.Size) > uint64(len(c.frame.Buffer)) {
+	if !inspectSpan(c.frame.Buffer, byteOffset, uint64(spec.Size)) {
 		return wire.ErrBoundsViolation
 	}
 	if err := c.checkPads(byteOffset, c.definition.Structs[structIndex].Pads); err != nil {
@@ -393,18 +438,46 @@ func (c *inspectValueChecker) checkStruct(structIndex uint16, byteOffset uint64)
 	return nil
 }
 
+// inspectArrayChecks counts distinct element locations in a fixed array.
+//
+// Elements without data occupy zero bytes. They all share one type and offset, so checking
+// the first element covers the entire array.
+//
+// Takes length (uint32) which counts the declared elements.
+// Takes stride (uint32) which gives their byte spacing.
+//
+// Returns uint32 which counts the positions to inspect.
+//
+//rocq:allocates 0 claim=P-PERF-ZEROALLOC
+//rocq:inline callers=inspectValueChecker.checkArray claim=P-PERF-INLINE
+//rocq:nopanic claim=P-INSPECT-JSON
+//rocq:ensures stride != 0 ==> result == length claim=P-INSPECT-JSON
+//rocq:ensures length == 0 ==> result == 0 claim=P-INSPECT-JSON
+//rocq:ensures length != 0 && stride == 0 ==> result == 1 claim=P-INSPECT-JSON
+func inspectArrayChecks(length, stride uint32) uint32 {
+	if stride == 0 {
+		return min(length, 1)
+	}
+	return length
+}
+
 // checkArray checks every element of one inline fixed-length array.
 //
 // Takes spec (*wire.JSONTypeSpec) which describes the array.
 // Takes byteOffset (uint64) which locates the first element.
 //
 // Returns error which reports the first invalid element.
+//
+//rocq:requires self != nil && self.definition != nil && self.jsonSchema != nil && spec != nil claim=P-INSPECT-JSON
 func (c *inspectValueChecker) checkArray(spec *wire.JSONTypeSpec, byteOffset uint64) error {
 	if int(spec.TargetIndex) >= len(c.jsonSchema.Types) {
 		return wire.ErrInvalidValue
 	}
+	if !inspectSpan(c.frame.Buffer, byteOffset, uint64(spec.ArrayLen)*uint64(spec.ElemStride)) {
+		return wire.ErrBoundsViolation
+	}
 	elementSpec := &c.jsonSchema.Types[spec.TargetIndex]
-	for index := range spec.ArrayLen {
+	for index := range inspectArrayChecks(spec.ArrayLen, spec.ElemStride) {
 		if err := c.checkValue(elementSpec, byteOffset+uint64(index)*uint64(spec.ElemStride)); err != nil {
 			return fmt.Errorf("element %d: %w", index, err)
 		}
@@ -418,14 +491,20 @@ func (c *inspectValueChecker) checkArray(spec *wire.JSONTypeSpec, byteOffset uin
 // Takes byteOffset (uint64) which locates the slot.
 //
 // Returns error which reports an unknown tag, padding bytes or an invalid payload.
+//
+//rocq:requires self != nil && self.definition != nil && self.jsonSchema != nil claim=P-INSPECT-JSON
+//rocq:codegen boundschecks == 0 claim=P-PERF-ZEROALLOC
 func (c *inspectValueChecker) checkUnion(unionIndex uint16, byteOffset uint64) error {
 	if int(unionIndex) >= len(c.jsonSchema.Unions) {
 		return wire.ErrInvalidValue
 	}
-	if byteOffset+inspectUnionWidth > uint64(len(c.frame.Buffer)) {
+	if byteOffset > uint64(len(c.frame.Buffer)) {
 		return wire.ErrBoundsViolation
 	}
-	slot := c.frame.Buffer[byteOffset : byteOffset+inspectUnionWidth]
+	slot := c.frame.Buffer[byteOffset:]
+	if len(slot) < inspectUnionWidth {
+		return wire.ErrBoundsViolation
+	}
 	if slot[1] != 0 || slot[2] != 0 || slot[inspectUnionPaddingEnd] != 0 {
 		return fmt.Errorf("non-zero union padding: %w", wire.ErrNonCanonical)
 	}
@@ -456,6 +535,8 @@ func (c *inspectValueChecker) checkUnion(unionIndex uint16, byteOffset uint64) e
 // Takes payload (uint32) which holds the stored payload.
 //
 // Returns error which reports an invalid or non-canonical payload.
+//
+//rocq:requires self != nil && self.definition != nil && self.jsonSchema != nil && spec != nil claim=P-INSPECT-JSON
 func (c *inspectValueChecker) checkUnionPayload(spec *wire.JSONTypeSpec, payload uint32) error {
 	switch spec.Kind {
 	case wire.JSONKindUnit:
@@ -502,6 +583,8 @@ func (c *inspectValueChecker) checkUnionPayload(spec *wire.JSONTypeSpec, payload
 // Takes optional (bool) which allows a zero reference.
 //
 // Returns error which is wire.ErrBoundsViolation for a zero or out-of-range reference.
+//
+//rocq:requires self != nil && self.jsonSchema != nil claim=P-INSPECT-JSON
 func (c *inspectValueChecker) checkRecordRef(recordIndex uint16, reference uint32, optional bool) error {
 	if reference == 0 {
 		if optional {
@@ -525,14 +608,27 @@ func (c *inspectValueChecker) checkRecordRef(recordIndex uint16, reference uint3
 // Takes byteOffset (uint64) which locates the field.
 //
 // Returns error which is wire.ErrBoundsViolation for a range outside the section.
+//
+//rocq:requires self != nil && spec != nil claim=P-INSPECT-JSON
+//rocq:codegen boundschecks == 0 claim=P-PERF-ZEROALLOC
 func (c *inspectValueChecker) checkRange(spec *wire.JSONTypeSpec, byteOffset uint64) error {
-	if byteOffset+inspectSliceWidth > uint64(len(c.frame.Buffer)) {
+	if byteOffset > uint64(len(c.frame.Buffer)) {
 		return wire.ErrBoundsViolation
 	}
-	start := binary.LittleEndian.Uint32(c.frame.Buffer[byteOffset:])
-	count := binary.LittleEndian.Uint32(c.frame.Buffer[byteOffset+inspectRefWidth:])
+	slot := c.frame.Buffer[byteOffset:]
+	if len(slot) < inspectSliceWidth {
+		return wire.ErrBoundsViolation
+	}
+	start := binary.LittleEndian.Uint32(slot)
+	count := binary.LittleEndian.Uint32(slot[inspectRefWidth:])
 	if count == 0 {
+		if c.strict && start != 0 {
+			return fmt.Errorf("empty slice has non-zero start %d: %w", start, wire.ErrNonCanonical)
+		}
 		return nil
+	}
+	if c.maxSliceLength > 0 && count > c.maxSliceLength {
+		return fmt.Errorf("slice length %d exceeds limit %d: %w", count, c.maxSliceLength, wire.ErrLimitExceeded)
 	}
 	meta, ok := c.section(spec.TargetSlot)
 	if !ok || uint64(start)+uint64(count) > uint64(meta.Count) {
@@ -547,7 +643,13 @@ func (c *inspectValueChecker) checkRange(spec *wire.JSONTypeSpec, byteOffset uin
 // Takes pads ([]schema.PadSpan) which lists the spans relative to baseOffset.
 //
 // Returns error which is wire.ErrNonCanonical for a non-zero padding byte.
+//
+//rocq:requires self != nil claim=P-INSPECT-JSON
+//rocq:codegen boundschecks == 0 claim=P-PERF-ZEROALLOC
 func (c *inspectValueChecker) checkPads(baseOffset uint64, pads []schema.PadSpan) error {
+	if baseOffset > uint64(len(c.frame.Buffer)) {
+		return wire.ErrBoundsViolation
+	}
 	for index := range pads {
 		start := baseOffset + uint64(pads[index].Offset)
 		end := start + uint64(pads[index].Length)
@@ -570,9 +672,17 @@ func (c *inspectValueChecker) checkPads(baseOffset uint64, pads []schema.PadSpan
 // Takes bit (uint8) which selects the bit.
 //
 // Returns bool which is true when the bit is set and the mask is readable.
+//
+//rocq:requires self != nil claim=P-INSPECT-JSON
+//rocq:allocates 0 claim=P-PERF-ZEROALLOC
+//rocq:inline callers=inspectValueChecker.checkRecordRow claim=P-PERF-INLINE
+//rocq:codegen boundschecks == 0 claim=P-PERF-ZEROALLOC
 func (c *inspectValueChecker) bitSet(maskOffset uint64, size uint32, bit uint8) bool {
-	mask, ok := readUintBits(c.frame.Buffer, maskOffset, size)
-	return ok && mask&(uint64(1)<<bit) != 0
+	if size > inspectWidth8 || uint32(bit) >= size*inspectBitsPerByte || size&(size-1) != 0 || !inspectSpan(c.frame.Buffer, maskOffset, uint64(size)) {
+		return false
+	}
+	index := maskOffset + uint64(bit/inspectBitsPerByte)
+	return index < uint64(len(c.frame.Buffer)) && c.frame.Buffer[index]&(1<<(bit%inspectBitsPerByte)) != 0
 }
 
 // section returns the metadata of a present section.
@@ -581,6 +691,10 @@ func (c *inspectValueChecker) bitSet(maskOffset uint64, size uint32, bit uint8) 
 //
 // Returns wire.SectionMeta which describes the section.
 // Returns bool which is false when the slot is unknown or the section is absent.
+//
+//rocq:requires self != nil claim=P-INSPECT-JSON
+//rocq:allocates 0 claim=P-PERF-ZEROALLOC
+//rocq:inline callers=inspectValueChecker.checkRecordTable,inspectValueChecker.checkVector,inspectValueChecker.checkRange,inspectValueChecker.checkRecordRef claim=P-PERF-INLINE
 func (c *inspectValueChecker) section(slot uint16) (wire.SectionMeta, bool) {
 	if int(slot) >= len(c.frame.Sections) || !c.frame.Sections[slot].Present {
 		return wire.SectionMeta{}, false
@@ -593,9 +707,44 @@ func (c *inspectValueChecker) section(slot uint16) (wire.SectionMeta, bool) {
 // Takes jsonSchema (*wire.JSONSchema) which supplies the record field layouts.
 //
 // Returns []inspectVectorTarget which holds one entry per distinct section slot.
+//
+//rocq:requires jsonSchema != nil claim=P-INSPECT-JSON
 func buildInspectVectorTargets(jsonSchema *wire.JSONSchema) []inspectVectorTarget {
-	var targets []inspectVectorTarget
-	seen := make(map[uint16]struct{})
+	var seen [wire.DefaultMaxSections / inspectSlotBits]uint64
+	count := markInspectSlots(jsonSchema, seen[:])
+	if count < 0 {
+		return wideInspectVectors(jsonSchema)
+	}
+	return takeInspectSlots(jsonSchema, seen[:], count)
+}
+
+// wideInspectVectors lists the targets of a schema with slots past the default limit.
+//
+// Its bitmap covers every 16-bit slot. A separate function keeps that bitmap off the stack
+// of buildInspectVectorTargets.
+//
+// Takes jsonSchema (*wire.JSONSchema) which describes the record fields.
+//
+// Returns []inspectVectorTarget which holds one entry per distinct section slot.
+//
+//rocq:requires jsonSchema != nil claim=P-INSPECT-JSON
+func wideInspectVectors(jsonSchema *wire.JSONSchema) []inspectVectorTarget {
+	var seen [1 << 16 / inspectSlotBits]uint64
+	count := markInspectSlots(jsonSchema, seen[:])
+	return takeInspectSlots(jsonSchema, seen[:], count)
+}
+
+// markInspectSlots marks and counts the distinct slice slots.
+//
+// Takes jsonSchema (*wire.JSONSchema) which describes the record fields.
+// Takes seen ([]uint64) which is an empty bitmap that receives one bit per slot.
+//
+// Returns int which counts the marked slots, or is -1 when a slot does not fit in seen.
+//
+//rocq:requires jsonSchema != nil claim=P-INSPECT-JSON
+//rocq:allocates 0 claim=P-PERF-ZEROALLOC
+func markInspectSlots(jsonSchema *wire.JSONSchema, seen []uint64) int {
+	count := 0
 	for recordIndex := range jsonSchema.Records {
 		fields := jsonSchema.Records[recordIndex].Fields
 		for index := range fields {
@@ -603,15 +752,48 @@ func buildInspectVectorTargets(jsonSchema *wire.JSONSchema) []inspectVectorTarge
 			if spec.Kind != wire.JSONKindSlice {
 				continue
 			}
-			if _, exists := seen[spec.TargetSlot]; exists {
+			word, mask := spec.TargetSlot/inspectSlotBits, uint64(1)<<(spec.TargetSlot%inspectSlotBits)
+			if int(word) >= len(seen) {
+				return -1
+			}
+			if seen[word]&mask == 0 {
+				seen[word] |= mask
+				count++
+			}
+		}
+	}
+	return count
+}
+
+// takeInspectSlots builds one target for each slot that markInspectSlots marked.
+//
+// It clears a bit on first use, so the first declaration describes a shared vector.
+//
+// Takes jsonSchema (*wire.JSONSchema) which describes the record fields.
+// Takes seen ([]uint64) which holds all selected slots.
+// Takes count (int) which is the number of set bits in seen.
+//
+// Returns []inspectVectorTarget which holds the targets in declaration order.
+//
+//rocq:requires jsonSchema != nil && count >= 0 claim=P-INSPECT-JSON
+func takeInspectSlots(jsonSchema *wire.JSONSchema, seen []uint64, count int) []inspectVectorTarget {
+	if count == 0 {
+		return nil
+	}
+	targets := make([]inspectVectorTarget, 0, count)
+	for recordIndex := range jsonSchema.Records {
+		fields := jsonSchema.Records[recordIndex].Fields
+		for index := range fields {
+			spec := &fields[index].Type
+			if spec.Kind != wire.JSONKindSlice {
 				continue
 			}
-			seen[spec.TargetSlot] = struct{}{}
-			targets = append(targets, inspectVectorTarget{
-				elementType: spec.TargetIndex,
-				slot:        spec.TargetSlot,
-				isRefVector: spec.IsRefVector,
-			})
+			word, mask := spec.TargetSlot/inspectSlotBits, uint64(1)<<(spec.TargetSlot%inspectSlotBits)
+			if seen[word]&mask == 0 {
+				continue
+			}
+			seen[word] &^= mask
+			targets = append(targets, inspectVectorTarget{elementType: spec.TargetIndex, slot: spec.TargetSlot, isRefVector: spec.IsRefVector})
 		}
 	}
 	return targets
@@ -622,6 +804,11 @@ func buildInspectVectorTargets(jsonSchema *wire.JSONSchema) []inspectVectorTarge
 // Takes kind (wire.JSONKind) which names the integer kind.
 //
 // Returns uint32 which gives the width in bytes, or 0 for other kinds.
+//
+//rocq:allocates 0 claim=P-PERF-ZEROALLOC
+//rocq:inline callers=inspectValueChecker.checkEnumAt claim=P-PERF-INLINE
+//rocq:nopanic claim=P-INSPECT-JSON
+//rocq:ensures result == 0 || result == 1 || result == 2 || result == 4 || result == 8 claim=P-INSPECT-JSON
 func jsonKindWidth(kind wire.JSONKind) uint32 {
 	switch kind {
 	case wire.JSONKindU8, wire.JSONKindI8, wire.JSONKindBool:
@@ -644,11 +831,22 @@ func jsonKindWidth(kind wire.JSONKind) uint32 {
 //
 // Returns uint32 which holds the reference.
 // Returns bool which is false for an out-of-bounds read.
+//
+//rocq:allocates 0 claim=P-PERF-ZEROALLOC
+//rocq:inline callers=inspectValueChecker.checkValue,inspectValueChecker.checkSlabRef claim=P-PERF-INLINE
+//rocq:codegen boundschecks == 0 claim=P-PERF-ZEROALLOC
+//rocq:nopanic claim=P-INSPECT-JSON
+//rocq:ensures result.1 == (byteOffset <= uint64(len(buffer)) && uint64(len(buffer)) - byteOffset >= 4) claim=P-INSPECT-JSON
+//rocq:ensures !result.1 ==> result.0 == 0 claim=P-INSPECT-JSON
 func readReference(buffer []byte, byteOffset uint64) (uint32, bool) {
-	if byteOffset+inspectRefWidth > uint64(len(buffer)) {
+	if byteOffset > uint64(len(buffer)) {
 		return 0, false
 	}
-	return binary.LittleEndian.Uint32(buffer[byteOffset:]), true
+	raw := buffer[byteOffset:]
+	if len(raw) < inspectRefWidth {
+		return 0, false
+	}
+	return binary.LittleEndian.Uint32(raw), true
 }
 
 // readUintBits reads a little-endian unsigned value of 1, 2, 4 or 8 bytes.
@@ -659,21 +857,66 @@ func readReference(buffer []byte, byteOffset uint64) (uint32, bool) {
 //
 // Returns uint64 which holds the value.
 // Returns bool which is false for an unsupported width or an out-of-bounds read.
+//
+//rocq:allocates 0 claim=P-PERF-ZEROALLOC
+//rocq:inline callers=inspectValueChecker.checkPresenceMask,inspectValueChecker.checkEnumAt claim=P-PERF-INLINE
+//rocq:codegen boundschecks == 0 claim=P-PERF-ZEROALLOC
+//rocq:nopanic claim=P-INSPECT-JSON
+//rocq:ensures result.1 == ((width == 1 || width == 2 || width == 4 || width == 8) && byteOffset <= uint64(len(buffer)) && uint64(width) <= uint64(len(buffer)) - byteOffset) claim=P-INSPECT-JSON
+//rocq:ensures !result.1 ==> result.0 == 0 claim=P-INSPECT-JSON
 func readUintBits(buffer []byte, byteOffset uint64, width uint32) (uint64, bool) {
-	if width == 0 || byteOffset+uint64(width) > uint64(len(buffer)) {
+	if byteOffset >= uint64(len(buffer)) {
 		return 0, false
 	}
-	raw := buffer[byteOffset : byteOffset+uint64(width)]
+	raw := buffer[byteOffset:]
 	switch width {
 	case inspectWidth1:
 		return uint64(raw[0]), true
 	case inspectWidth2:
-		return uint64(binary.LittleEndian.Uint16(raw)), true
+		if len(raw) >= inspectWidth2 {
+			return uint64(binary.LittleEndian.Uint16(raw)), true
+		}
 	case inspectWidth4:
-		return uint64(binary.LittleEndian.Uint32(raw)), true
+		if len(raw) >= inspectWidth4 {
+			return uint64(binary.LittleEndian.Uint32(raw)), true
+		}
 	case inspectWidth8:
-		return binary.LittleEndian.Uint64(raw), true
-	default:
-		return 0, false
+		if len(raw) >= inspectWidth8 {
+			return binary.LittleEndian.Uint64(raw), true
+		}
 	}
+	return 0, false
+}
+
+// inspectSpan validates a half-open range without forming a wrapping end.
+//
+// Takes buffer ([]byte) which bounds the range.
+// Takes offset (uint64) which is the first byte.
+// Takes size (uint64) which counts bytes in the range.
+//
+// Returns bool which reports whether the entire range fits.
+//
+//rocq:allocates 0 claim=P-PERF-ZEROALLOC
+//rocq:inline callers=inspectValueChecker.checkArray,inspectValueChecker.checkStruct,inspectValueChecker.bitSet claim=P-PERF-INLINE
+//rocq:nopanic claim=P-INSPECT-JSON
+//rocq:ensures result == (size <= uint64(len(buffer)) && offset <= uint64(len(buffer)) - size) claim=P-INSPECT-JSON
+func inspectSpan(buffer []byte, offset, size uint64) bool {
+	return offset <= uint64(len(buffer)) && size <= uint64(len(buffer))-offset
+}
+
+// inspectRowsFit checks the whole table before walking its rows. Count,
+// stride and start are uint32, so their product plus the start fits in uint64.
+//
+// Takes buffer ([]byte) which contains the frame.
+// Takes meta (wire.SectionMeta) which gives the location, stride and row count.
+//
+// Returns bool which reports whether all declared rows fit.
+//
+//rocq:allocates 0 claim=P-PERF-ZEROALLOC
+//rocq:inline callers=inspectValueChecker.checkRecordTable,inspectValueChecker.checkVector claim=P-PERF-INLINE
+//rocq:nopanic claim=P-INSPECT-JSON
+//rocq:ensures meta.Count == 0 ==> result claim=P-INSPECT-JSON
+//rocq:ensures meta.Count > 0 && meta.Stride == 0 ==> !result claim=P-INSPECT-JSON
+func inspectRowsFit(buffer []byte, meta wire.SectionMeta) bool {
+	return meta.Count == 0 || meta.Stride != 0 && uint64(meta.Offset)+uint64(meta.Count)*uint64(meta.Stride) <= uint64(len(buffer))
 }

@@ -170,16 +170,19 @@ Qed.
 (**
   [stepDAGTopologicalSort_contract] establishes the full contract for
   [wire.stepDAGTopologicalSort], including panic-freedom.
+
+  The entry guard on the target index of [inDegree] also justifies both old reads.
 *)
 Theorem stepDAGTopologicalSort_contract : subject_goal.
 Proof.
   destruct step_topo_all as (Hholds & Hnopanic & _).
   split; [| split].
-  - intros args heap results finalHeap Hpre Hrun.
-    exact (proj1 (Hholds args heap results finalHeap Hpre Hrun)).
-  - intros args heap results finalHeap Hpre Hrun.
-    exact (proj2 (Hholds args heap results finalHeap Hpre Hrun)).
-  - exact Hnopanic.
+  3: intros g args vals heap Hpre;
+     apply (Hnopanic g args vals heap); unfold step_topo_pre; tauto.
+  all: intros args heap results finalHeap Hpre Hrun;
+    assert (Hentry : step_topo_pre args heap) by (unfold step_topo_pre; tauto);
+    destruct (Hholds args heap results finalHeap Hentry Hrun) as [Hsingle Hmultiple];
+    split; [tauto | assumption].
 Qed.
 
 (**
@@ -188,5 +191,8 @@ Qed.
 *)
 Theorem stepDAGTopologicalSort_contract_nostuck : nostuck_goal.
 Proof.
-  exact (proj2 (proj2 step_topo_all)).
+  intros g args vals heap Hpre.
+  apply (proj2 (proj2 step_topo_all) g args vals heap).
+  unfold step_topo_pre.
+  tauto.
 Qed.

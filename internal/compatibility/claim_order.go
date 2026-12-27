@@ -177,10 +177,14 @@ func sharedClaimOwners(previous, current *schema.Schema) map[string][]claimOwner
 		if !ok {
 			continue
 		}
+		nextFields := make(map[string]*schema.FieldDeclaration, len(next.Fields))
+		for fieldIndex := range next.Fields {
+			nextFields[next.Fields[fieldIndex].Name] = &next.Fields[fieldIndex]
+		}
 		claimed := make(map[string]struct{})
 		for fieldIndex := range record.Fields {
 			field := &record.Fields[fieldIndex]
-			nextField := recordField(next, field.Name)
+			nextField := nextFields[field.Name]
 			if !field.Deprecated && nextField != nil && !nextField.Deprecated {
 				addTableClaims(previous, current, record, field, nextField, claimed)
 			}
@@ -213,22 +217,6 @@ func addTableClaims(previous, current *schema.Schema, record *schema.RecordDecla
 			claimed[targetRecord.Name] = struct{}{}
 		}
 	}
-}
-
-// recordField finds a field by name.
-//
-// Takes record (*schema.RecordDeclaration) which declares the fields.
-// Takes name (string) which names the field.
-//
-// Returns *schema.FieldDeclaration which points into record.Fields or is nil when the
-// field is absent.
-func recordField(record *schema.RecordDeclaration, name string) *schema.FieldDeclaration {
-	for index := range record.Fields {
-		if record.Fields[index].Name == name {
-			return &record.Fields[index]
-		}
-	}
-	return nil
 }
 
 // inSameTree reports whether two records belong to the recursive group of one @tree.

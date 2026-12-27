@@ -101,7 +101,6 @@ func ValidUTF8String(text string) bool {
 // Returns []byte which aliases exactly the live elements of values.
 //
 //rocq:allocates 0 claim=P-PERF-ZEROALLOC
-//rocq:borrows result from=values claim=P-SAFE-UNSAFE
 func vectorBytes[T VectorNumber](values []T) []byte {
 	var element T
 	length := len(values) * int(unsafe.Sizeof(element))

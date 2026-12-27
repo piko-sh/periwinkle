@@ -19,10 +19,12 @@
 package wire
 
 import (
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"github.com/stretchr/testify/require"
 	"math"
 	"testing"
-
-	"github.com/stretchr/testify/require"
 )
 
 func TestBlobWriterProducesVerifiedSlab(t *testing.T) {
@@ -234,4 +236,72 @@ func TestBlobWriterOffsets16AndHelpers(t *testing.T) {
 	writer.ResetWithFlags(overLimitSlab, 1, SectionFlagOffsets16)
 	require.Zero(t, writer.Append(make([]byte, 65_536)))
 	require.ErrorIs(t, writer.Err(), ErrBoundsViolation)
+}
+
+//rocq:ensures result.0 claim=P-PERF-SLABWRITER
+//rocq:ensures result.1 claim=P-PERF-SLABWRITER
+//rocq:ensures result.2 claim=P-PERF-SLABWRITER
+func probeBlobReservation(compact bool, size uint8, repeat bool) (bool, bool, bool) {
+	width := 4
+	var flags uint8
+	if compact {
+		width = 2
+		flags = SectionFlagOffsets16
+	}
+	const room = 128
+	start := 1 + 3*width
+	frame := bytes.Repeat([]byte{0xa5}, start+room+1)
+	expected := bytes.Clone(frame)
+	var writer BlobWriter
+	writer.ResetWithFlags(frame[1:len(frame)-1], 2, flags)
+	clear(expected[1 : 1+width])
+	var n, used int
+	var failed bool
+	resultOK := true
+	payload := bytes.Repeat([]byte{0x9b}, int(size))
+	for i := range 3 {
+		if i > 0 {
+			if repeat {
+				payload = bytes.Repeat([]byte{byte(i)}, int(size))
+			} else {
+				payload = bytes.Repeat([]byte{byte(i)}, room-used)
+			}
+		}
+		var want uint32
+		if len(payload) > 0 {
+			if n == 2 || len(payload) > room-used {
+				failed = true
+			} else {
+				n++
+				want = uint32(n)
+				copy(expected[start+used:], payload)
+				used += len(payload)
+				slot := expected[1+n*width:]
+				if compact {
+					binary.LittleEndian.PutUint16(slot, uint16(used))
+				} else {
+					binary.LittleEndian.PutUint32(slot, uint32(used))
+				}
+			}
+		}
+		got := writer.Append(payload)
+		resultOK = resultOK && got == want && errors.Is(writer.Err(), ErrBoundsViolation) == failed
+		if !bytes.Equal(frame, expected) || len(writer.data) != room-used || len(writer.offsets) != (2-n)*width || writer.count != uint32(n) || writer.currentOffset != uint32(used) {
+			return resultOK, false, false
+		}
+	}
+	complete := !failed && used == room && n == 2
+	return resultOK, true, (writer.Finish() == nil) == complete
+}
+
+func TestBlobWriterReservation(t *testing.T) {
+	t.Parallel()
+	for length := range 256 {
+		for _, compact := range []bool{false, true} {
+			for _, repeat := range []bool{false, true} {
+				ref, bytesOK, finished := probeBlobReservation(compact, uint8(length), repeat)
+				require.Truef(t, ref && bytesOK && finished, "length=%d compact=%t repeat=%t refs=%t data=%t finish=%t", length, compact, repeat, ref, bytesOK, finished)
+			}
+		}
+	}
 }

@@ -96,6 +96,12 @@ type rootReach struct {
 	// blobSectionIndex locates the schema's BlobSlab section, or -1 if absent.
 	blobSectionIndex int
 
+	// valueNodeSectionIndex locates the schema's _Value section, or -1 if absent.
+	valueNodeSectionIndex int
+
+	// valueMapSectionIndex locates the schema's _ValueMapEntry section, or -1 if absent.
+	valueMapSectionIndex int
+
 	// generation gives each root selection a distinct stamp while earlier marks remain.
 	generation uint32
 
@@ -104,6 +110,9 @@ type rootReach struct {
 
 	// hasBlobs reports whether the selected root reaches any bytes type.
 	hasBlobs bool
+
+	// hasValues reports whether the selected root reaches any dynamic value type.
+	hasValues bool
 }
 
 // clearMarks forgets every struct and union mark.
@@ -121,30 +130,33 @@ func (e *emitter) reachTables() *rootReach {
 	}
 	definition := e.schema
 	reach := &rootReach{
-		structIndexByName:  make(map[string]int, len(definition.Structs)),
-		unionIndexByName:   make(map[string]int, len(definition.Unions)),
-		all:                make([]int, max(len(definition.Records), len(definition.Structs), len(definition.Unions), len(definition.Sections), len(definition.SCCs))),
-		sectionsByRecord:   make([][]int, len(definition.Records)),
-		verifyPositions:    make([][]int, len(definition.Sections)),
-		recordPositions:    make([][]int, len(definition.Records)),
-		componentsByAnchor: make([][]int, len(definition.Records)),
-		structMarks:        make([]uint32, len(definition.Structs)),
-		unionMarks:         make([]uint32, len(definition.Unions)),
-		commonSections:     nil,
-		stringSectionIndex: -1,
-		blobSectionIndex:   -1,
-		hasStrings:         false,
-		hasBlobs:           false,
-		cyclicComponents:   nil,
-		records:            nil,
-		structs:            nil,
-		unions:             nil,
-		sections:           nil,
-		verifyOrder:        nil,
-		recordOrder:        nil,
-		components:         nil,
-		positions:          nil,
-		generation:         0,
+		structIndexByName:     make(map[string]int, len(definition.Structs)),
+		unionIndexByName:      make(map[string]int, len(definition.Unions)),
+		all:                   make([]int, max(len(definition.Records), len(definition.Structs), len(definition.Unions), len(definition.Sections), len(definition.SCCs))),
+		sectionsByRecord:      make([][]int, len(definition.Records)),
+		verifyPositions:       make([][]int, len(definition.Sections)),
+		recordPositions:       make([][]int, len(definition.Records)),
+		componentsByAnchor:    make([][]int, len(definition.Records)),
+		structMarks:           make([]uint32, len(definition.Structs)),
+		unionMarks:            make([]uint32, len(definition.Unions)),
+		commonSections:        nil,
+		stringSectionIndex:    -1,
+		blobSectionIndex:      -1,
+		valueNodeSectionIndex: -1,
+		valueMapSectionIndex:  -1,
+		hasStrings:            false,
+		hasBlobs:              false,
+		hasValues:             false,
+		cyclicComponents:      nil,
+		records:               nil,
+		structs:               nil,
+		unions:                nil,
+		sections:              nil,
+		verifyOrder:           nil,
+		recordOrder:           nil,
+		components:            nil,
+		positions:             nil,
+		generation:            0,
 	}
 	for index := range reach.all {
 		reach.all[index] = index
@@ -175,6 +187,27 @@ func (e *emitter) reachTables() *rootReach {
 	return reach
 }
 
+// indexUnownedSection records the index of a section that no record owns.
+//
+// Takes reach (*rootReach) which receives the index.
+// Takes section (*schema.ResolvedSection) which describes the section.
+// Takes index (int) which locates the section in the schema.
+func (e *emitter) indexUnownedSection(reach *rootReach, section *schema.ResolvedSection, index int) {
+	definition := e.schema
+	switch {
+	case section.Kind == wire.SectionKindStringSlab:
+		reach.stringSectionIndex = index
+	case section.Kind == wire.SectionKindBlobSlab:
+		reach.blobSectionIndex = index
+	case definition.UsesValue && section.SectionID == definition.ValueNodeSectionID:
+		reach.valueNodeSectionIndex = index
+	case definition.UsesValue && section.SectionID == definition.ValueMapSectionID:
+		reach.valueMapSectionIndex = index
+	default:
+		reach.commonSections = append(reach.commonSections, index)
+	}
+}
+
 // indexReachSections records section owners, slab indices and positions in
 // TopologicalVerifyOrder.
 //
@@ -189,14 +222,7 @@ func (e *emitter) indexReachSections(reach *rootReach) {
 		sectionIndexByID[section.SectionID] = index
 		owner, owned := e.sectionOwner(section)
 		if !owned {
-			switch section.Kind {
-			case wire.SectionKindStringSlab:
-				reach.stringSectionIndex = index
-			case wire.SectionKindBlobSlab:
-				reach.blobSectionIndex = index
-			default:
-				reach.commonSections = append(reach.commonSections, index)
-			}
+			e.indexUnownedSection(reach, section, index)
 			continue
 		}
 		if owner >= 0 && owner < len(definition.Records) {
@@ -235,6 +261,20 @@ func (e *emitter) sectionOwner(section *schema.ResolvedSection) (int, bool) {
 	}
 }
 
+// appendOptionalSection appends a section index when the selected root uses the section.
+//
+// Takes sections ([]int) which lists the section indices so far.
+// Takes include (bool) which reports whether the root uses the section.
+// Takes index (int) which locates the section, or is negative when it is absent.
+//
+// Returns []int which lists the section indices including any new one.
+func appendOptionalSection(sections []int, include bool, index int) []int {
+	if include && index >= 0 {
+		return append(sections, index)
+	}
+	return sections
+}
+
 // collectReach rebuilds the lists of the selected root from the records in scopeQueue.
 func (e *emitter) collectReach() {
 	reach := e.reachTables()
@@ -246,6 +286,7 @@ func (e *emitter) collectReach() {
 	reach.unions = reach.unions[:0]
 	reach.hasStrings = false
 	reach.hasBlobs = false
+	reach.hasValues = false
 	for _, recordIndex := range reach.records {
 		record := &definition.Records[recordIndex]
 		for fieldIndex := range record.Fields {
@@ -256,12 +297,10 @@ func (e *emitter) collectReach() {
 	slices.Sort(reach.unions)
 
 	reach.sections = append(reach.sections[:0], reach.commonSections...)
-	if reach.hasStrings && reach.stringSectionIndex >= 0 {
-		reach.sections = append(reach.sections, reach.stringSectionIndex)
-	}
-	if reach.hasBlobs && reach.blobSectionIndex >= 0 {
-		reach.sections = append(reach.sections, reach.blobSectionIndex)
-	}
+	reach.sections = appendOptionalSection(reach.sections, reach.hasStrings, reach.stringSectionIndex)
+	reach.sections = appendOptionalSection(reach.sections, reach.hasBlobs, reach.blobSectionIndex)
+	reach.sections = appendOptionalSection(reach.sections, reach.hasValues, reach.valueNodeSectionIndex)
+	reach.sections = appendOptionalSection(reach.sections, reach.hasValues, reach.valueMapSectionIndex)
 	reach.components = reach.components[:0]
 	for _, recordIndex := range reach.records {
 		reach.sections = append(reach.sections, reach.sectionsByRecord[recordIndex]...)
@@ -319,6 +358,7 @@ func (e *emitter) markReachedType(reach *rootReach, expression *schema.TypeExpre
 	case schema.TypeValue:
 		reach.hasStrings = true
 		reach.hasBlobs = true
+		reach.hasValues = true
 	case schema.TypeScalar:
 	}
 }

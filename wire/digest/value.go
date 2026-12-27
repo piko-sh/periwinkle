@@ -31,11 +31,18 @@ import (
 // Takes d (*Digester) which receives the PWKD1 node stream.
 // Takes value (wire.Value) which supplies the dynamic value to digest.
 // Takes depth (uint32) which gives the depth of the containing record.
+//
+//rocq:allocates 0 except=growth,indirect claim=P-DIGEST-ZEROALLOC
+//rocq:ensures depth > d.maxDepth ==> d.err != nil && d.length == old(d.length) claim=P-DIGEST-GRAPH
+//rocq:ensures old(d.err != nil) ==> d.err != nil && d.length == old(d.length) claim=P-DIGEST-GRAPH
+//rocq:ensures d.err == nil ==> d.flushed || d.length > old(d.length) claim=P-DIGEST-ENCODE
+//rocq:ensures len(d.keys) == old(len(d.keys)) claim=P-DIGEST-ENCODE
+//rocq:generator params=d,value generateOwnedWriter
 func WriteValue(d *Digester, value wire.Value, depth uint32) {
 	if !d.CheckDepth(depth) {
 		return
 	}
-	writeValueNode(d, value, 1)
+	writeValueNode(d, &value, 1)
 }
 
 // WriteValueView encodes a zero-copy wire.ValueView into d using canonical PWKD1 node
@@ -46,6 +53,13 @@ func WriteValue(d *Digester, value wire.Value, depth uint32) {
 // Takes d (*Digester) which receives the PWKD1 node stream.
 // Takes view (wire.ValueView) which borrows the verified dynamic value.
 // Takes depth (uint32) which gives the depth of the containing record.
+//
+//rocq:allocates 0 except=indirect claim=P-DIGEST-ZEROALLOC
+//rocq:ensures depth > d.maxDepth ==> d.err != nil && d.length == old(d.length) claim=P-DIGEST-GRAPH
+//rocq:ensures old(d.err != nil) ==> d.err != nil && d.length == old(d.length) claim=P-DIGEST-GRAPH
+//rocq:ensures d.err == nil ==> d.flushed || d.length > old(d.length) claim=P-DIGEST-ENCODE
+//rocq:ensures len(d.keys) == old(len(d.keys)) claim=P-DIGEST-ENCODE
+//rocq:generator params=d,view generateViewWriter
 func WriteValueView(d *Digester, view wire.ValueView, depth uint32) {
 	if !d.CheckDepth(depth) {
 		return
@@ -53,12 +67,121 @@ func WriteValueView(d *Digester, view wire.ValueView, depth uint32) {
 	writeValueViewNode(d, view, 1)
 }
 
+// writeValueMap encodes an owned map in increasing key order.
+//
+// Takes d (*Digester) which receives the PWKD1 node stream.
+// Takes entries (map[string]wire.Value) which supplies the map entries.
+// Takes depth (uint32) which gives the map's own depth inside the value.
+func writeValueMap(d *Digester, entries map[string]wire.Value, depth uint32) {
+	d.Map(len(entries))
+	switch len(entries) {
+	case 0:
+	case 1:
+		for key, entry := range entries {
+			writeValueMapEntry(d, key, &entry, depth)
+		}
+	default:
+		start, end := SortedKeys(d, entries)
+		for position := start; position < end; position++ {
+			if d.err != nil {
+				break
+			}
+			key := d.KeyAt(position)
+			entry := entries[key]
+			writeValueMapEntry(d, key, &entry, depth)
+		}
+		d.PopKeys(start)
+	}
+}
+
+// writeValueMapEntry encodes one map key and its value.
+//
+// A null value adds no depth, as in wire.ValueVerifier.
+//
+// Takes d (*Digester) which receives the PWKD1 node stream.
+// Takes key (string) which supplies the map key.
+// Takes entry (*wire.Value) which supplies the map value.
+// Takes depth (uint32) which gives the map's own depth inside the value.
+func writeValueMapEntry(d *Digester, key string, entry *wire.Value, depth uint32) {
+	d.MapKey(key)
+	if entry.Kind() == wire.ValueNull {
+		d.Unit()
+		return
+	}
+	writeValueNode(d, entry, depth+1)
+}
+
+// writeValueList encodes an owned list in element order.
+//
+// Takes d (*Digester) which receives the PWKD1 node stream.
+// Takes items ([]wire.Value) which supplies the list elements.
+// Takes depth (uint32) which gives the list's own depth inside the value.
+func writeValueList(d *Digester, items []wire.Value, depth uint32) {
+	d.List(len(items))
+	for index := range items {
+		if d.err != nil {
+			break
+		}
+		writeValueNode(d, &items[index], depth+1)
+	}
+}
+
+// writeValueViewList encodes a borrowed list in element order.
+//
+// Takes d (*Digester) which receives the PWKD1 node stream.
+// Takes view (wire.ValueView) which borrows the list.
+// Takes depth (uint32) which gives the list's own depth inside the value.
+func writeValueViewList(d *Digester, view wire.ValueView, depth uint32) {
+	d.List(view.ListLen())
+	for element := range view.List() {
+		if d.err != nil {
+			break
+		}
+		writeValueViewNode(d, element, depth+1)
+	}
+}
+
+// writeValueViewMap encodes a borrowed map in its stored key order.
+//
+// A null value adds no depth, as in wire.ValueVerifier.
+//
+// Takes d (*Digester) which receives the PWKD1 node stream.
+// Takes view (wire.ValueView) which borrows the map.
+// Takes depth (uint32) which gives the map's own depth inside the value.
+func writeValueViewMap(d *Digester, view wire.ValueView, depth uint32) {
+	d.Map(view.MapLen())
+	for keyBytes, entryValue := range view.Map() {
+		if d.err != nil {
+			break
+		}
+		d.MapKeyBytes(keyBytes)
+		if entryValue == (wire.ValueView{}) {
+			d.Unit()
+		} else if entryValue.Kind() == wire.ValueNull {
+			if !entryValue.Valid() {
+				d.Fail(wire.ErrInvalidValue)
+				break
+			}
+			d.Unit()
+		} else {
+			writeValueViewNode(d, entryValue, depth+1)
+		}
+	}
+}
+
 // writeValueNode encodes one owned value node and its descendants.
 //
 // Takes d (*Digester) which receives the PWKD1 node stream.
-// Takes value (wire.Value) which supplies the node.
+// Takes value (*wire.Value) which supplies the node and is never nil.
 // Takes depth (uint32) which gives the nesting depth inside the value, starting at 1.
-func writeValueNode(d *Digester, value wire.Value, depth uint32) {
+//
+//rocq:allocates 0 except=growth,indirect claim=P-DIGEST-ZEROALLOC
+//rocq:ensures depth > d.maxDepth ==> d.err != nil && d.length == old(d.length) claim=P-DIGEST-GRAPH
+//rocq:ensures old(d.err != nil) ==> d.err != nil && d.length == old(d.length) claim=P-DIGEST-GRAPH
+//rocq:ensures d.err == nil ==> d.flushed || d.length > old(d.length) claim=P-DIGEST-ENCODE
+//rocq:ensures len(d.keys) == old(len(d.keys)) claim=P-DIGEST-ENCODE
+//rocq:generator params=d,value generateOwnedNodeWriter
+func writeValueNode(d *Digester, value *wire.Value, depth uint32) {
 	if !d.CheckDepth(depth) {
 		return
 	}
@@ -85,22 +208,12 @@ func writeValueNode(d *Digester, value wire.Value, depth uint32) {
 		d.Bytes(raw)
 	case wire.ValueList:
 		items, _ := value.AsList()
-		d.List(len(items))
-		for index := range items {
-			writeValueNode(d, items[index], depth+1)
-		}
+		writeValueList(d, items, depth)
 	case wire.ValueTime:
 		writeValueTime(d, value)
 	case wire.ValueMap:
 		entries, _ := value.AsMap()
-		d.Map(len(entries))
-		start, end := SortedKeys(d, entries)
-		for position := start; position < end; position++ {
-			key := d.KeyAt(position)
-			d.MapKey(key)
-			writeValueNode(d, entries[key], depth+1)
-		}
-		d.PopKeys(start)
+		writeValueMap(d, entries, depth)
 	default:
 		d.Fail(wire.ErrInvalidValue)
 	}
@@ -111,12 +224,23 @@ func writeValueNode(d *Digester, value wire.Value, depth uint32) {
 // Takes d (*Digester) which receives the PWKD1 node stream.
 // Takes view (wire.ValueView) which borrows the node.
 // Takes depth (uint32) which gives the nesting depth inside the value, starting at 1.
+//
+//rocq:allocates 0 except=indirect claim=P-DIGEST-ZEROALLOC
+//rocq:ensures depth > d.maxDepth ==> d.err != nil && d.length == old(d.length) claim=P-DIGEST-GRAPH
+//rocq:ensures old(d.err != nil) ==> d.err != nil && d.length == old(d.length) claim=P-DIGEST-GRAPH
+//rocq:ensures d.err == nil ==> d.flushed || d.length > old(d.length) claim=P-DIGEST-ENCODE
+//rocq:ensures len(d.keys) == old(len(d.keys)) claim=P-DIGEST-ENCODE
+//rocq:generator params=d,view generateViewWriter
 func writeValueViewNode(d *Digester, view wire.ValueView, depth uint32) {
 	if !d.CheckDepth(depth) {
 		return
 	}
 	switch view.Kind() {
 	case wire.ValueNull:
+		if !view.Valid() {
+			d.Fail(wire.ErrInvalidValue)
+			return
+		}
 		d.Unit()
 	case wire.ValueBool:
 		boolean, _ := view.AsBool()
@@ -144,19 +268,9 @@ func writeValueViewNode(d *Digester, view wire.ValueView, depth uint32) {
 		}
 		d.Time(nanos, offset)
 	case wire.ValueList:
-		count := view.ListLen()
-		d.List(count)
-		for index := range count {
-			writeValueViewNode(d, view.ListAt(index), depth+1)
-		}
+		writeValueViewList(d, view, depth)
 	case wire.ValueMap:
-		count := view.MapLen()
-		d.Map(count)
-		for index := range count {
-			keyBytes, entryValue := view.MapEntryBytesAt(index)
-			d.MapKeyBytes(keyBytes)
-			writeValueViewNode(d, entryValue, depth+1)
-		}
+		writeValueViewMap(d, view, depth)
 	default:
 		d.Fail(wire.ErrInvalidValue)
 	}
@@ -165,14 +279,16 @@ func writeValueViewNode(d *Digester, view wire.ValueView, depth uint32) {
 // writeValueTime writes a TIME node or records wire.ErrInvalidValue for an invalid time.
 //
 // Takes d (*Digester) which receives the PWKD1 node stream.
-// Takes value (wire.Value) which supplies the time.
-func writeValueTime(d *Digester, value wire.Value) {
-	instant, ok := value.AsTime()
+// Takes value (*wire.Value) which supplies the time.
+//
+//rocq:allocates 0 except=indirect claim=P-DIGEST-ZEROALLOC
+//rocq:ensures d.err == nil ==> d.flushed || d.length == old(d.length) + 1 + float64Bytes + timeOffsetBytes claim=P-DIGEST-ENCODE
+//rocq:ensures d.err == nil ==> d.length >= 1 && d.length <= bufferSize claim=P-DIGEST-ENCODE
+func writeValueTime(d *Digester, value *wire.Value) {
+	nanos, offset, ok := value.AsTimeParts()
 	if !ok {
 		d.Fail(wire.ErrInvalidValue)
 		return
 	}
-	_, offset := instant.Zone()
-	//nolint:gosec // AsTime bounds the offset by wire.MaxValueTimeOffset.
-	d.Time(instant.UnixNano(), int32(offset))
+	d.Time(nanos, offset)
 }

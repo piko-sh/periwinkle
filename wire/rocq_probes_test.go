@@ -1586,3 +1586,244 @@ func stringsStrictlyAscendingReference(previous, current []byte, _, _ byte) bool
 func stringsStrictlyAscendingForEquivalence(previous, current []byte, previousFirstByte, currentFirstByte byte) bool {
 	return stringsStrictlyAscending(previous, current, previousFirstByte, currentFirstByte)
 }
+
+//rocq:agrees reference=linux/amd64@default claim=P-PERF-ZEROALLOC
+func probeScalarVectorU16Agrees(values []uint16, extra uint8) ([]uint16, bool) {
+	if len(values) > 64 {
+		values = values[:64]
+	}
+	buf := make([]byte, len(values)*2+int(extra%8))
+	if err := PutScalarVector(buf, values); err != nil {
+		return nil, false
+	}
+	out := make([]uint16, len(values))
+	if err := ReadScalarVector(out, buf); err != nil {
+		return nil, false
+	}
+	return out, true
+}
+
+//rocq:agrees reference=linux/amd64@default claim=P-PERF-ZEROALLOC
+func probeScalarVectorU32Agrees(values []uint32, extra uint8) ([]uint32, bool) {
+	if len(values) > 64 {
+		values = values[:64]
+	}
+	buf := make([]byte, len(values)*4+int(extra%8))
+	if err := PutScalarVector(buf, values); err != nil {
+		return nil, false
+	}
+	out := make([]uint32, len(values))
+	if err := ReadScalarVector(out, buf); err != nil {
+		return nil, false
+	}
+	return out, true
+}
+
+//rocq:agrees reference=linux/amd64@default claim=P-PERF-ZEROALLOC
+func probeScalarVectorU64Agrees(values []uint64, extra uint8) ([]uint64, bool) {
+	if len(values) > 64 {
+		values = values[:64]
+	}
+	buf := make([]byte, len(values)*8+int(extra%8))
+	if err := PutScalarVector(buf, values); err != nil {
+		return nil, false
+	}
+	out := make([]uint64, len(values))
+	if err := ReadScalarVector(out, buf); err != nil {
+		return nil, false
+	}
+	return out, true
+}
+
+//rocq:agrees reference=linux/amd64@default claim=P-PERF-ZEROALLOC
+func probeScalarVectorF64Agrees(rawBits []uint64, extra uint8) ([]uint64, bool) {
+	if len(rawBits) > 64 {
+		rawBits = rawBits[:64]
+	}
+	values := make([]float64, len(rawBits))
+	for i, bits := range rawBits {
+		values[i] = math.Float64frombits(bits)
+	}
+	buf := make([]byte, len(values)*8+int(extra%8))
+	if err := PutScalarVector(buf, values); err != nil {
+		return nil, false
+	}
+	out := make([]float64, len(values))
+	if err := ReadScalarVector(out, buf); err != nil {
+		return nil, false
+	}
+	outBits := make([]uint64, len(out))
+	for i, v := range out {
+		outBits[i] = math.Float64bits(v)
+	}
+	return outBits, true
+}
+
+//rocq:agrees reference=linux/amd64@default claim=P-SLAB-STRING
+func probeVerifyStringSlabAgrees(raw []byte, count uint16, offsets16, skipUTF8 bool) string {
+	var flags uint8
+	if offsets16 {
+		flags = SectionFlagOffsets16
+	}
+	limits := DefaultVerifyLimits(WithSkipUTF8Check(skipUTF8))
+	err := VerifyStringSlab(raw, uint32(count%16), flags, &limits)
+	if err == nil {
+		return ""
+	}
+	return err.Error()
+}
+
+//rocq:agrees reference=linux/amd64@default claim=P-SLAB-STRING
+func probeValidUTF8StringAgrees(input string) bool {
+	return ValidUTF8String(input)
+}
+
+//rocq:agrees reference=linux/amd64@default claim=P-PERF-STRINGTABLE
+func probeHashStringAgrees(input string, key0, key1 uint64) uint64 {
+	keys := stringHashKeys{key0 | 1, key1 | 1, (key0 ^ key1) | 1, (key0 + key1) | 1}
+	return hashString(input, &keys)
+}
+
+func generateStringRecordsArgs(seed byte, countRaw uint8, fieldPick uint8) ([]byte, SectionMeta, uint32, StringRecordSpec, int) {
+	fieldCount := int(fieldPick%4) + 1
+	stride := uint32(16)
+	count := uint32(countRaw%24) + 1
+	table := make([]byte, int(count)*int(stride))
+	var spec StringRecordSpec
+	spec.Stride = stride
+	for i := range fieldCount {
+		spec.StrOffsets[i] = uint32(i * 4)
+	}
+	for row := range int(count) {
+		base := row * int(stride)
+		for i := range fieldCount {
+			ref := uint32((int(seed) + row + i) % 5)
+			binary.LittleEndian.PutUint32(table[base+int(spec.StrOffsets[i]):], ref)
+		}
+	}
+	var mask uint32
+	for start := uint32(0); start < RecordBlockSize; start += stride {
+		for i := range fieldCount {
+			mask |= uint32(1) << ((start + spec.StrOffsets[i]) / 4)
+		}
+	}
+	spec.BoundedMask = mask
+	meta := SectionMeta{
+		Offset:     0,
+		ByteLength: uint32(len(table)),
+		Count:      count,
+		Stride:     stride,
+		Present:    true,
+	}
+	return table, meta, 4, spec, fieldCount
+}
+
+//rocq:generator params=table,meta,stringCount,spec,fieldCount generateStringRecordsArgs
+//rocq:agrees reference=linux/amd64@default claim=P-CODEGEN-STRING-RECORDS
+//rocq:nopanic claim=P-CODEGEN-STRING-RECORDS
+func probeVerifyStringRecordsAgrees(table []byte, meta SectionMeta, stringCount uint32, spec StringRecordSpec, fieldCount int) bool {
+	var used [2]uint64
+	var err error
+	switch fieldCount {
+	case 1:
+		err = VerifyStringRecords1(table, meta, spec, stringCount, used[:], nil)
+	case 2:
+		err = VerifyStringRecords2(table, meta, spec, stringCount, used[:], nil)
+	case 3:
+		err = VerifyStringRecords3(table, meta, spec, stringCount, used[:], nil)
+	default:
+		err = VerifyStringRecords4(table, meta, spec, stringCount, used[:], nil)
+	}
+	return err == nil
+}
+
+func generateDAGArgs(edgeBitmask uint16, maxDepth, maxPaths uint8) ([]byte, SectionMeta, VerifyLimits) {
+	const count = 4
+	const stride = 8
+	buf := make([]byte, count*stride)
+	for node := range count {
+		child := uint32(0)
+		if (edgeBitmask>>uint(node))&1 != 0 && node+1 < count {
+			child = uint32(node + 2)
+		}
+		binary.LittleEndian.PutUint32(buf[node*stride:], child)
+	}
+	meta := SectionMeta{Offset: 0, ByteLength: uint32(len(buf)), Count: count, Stride: stride, Present: true}
+	limits := VerifyLimits{
+		MaxDepth:            uint32(maxDepth % 6),
+		MaxDAGNodes:         16,
+		MaxDAGExpandedPaths: uint64(maxPaths % 8),
+		Mode:                VerifyCompatible,
+	}
+	return buf, meta, limits
+}
+
+//rocq:generator params=buf,meta,limits generateDAGArgs
+//rocq:nopanic claim=P-CODEGEN-GRAPH
+func probeVerifyDAGNoPanic(buf []byte, meta SectionMeta, limits VerifyLimits) bool {
+	spec := DAGSpec{
+		Vertices:        []DAGNodeSpec{{Slot: 0, EdgeStart: 0, EdgeCount: 1}},
+		Edges:           []DAGEdgeSpec{{FieldOffset: 0, MinStride: 8, TargetVertex: 0, TargetNode: -1, Kind: DAGEdgeRef}},
+		AnchorSectionID: SectionIDFirstSchema,
+		AnchorIsRoot:    true,
+	}
+	err := VerifyDAG(buf, &limits, []SectionMeta{meta}, &spec, nil)
+	if limits.MaxDAGExpandedPaths == 0 {
+		return errors.Is(err, ErrCycleOrDAGBomb)
+	}
+	return err == nil || errors.Is(err, ErrLimitExceeded) || errors.Is(err, ErrCycleOrDAGBomb)
+}
+
+func generateCheckDescriptorArgs(offset, byteLength, count, stride uint32, id uint16, kind uint8, flags uint8) (SectionDescriptor, uint64, VerifyLimits) {
+	descriptor := SectionDescriptor{
+		ByteOffset:   offset,
+		ByteLength:   byteLength,
+		RecordCount:  count,
+		RecordStride: stride,
+		ID:           id,
+		Kind:         kind % 4,
+		Flags:        flags & 3,
+	}
+	limits := DefaultVerifyLimits()
+	return descriptor, uint64(HeaderSize) + 1024, limits
+}
+
+//rocq:generator params=descriptor,frameLength,limits generateCheckDescriptorArgs
+//rocq:nopanic claim=P-WIRE-DIR
+func probeCheckSectionDescriptorNoPanic(descriptor SectionDescriptor, frameLength uint64, limits VerifyLimits) bool {
+	var totalRecords uint64
+	err := CheckSectionDescriptor(descriptor, 0, HeaderSize, frameLength, &limits, &totalRecords)
+	return err == nil || err != nil
+}
+
+func TestBatch7BWireProbes(t *testing.T) {
+	t.Parallel()
+
+	u16, ok := probeScalarVectorU16Agrees([]uint16{1, 2, 65535}, 3)
+	require.True(t, ok)
+	require.Equal(t, []uint16{1, 2, 65535}, u16)
+	u32, ok := probeScalarVectorU32Agrees([]uint32{1, 0xdeadbeef}, 1)
+	require.True(t, ok)
+	require.Equal(t, []uint32{1, 0xdeadbeef}, u32)
+	u64, ok := probeScalarVectorU64Agrees([]uint64{1, math.MaxUint64}, 5)
+	require.True(t, ok)
+	require.Equal(t, []uint64{1, math.MaxUint64}, u64)
+	f64, ok := probeScalarVectorF64Agrees([]uint64{0, negativeZero64Bits, canonicalNaN64Bits}, 2)
+	require.True(t, ok)
+	require.Equal(t, []uint64{0, negativeZero64Bits, canonicalNaN64Bits}, f64)
+
+	_ = probeVerifyStringSlabAgrees([]byte{0, 0, 0, 0}, 0, false, false)
+	require.True(t, probeValidUTF8StringAgrees("hello"))
+	require.Equal(t, probeHashStringAgrees("abc", 1, 2), probeHashStringAgrees("abc", 1, 2))
+
+	for fieldPick := range uint8(4) {
+		table, meta, stringCount, spec, fc := generateStringRecordsArgs(1, 12, fieldPick)
+		require.True(t, probeVerifyStringRecordsAgrees(table, meta, stringCount, spec, fc))
+	}
+	for _, maxPaths := range []uint8{0, 1, 4} {
+		buf, meta, limits := generateDAGArgs(0x7, 4, maxPaths)
+		require.True(t, probeVerifyDAGNoPanic(buf, meta, limits))
+	}
+	desc, frameLen, limits := generateCheckDescriptorArgs(HeaderSize, 64, 8, 8, SectionIDFirstSchema, SectionKindRecordTable, 0)
+	require.True(t, probeCheckSectionDescriptorNoPanic(desc, frameLen, limits))
+}

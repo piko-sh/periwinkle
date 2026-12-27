@@ -32,6 +32,18 @@ The [claim catalogue](../../hack/rocqhopper/claims.yaml) records the contract, e
   change it accepts in both directions (P-COMPAT-EVOLVE).
 - `WriteFiles` publishes each file with a rename, so readers see complete files. A later
   error can leave earlier files of the batch published (P-FS-ATOMIC).
+- Dynamic values respect node and depth limits. Traversal keeps a pending sibling
+  range per level, so the stack need only grow with nesting. See
+  [verifying dynamic values](frame-apis.md#verifying-dynamic-values) for map
+  entry limits and compatible reads (P-WIRE-CHECK, P-VALUE-CONVERT, P-VALUE-CODEC).
+- A trusted slab split checks storage bounds and offset table size. The caller
+  must first verify the slab contents (P-WIRE-SLAB).
+- Runtime JSON inspection checks row widths, section ranges and output limits.
+  Repeated vector slots select their first declaration in schema order
+  (P-INSPECT-JSON).
+- Schema loaders validate relative paths and bound reads. Import resolution
+  preserves declaration order and reports failures before publishing a schema
+  (P-IMPORT-LOADER, P-SCHEMA-IMPORTS).
 
 ## Proved and tested
 
@@ -40,18 +52,24 @@ Each claim lists the kinds of evidence behind it. The strongest kind is the clai
 | Grade | Evidence | Claims |
 | --- | --- | --- |
 | S | A proof that the exported Rocq model refines the Go source, replayed in the Rocq kernel | 1 |
-| K | A theorem checked by the Rocq kernel and certified by `rocqchk` | 34 |
+| K | A theorem checked by the Rocq kernel and certified by `rocqchk` | 37 |
 | X | Exhaustive checking over a stated finite domain | 3 |
-| C | A compiler fact, such as inlining, allocation or bounds check elimination | 11 |
-| N | RocqHopper's search for counterexamples, differential and memory-effect checks | 12 |
-| T | Go unit, fuzz, race and golden tests | 16 |
+| C | A compiler fact, such as inlining, allocation or bounds check elimination | 14 |
+| N | RocqHopper's search for counterexamples, differential and memory-effect checks | 16 |
+| T | Go unit, fuzz, race and golden tests | 13 |
 
-"Proved" in this documentation means grade S or K, which covers 35 of the 77 claims.
+"Proved" in this documentation means grade S or K, which covers 38 of the 84 claims.
 Grade X is complete for its domain but proves nothing beyond it. Grade C is a fact the
-compiler reports for the current build. Grades N and T are tested: they found no
-counterexample, which does not show that none exists. The catalogue also uses grade I
-for static inference and grade D for a contract that is only documented, but neither is
-the strongest grade of any claim.
+compiler reports for the current build. A successful N or T check covers only the
+cases exercised. The catalogue also uses grade I for static inference and grade D
+for a documented contract. Neither is the strongest grade of any claim.
+
+A grade identifies the strongest evidence for one part of a claim. A compiler
+check on an import helper, for example, does not establish that all import graphs
+resolve correctly. The [catalogue](../../hack/rocqhopper/claims.yaml) lists tests,
+probes and premises separately. Run `make test-guards` to check the catalogue
+links and grade counts. `make test-rocqhopper` also checks that the compiler can
+inline every function marked with `//rocq:inline`.
 
 A successful run can leave some proof obligations undecided, and only certified results
 carry a checked certificate. The check reports list which checks ran and which

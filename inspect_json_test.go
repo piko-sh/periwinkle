@@ -213,6 +213,12 @@ func TestRuntimeInspectJSONEnumValues(t *testing.T) {
 
 func buildReadingFrame(tb testing.TB, parsed *periwinkle.Schema) []byte {
 	tb.Helper()
+	frame, err := readingFrame(parsed)
+	require.NoError(tb, err)
+	return frame
+}
+
+func readingFrame(parsed *periwinkle.Schema) ([]byte, error) {
 
 	var stringSection, blobSection, rootSection periwinkle.SectionInfo
 	for _, section := range parsed.Sections() {
@@ -247,7 +253,7 @@ func buildReadingFrame(tb testing.TB, parsed *periwinkle.Schema) []byte {
 		{ID: blobSection.ID, Kind: wire.SectionKindBlobSlab, Flags: wire.SectionFlagOffsets16, RecordCount: 1, RecordStride: 0, ByteLength: uint32(len(blobData))},
 		{ID: rootSection.ID, Kind: wire.SectionKindRecordTable, Flags: 0, RecordCount: 1, RecordStride: rootSection.Stride, ByteLength: rootSection.Stride},
 	}
-	return writeTestFrame(tb, parsed, descriptors, [][]byte{stringData, blobData, rootData})
+	return assembleInspectFrame(parsed, descriptors, [][]byte{stringData, blobData, rootData})
 }
 
 func buildStatusFrame(tb testing.TB, parsed *periwinkle.Schema, offsets map[string]uint32, kind, mode byte) []byte {
@@ -268,14 +274,21 @@ func buildStatusFrame(tb testing.TB, parsed *periwinkle.Schema, offsets map[stri
 
 func writeTestFrame(tb testing.TB, parsed *periwinkle.Schema, descriptors []wire.SectionDescriptor, payloads [][]byte) []byte {
 	tb.Helper()
+	frame, err := assembleInspectFrame(parsed, descriptors, payloads)
+	require.NoError(tb, err)
+	return frame
+}
 
+func assembleInspectFrame(parsed *periwinkle.Schema, descriptors []wire.SectionDescriptor, payloads [][]byte) ([]byte, error) {
 	slots := make([]uint16, len(descriptors))
 	for index := range slots {
 		slots[index] = uint16(index)
 	}
 	offsets := make([]uint32, len(descriptors))
 	totalLength, err := wire.LayoutFrame(descriptors, slots, offsets, 0)
-	require.NoError(tb, err)
+	if err != nil {
+		return nil, err
+	}
 
 	frame := make([]byte, totalLength)
 	header := wire.Header{
@@ -288,11 +301,13 @@ func writeTestFrame(tb testing.TB, parsed *periwinkle.Schema, descriptors []wire
 		PayloadCRC32C:         0,
 		SchemaFingerprint:     parsed.Fingerprint(),
 	}
-	require.NoError(tb, wire.WriteFrameDirectory(frame, header, descriptors))
+	if err := wire.WriteFrameDirectory(frame, header, descriptors); err != nil {
+		return nil, err
+	}
 	for index, payload := range payloads {
 		copy(frame[descriptors[index].ByteOffset:], payload)
 	}
-	return frame
+	return frame, nil
 }
 
 const (

@@ -59,6 +59,9 @@ const (
 
 	// maximumSections counts the non-reserved section IDs.
 	maximumSections = int(SectionIDReservedMax - SectionIDFirstSchema)
+
+	// valueSectionCount counts the hidden sections of a schema that uses dynamic values.
+	valueSectionCount = 2
 )
 
 // fieldMetric holds the size, alignment and presence requirements of a field.
@@ -749,39 +752,52 @@ func computeRecordFieldMetrics(definition *Schema, record *RecordDeclaration) ([
 // Returns fieldMetric which describes byte layout and presence requirements.
 // Returns []Diagnostic which lists the layout errors found during resolution.
 func resolveRecordFieldMetric(definition *Schema, field *FieldDeclaration) (fieldMetric, []Diagnostic) {
+	needsBitmask := FieldNeedsBitmask(definition, field)
 	switch field.Type.Kind {
 	case TypeScalar:
 		return fieldMetric{
 			size:         field.Type.Scalar.Size(),
 			alignment:    field.Type.Scalar.Alignment(),
 			bitmaskBit:   0,
-			needsBitmask: field.Type.Optional,
+			needsBitmask: needsBitmask,
 		}, nil
-	case TypeString:
-		return fieldMetric{
-			size:         ReferenceSize,
-			alignment:    ReferenceAlignment,
-			bitmaskBit:   0,
-			needsBitmask: field.Type.Optional && field.Nullable,
-		}, nil
-	case TypeBytes:
-		return fieldMetric{size: ReferenceSize, alignment: ReferenceAlignment, bitmaskBit: 0, needsBitmask: false}, nil
-	case TypeValue:
-		return fieldMetric{
-			size:         ReferenceSize,
-			alignment:    ReferenceAlignment,
-			bitmaskBit:   0,
-			needsBitmask: field.Type.Optional,
-		}, nil
+	case TypeString, TypeBytes, TypeValue:
+		return fieldMetric{size: ReferenceSize, alignment: ReferenceAlignment, bitmaskBit: 0, needsBitmask: needsBitmask}, nil
 	case TypeSlice, TypeMap:
-		return fieldMetric{size: SliceReferenceSize, alignment: SliceReferenceAlignment, bitmaskBit: 0, needsBitmask: false}, nil
+		return fieldMetric{size: SliceReferenceSize, alignment: SliceReferenceAlignment, bitmaskBit: 0, needsBitmask: needsBitmask}, nil
 	case TypeArray:
 		size, alignment, diagnostics := resolveInlineTypeMetrics(definition, &field.Type, nil, 0)
-		return fieldMetric{size: size, alignment: alignment, bitmaskBit: 0, needsBitmask: field.Type.Optional}, diagnostics
+		return fieldMetric{size: size, alignment: alignment, bitmaskBit: 0, needsBitmask: needsBitmask}, diagnostics
 	case TypeNamed:
-		return resolveNamedRecordFieldMetric(definition, field)
+		return resolveNamedRecordFieldMetric(definition, field, needsBitmask)
 	default:
 		return fieldMetric{}, []Diagnostic{newErrorDiagnostic(CodeUnknownType, field.Position, "unsupported field type kind")}
+	}
+}
+
+// FieldNeedsBitmask reports whether field consumes a presence bit in its epoch bitmask.
+//
+// Takes definition (*Schema) which supplies named declaration lookups.
+// Takes field (*FieldDeclaration) which supplies the field declaration.
+//
+// Returns bool which reports whether an explicit presence bit is needed.
+func FieldNeedsBitmask(definition *Schema, field *FieldDeclaration) bool {
+	if !field.Type.Optional {
+		return false
+	}
+	switch field.Type.Kind {
+	case TypeScalar, TypeArray, TypeValue:
+		return true
+	case TypeString:
+		return field.Nullable
+	case TypeNamed:
+		if _, ok := definition.EnumByName(field.Type.Name); ok {
+			return true
+		}
+		_, ok := definition.StructByName(field.Type.Name)
+		return ok
+	default:
+		return false
 	}
 }
 
@@ -789,17 +805,18 @@ func resolveRecordFieldMetric(definition *Schema, field *FieldDeclaration) (fiel
 //
 // Takes definition (*Schema) which supplies the schema.
 // Takes field (*FieldDeclaration) which supplies the field declaration.
+// Takes needsBitmask (bool) which marks a field that consumes a presence bit.
 //
 // Returns fieldMetric which describes byte layout and presence requirements.
 // Returns []Diagnostic which lists the layout errors found during resolution.
-func resolveNamedRecordFieldMetric(definition *Schema, field *FieldDeclaration) (fieldMetric, []Diagnostic) {
+func resolveNamedRecordFieldMetric(definition *Schema, field *FieldDeclaration, needsBitmask bool) (fieldMetric, []Diagnostic) {
 	name := field.Type.Name
 	if enumDeclaration, ok := definition.EnumByName(name); ok {
 		return fieldMetric{
 			size:         enumDeclaration.Underlying.Size(),
 			alignment:    enumDeclaration.Underlying.Alignment(),
 			bitmaskBit:   0,
-			needsBitmask: field.Type.Optional,
+			needsBitmask: needsBitmask,
 		}, nil
 	}
 	if structDeclaration, ok := definition.StructByName(name); ok {
@@ -807,14 +824,14 @@ func resolveNamedRecordFieldMetric(definition *Schema, field *FieldDeclaration) 
 			size:         structDeclaration.Size,
 			alignment:    structDeclaration.Alignment,
 			bitmaskBit:   0,
-			needsBitmask: field.Type.Optional,
+			needsBitmask: needsBitmask,
 		}, nil
 	}
 	if _, ok := definition.RecordByName(name); ok {
-		return fieldMetric{size: ReferenceSize, alignment: ReferenceAlignment, bitmaskBit: 0, needsBitmask: false}, nil
+		return fieldMetric{size: ReferenceSize, alignment: ReferenceAlignment, bitmaskBit: 0, needsBitmask: needsBitmask}, nil
 	}
 	if _, ok := definition.UnionByName(name); ok {
-		return fieldMetric{size: UnionSize, alignment: UnionAlignment, bitmaskBit: 0, needsBitmask: false}, nil
+		return fieldMetric{size: UnionSize, alignment: UnionAlignment, bitmaskBit: 0, needsBitmask: needsBitmask}, nil
 	}
 	return fieldMetric{}, []Diagnostic{newErrorDiagnostic(
 		CodeUnknownType,

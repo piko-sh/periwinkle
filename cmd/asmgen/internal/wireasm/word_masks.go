@@ -44,17 +44,23 @@ const (
 // Returns asmgen.FileGroup[Port] holding the word-mask kernels.
 func wordMasksFileGroup() asmgen.FileGroup[Port] {
 	frameSize := asmarch.MustFrameSize(wordMasksSignature, 0)
+	contract := asmarch.RocqContract{
+		Premises:   []string{"table_no_wrap table_base + table_len >= table_base"},
+		Writes:     asmarch.WritesNone,
+		Alias:      "",
+		Terminates: true,
+	}
 	return asmgen.FileGroup[Port]{
 		BaseName:        wordMasksBaseName,
 		OutputDir:       wireOutputDir,
 		BuildConstraint: asmarch.NativeConstraint,
 		Includes:        asmarch.StandardIncludes,
 		Handlers: []asmgen.HandlerDefinition[Port]{
-			asmarch.KernelHandler("wordMasksAVX2", "wordMasksAVX2 checks bounds and zero words across full 96-byte blocks.", frameSize, asmarch.OnlyAMD64, asmarch.ReadOnlyLoopContract,
+			asmarch.KernelHandler("wordMasksAVX2", "wordMasksAVX2 checks bounds and zero words across full 96-byte blocks.", frameSize, asmarch.OnlyAMD64, contract,
 				func(e *asmgen.Emitter, arch Port) { arch.EmitWordMasks(e, asmarch.AVX2Lanes) }),
-			asmarch.KernelHandler("wordMasksAVX512", "wordMasksAVX512 checks bounds and zero words across full 192-byte blocks.", frameSize, asmarch.OnlyAMD64, asmarch.ReadOnlyLoopContract,
+			asmarch.KernelHandler("wordMasksAVX512", "wordMasksAVX512 checks bounds and zero words across full 192-byte blocks.", frameSize, asmarch.OnlyAMD64, contract,
 				func(e *asmgen.Emitter, arch Port) { arch.EmitWordMasks(e, asmarch.AVX512Lanes) }),
-			asmarch.KernelHandler("wordMasksNEON", "wordMasksNEON checks bounds and zero words across full 96-byte blocks.", frameSize, asmarch.OnlyARM64, asmarch.ReadOnlyLoopContract,
+			asmarch.KernelHandler("wordMasksNEON", "wordMasksNEON checks bounds and zero words across full 96-byte blocks.", frameSize, asmarch.OnlyARM64, contract,
 				func(e *asmgen.Emitter, arch Port) { arch.EmitWordMasks(e, asmarch.NEONLanes) }),
 		},
 	}

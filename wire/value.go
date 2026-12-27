@@ -303,16 +303,34 @@ func (v Value) AsMap() (map[string]Value, bool) {
 	return v.entries, true
 }
 
+// AsTimeParts reads the stored instant and zone offset without constructing a
+// time.Location. Invalid offsets and other value kinds return zeroes and false.
+//
+// Returns int64 which is the time in nanoseconds since the Unix epoch.
+// Returns int32 which is the zone offset east of UTC in seconds.
+// Returns bool which reports whether v is a ValueTime with a valid offset.
+//
+//rocq:inline callers=Value.AsTime claim=P-PERF-INLINE
+//rocq:allocates 0 claim=P-PERF-ZEROALLOC
+//rocq:nopanic claim=P-WIRE-CHECK
+func (v Value) AsTimeParts() (unixNanos int64, offsetSeconds int32, ok bool) {
+	if v.kind != ValueTime || !validValueTimeOffset(v.offset) {
+		return 0, 0, false
+	}
+	//nolint:gosec // The cast preserves the two's complement bits.
+	return int64(v.bits), v.offset, true
+}
+
 // AsTime reads the instant and zone offset stored in v.
 //
 // Returns time.Time which uses a fixed zone for a non-zero offset and UTC for zero.
 // Returns bool which reports whether v is a ValueTime with a valid offset.
 func (v Value) AsTime() (time.Time, bool) {
-	if v.kind != ValueTime || !validValueTimeOffset(v.offset) {
+	nanos, offset, ok := v.AsTimeParts()
+	if !ok {
 		return time.Time{}, false
 	}
-	//nolint:gosec // The cast preserves the two's complement bits.
-	return timeFromValueParts(int64(v.bits), v.offset), true
+	return timeFromValueParts(nanos, offset), true
 }
 
 // ValueTable borrows the verified dynamic value sections and slab slices of one frame.
@@ -410,6 +428,21 @@ type valueDecoder struct {
 	maxDepth uint32
 }
 
+// Valid reports whether v refers to a null value or an in-bounds node with a known kind.
+//
+// Returns bool which is false for an out-of-bounds reference or an unknown kind tag.
+//
+//rocq:allocates 0 claim=P-PERF-ZEROALLOC
+//rocq:nopanic claim=P-WIRE-CHECK
+//rocq:codegen boundschecks == 0 claim=P-PERF-ZEROALLOC
+func (v ValueView) Valid() bool {
+	if v.ref == 0 {
+		return true
+	}
+	node := v.nodeSlice()
+	return len(node) == int(ValueNodeStride) && ValueKind(node[0]).Valid()
+}
+
 // Kind identifies the dynamic value that v borrows.
 //
 // Returns ValueKind which is ValueNull for a missing node or an unknown kind.
@@ -417,9 +450,10 @@ type valueDecoder struct {
 //rocq:inline claim=P-PERF-INLINE
 //rocq:allocates 0 claim=P-PERF-ZEROALLOC
 //rocq:nopanic claim=P-WIRE-CHECK
+//rocq:codegen boundschecks == 0 claim=P-PERF-ZEROALLOC
 func (v ValueView) Kind() ValueKind {
 	node := v.nodeSlice()
-	if node == nil {
+	if len(node) != int(ValueNodeStride) {
 		return ValueNull
 	}
 	kind := ValueKind(node[0])
@@ -437,9 +471,10 @@ func (v ValueView) Kind() ValueKind {
 //rocq:inline claim=P-PERF-INLINE
 //rocq:allocates 0 claim=P-PERF-ZEROALLOC
 //rocq:nopanic claim=P-WIRE-CHECK
+//rocq:codegen boundschecks == 0 claim=P-PERF-ZEROALLOC
 func (v ValueView) AsBool() (value, ok bool) {
 	node := v.nodeSlice()
-	if len(node) == 0 || ValueKind(node[0]) != ValueBool {
+	if len(node) != int(ValueNodeStride) || ValueKind(node[0]) != ValueBool {
 		return false, false
 	}
 	return node[valuePayloadOffset] != 0, true
@@ -453,9 +488,10 @@ func (v ValueView) AsBool() (value, ok bool) {
 //rocq:inline claim=P-PERF-INLINE
 //rocq:allocates 0 claim=P-PERF-ZEROALLOC
 //rocq:nopanic claim=P-WIRE-CHECK
+//rocq:codegen boundschecks == 0 claim=P-PERF-ZEROALLOC
 func (v ValueView) AsInt() (int64, bool) {
 	node := v.nodeSlice()
-	if len(node) == 0 || ValueKind(node[0]) != ValueInt {
+	if len(node) != int(ValueNodeStride) || ValueKind(node[0]) != ValueInt {
 		return 0, false
 	}
 	return int64(binary.LittleEndian.Uint64(node[valuePayloadOffset:])), true //nolint:gosec // two's complement int64 bit reinterpretation
@@ -469,9 +505,10 @@ func (v ValueView) AsInt() (int64, bool) {
 //rocq:inline claim=P-PERF-INLINE
 //rocq:allocates 0 claim=P-PERF-ZEROALLOC
 //rocq:nopanic claim=P-WIRE-CHECK
+//rocq:codegen boundschecks == 0 claim=P-PERF-ZEROALLOC
 func (v ValueView) AsUint() (uint64, bool) {
 	node := v.nodeSlice()
-	if len(node) == 0 || ValueKind(node[0]) != ValueUint {
+	if len(node) != int(ValueNodeStride) || ValueKind(node[0]) != ValueUint {
 		return 0, false
 	}
 	return binary.LittleEndian.Uint64(node[valuePayloadOffset:]), true
@@ -485,9 +522,10 @@ func (v ValueView) AsUint() (uint64, bool) {
 //rocq:inline claim=P-PERF-INLINE
 //rocq:allocates 0 claim=P-PERF-ZEROALLOC
 //rocq:nopanic claim=P-WIRE-CHECK
+//rocq:codegen boundschecks == 0 claim=P-PERF-ZEROALLOC
 func (v ValueView) AsFloat() (float64, bool) {
 	node := v.nodeSlice()
-	if len(node) == 0 || ValueKind(node[0]) != ValueFloat {
+	if len(node) != int(ValueNodeStride) || ValueKind(node[0]) != ValueFloat {
 		return 0, false
 	}
 	return math.Float64frombits(binary.LittleEndian.Uint64(node[valuePayloadOffset:])), true
@@ -501,9 +539,10 @@ func (v ValueView) AsFloat() (float64, bool) {
 //
 //rocq:allocates 0 claim=P-PERF-ZEROALLOC
 //rocq:nopanic claim=P-WIRE-CHECK
+//rocq:codegen boundschecks == 0 claim=P-PERF-ZEROALLOC
 func (v ValueView) AsTimeParts() (unixNanos int64, offsetSeconds int32, ok bool) {
 	node := v.nodeSlice()
-	if len(node) == 0 || ValueKind(node[0]) != ValueTime {
+	if len(node) != int(ValueNodeStride) || ValueKind(node[0]) != ValueTime {
 		return 0, 0, false
 	}
 	offset := valueNodeTimeOffset(node)
@@ -533,9 +572,11 @@ func (v ValueView) AsTime() (time.Time, bool) {
 //
 //rocq:allocates 0 claim=P-PERF-ZEROALLOC
 //rocq:nopanic claim=P-WIRE-CHECK
+//rocq:borrows result.0 from=self claim=P-WIRE-CHECK
+//rocq:codegen boundschecks == 0 claim=P-PERF-ZEROALLOC
 func (v ValueView) AsStringBytes() ([]byte, bool) {
 	node := v.nodeSlice()
-	if len(node) == 0 || ValueKind(node[0]) != ValueString {
+	if len(node) != int(ValueNodeStride) || ValueKind(node[0]) != ValueString {
 		return nil, false
 	}
 	return v.table.stringBytesAt(binary.LittleEndian.Uint32(node[valuePayloadOffset:])), true
@@ -545,15 +586,11 @@ func (v ValueView) AsStringBytes() ([]byte, bool) {
 //
 // Returns string which contains the copied UTF-8 string.
 // Returns bool which reports whether v is a ValueString.
+//
+//rocq:inline claim=P-PERF-INLINE
 func (v ValueView) AsString() (string, bool) {
 	raw, ok := v.AsStringBytes()
-	if !ok {
-		return "", false
-	}
-	if len(raw) == 0 {
-		return "", true
-	}
-	return string(raw), true
+	return string(raw), ok
 }
 
 // AsBytes returns the borrowed raw bytes of a ValueBytes without allocating.
@@ -563,9 +600,11 @@ func (v ValueView) AsString() (string, bool) {
 //
 //rocq:allocates 0 claim=P-PERF-ZEROALLOC
 //rocq:nopanic claim=P-WIRE-CHECK
+//rocq:borrows result.0 from=self claim=P-WIRE-CHECK
+//rocq:codegen boundschecks == 0 claim=P-PERF-ZEROALLOC
 func (v ValueView) AsBytes() ([]byte, bool) {
 	node := v.nodeSlice()
-	if len(node) == 0 || ValueKind(node[0]) != ValueBytes {
+	if len(node) != int(ValueNodeStride) || ValueKind(node[0]) != ValueBytes {
 		return nil, false
 	}
 	return v.table.blobBytesAt(binary.LittleEndian.Uint32(node[valuePayloadOffset:])), true
@@ -629,8 +668,24 @@ func (v ValueView) List() iter.Seq[ValueView] {
 // Returns iter.Seq2[[]byte, ValueView] which yields each key and value view.
 func (v ValueView) Map() iter.Seq2[[]byte, ValueView] {
 	return func(yield func([]byte, ValueView) bool) {
-		for index := range v.MapLen() {
-			if !yield(v.MapEntryBytesAt(index)) {
+		entries, count := v.mapEntriesSlice()
+		if count == 0 {
+			return
+		}
+		table := v.table
+		offsets := table.StringOffsets
+		data := table.StringData
+		stringCount := table.StringCount
+		offsets16 := table.StringOffsets16
+		for index := range count {
+			offset := uint64(index) << valueMapEntryStrideShift
+			keyRef := binary.LittleEndian.Uint32(entries[offset:])
+			valRef := binary.LittleEndian.Uint32(entries[offset+valueMapValueOffset:])
+			var entry ValueView
+			if valRef != 0 {
+				entry = ValueView{table: table, ref: valRef}
+			}
+			if !yield(lookupSplitSlabBytes(offsets, data, stringCount, keyRef, offsets16), entry) {
 				return
 			}
 		}
@@ -658,6 +713,7 @@ func (v ValueView) MapLen() int {
 //
 //rocq:allocates 0 claim=P-PERF-ZEROALLOC
 //rocq:nopanic claim=P-WIRE-CHECK
+//rocq:borrows result from=self claim=P-WIRE-CHECK
 func (v ValueView) MapKeyBytesAt(index int) []byte {
 	keyRef, _, ok := v.mapEntryAt(index)
 	if !ok {
@@ -671,12 +727,10 @@ func (v ValueView) MapKeyBytesAt(index int) []byte {
 // Takes index (int) which selects the zero-based sorted entry index.
 //
 // Returns string which contains the entry key or is empty when out of range.
+//
+//rocq:inline claim=P-PERF-INLINE
 func (v ValueView) MapKeyAt(index int) string {
-	raw := v.MapKeyBytesAt(index)
-	if len(raw) == 0 {
-		return ""
-	}
-	return string(raw)
+	return string(v.MapKeyBytesAt(index))
 }
 
 // MapValueAt returns a zero-copy ValueView for the value of entry index in a ValueMap.
@@ -705,6 +759,7 @@ func (v ValueView) MapValueAt(index int) ValueView {
 //
 //rocq:allocates 0 claim=P-PERF-ZEROALLOC
 //rocq:nopanic claim=P-WIRE-CHECK
+//rocq:borrows result.0 from=self claim=P-WIRE-CHECK
 func (v ValueView) MapEntryBytesAt(index int) ([]byte, ValueView) {
 	keyRef, valRef, ok := v.mapEntryAt(index)
 	if !ok {
@@ -768,6 +823,7 @@ func (v ValueView) FindMapKey(key string) (ValueView, bool) {
 //
 //rocq:allocates 0 claim=P-PERF-ZEROALLOC
 //rocq:nopanic claim=P-WIRE-CHECK
+//rocq:borrows key claim=P-WIRE-CHECK
 func (v ValueView) FindMapKeyBytes(key []byte) (ValueView, bool) {
 	entries, count := v.mapEntriesSlice()
 	if count == 0 {
@@ -847,11 +903,17 @@ func (v ValueView) DecodeWithLimits(limits *VerifyLimits) (Value, error) {
 }
 
 // nodeSlice returns the 16-byte wire slice for v, or nil when v is null or out of range.
+// Accessors check the full length so the compiler can eliminate payload bounds checks.
 //
 // A zero ref wraps round to math.MaxUint32 in v.ref-1, so the NodeCount check also
 // handles ValueNull.
 //
 // Returns []byte which borrows the 16-byte node or is nil.
+//
+//rocq:inline callers=ValueView.Kind,ValueView.AsBool,ValueView.AsInt,ValueView.AsUint,ValueView.AsFloat,ValueView.AsTimeParts claim=P-PERF-INLINE
+//rocq:inline callers=ValueView.AsStringBytes,ValueView.AsBytes,ValueView.listRange,ValueView.mapEntriesSlice,valueDecoder.decode,jsonValueWalk.appendValue claim=P-PERF-INLINE
+//rocq:allocates 0 claim=P-PERF-ZEROALLOC
+//rocq:borrows result from=self claim=P-WIRE-CHECK
 func (v ValueView) nodeSlice() []byte {
 	if v.table == nil || v.ref-1 >= v.table.NodeCount {
 		return nil
@@ -869,9 +931,12 @@ func (v ValueView) nodeSlice() []byte {
 // Returns uint32 which is the number of children.
 // Returns bool which is false when v is not a ValueList or its range lies outside the
 // table.
+//
+//rocq:codegen boundschecks == 0 claim=P-PERF-ZEROALLOC
+//rocq:allocates 0 claim=P-PERF-ZEROALLOC
 func (v ValueView) listRange() (start, count uint32, ok bool) {
 	node := v.nodeSlice()
-	if len(node) == 0 || ValueKind(node[0]) != ValueList {
+	if len(node) != int(ValueNodeStride) || ValueKind(node[0]) != ValueList {
 		return 0, 0, false
 	}
 	start = binary.LittleEndian.Uint32(node[valuePayloadOffset:])
@@ -888,9 +953,12 @@ func (v ValueView) listRange() (start, count uint32, ok bool) {
 // Returns []byte which borrows count*ValueMapEntryStride bytes from table.MapEntries.
 // Returns int which gives the validated entry count, or zero if v is not a valid
 // ValueMap.
+//
+//rocq:allocates 0 claim=P-PERF-ZEROALLOC
+//rocq:codegen boundschecks == 0 claim=P-PERF-ZEROALLOC
 func (v ValueView) mapEntriesSlice() ([]byte, int) {
 	node := v.nodeSlice()
-	if len(node) == 0 || ValueKind(node[0]) != ValueMap {
+	if len(node) != int(ValueNodeStride) || ValueKind(node[0]) != ValueMap {
 		return nil, 0
 	}
 	start := binary.LittleEndian.Uint32(node[valuePayloadOffset:])
@@ -910,6 +978,8 @@ func (v ValueView) mapEntriesSlice() ([]byte, int) {
 // Returns uint32 which is the entry's StringSlab key reference.
 // Returns uint32 which is the entry's 1-based value node reference (0 for null).
 // Returns bool which reports whether index was in bounds.
+//
+//rocq:allocates 0 claim=P-PERF-ZEROALLOC
 func (v ValueView) mapEntryAt(index int) (keyRef, valRef uint32, ok bool) {
 	entries, count := v.mapEntriesSlice()
 	if index < 0 || index >= count {
@@ -928,6 +998,10 @@ func (v ValueView) mapEntryAt(index int) (keyRef, valRef uint32, ok bool) {
 // Takes count (uint32) which is the number of nodes.
 //
 // Returns bool which is true when the whole range is readable.
+//
+//rocq:inline callers=ValueView.listRange,valueDecoder.decodeList claim=P-PERF-INLINE
+//rocq:allocates 0 claim=P-PERF-ZEROALLOC
+//rocq:requires self != nil claim=P-WIRE-CHECK
 func (t *ValueTable) validNodeRange(start, count uint32) bool {
 	end := uint64(start) + uint64(count)
 	return end <= uint64(t.NodeCount) && end<<valueNodeStrideShift <= uint64(len(t.Nodes))
@@ -941,6 +1015,11 @@ func (t *ValueTable) validNodeRange(start, count uint32) bool {
 //
 // Returns []byte which borrows the entries, or nil when count is zero or out of range.
 // Returns bool which is false when the range lies outside MapEntryCount or MapEntries.
+//
+//rocq:inline callers=ValueView.mapEntriesSlice,valueDecoder.decodeMap claim=P-PERF-INLINE
+//rocq:allocates 0 claim=P-PERF-ZEROALLOC
+//rocq:requires self != nil claim=P-WIRE-CHECK
+//rocq:borrows result.0 from=self claim=P-WIRE-CHECK
 func (t *ValueTable) mapEntryRange(start, count uint32) ([]byte, bool) {
 	if count == 0 {
 		return nil, false
@@ -949,11 +1028,12 @@ func (t *ValueTable) mapEntryRange(start, count uint32) ([]byte, bool) {
 	if end > uint64(t.MapEntryCount) {
 		return nil, false
 	}
+	startByte := uint64(start) << valueMapEntryStrideShift
 	endByte := end << valueMapEntryStrideShift
-	if endByte > uint64(len(t.MapEntries)) {
+	if startByte > endByte || endByte > uint64(len(t.MapEntries)) {
 		return nil, false
 	}
-	return t.MapEntries[uint64(start)<<valueMapEntryStrideShift : endByte], true
+	return t.MapEntries[startByte:endByte], true
 }
 
 // decode copies the node at ref and its descendants.
@@ -968,7 +1048,7 @@ func (d *valueDecoder) decode(ref, depth uint32) (Value, error) {
 		return NullValue(), nil
 	}
 	node := ValueView{table: d.table, ref: ref}.nodeSlice()
-	if node == nil {
+	if len(node) != int(ValueNodeStride) {
 		return NullValue(), ErrBoundsViolation
 	}
 	if depth > d.maxDepth {
@@ -1297,6 +1377,11 @@ func valueTimeParts(value time.Time) (nanos int64, offset int32, ok bool) {
 // Takes offset (int32) which is the zone offset east of UTC in seconds.
 //
 // Returns bool which reports whether the magnitude is at most MaxValueTimeOffset.
+//
+//rocq:inline callers=Value.AsTimeParts,ValueView.AsTimeParts claim=P-PERF-INLINE
+//rocq:allocates 0 claim=P-PERF-ZEROALLOC
+//rocq:nopanic claim=P-WIRE-CHECK
+//rocq:ensures result == (offset >= -86399 && offset <= 86399) claim=P-WIRE-CHECK
 func validValueTimeOffset(offset int32) bool {
 	return offset >= -MaxValueTimeOffset && offset <= MaxValueTimeOffset
 }

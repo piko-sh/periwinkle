@@ -21,11 +21,11 @@ package wire
 import (
 	"bytes"
 	"encoding/binary"
-	"math"
-	"testing"
-
+	"errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"math"
+	"testing"
 )
 
 func TestVerifyDAGSingleTypeAndTiers(t *testing.T) {
@@ -633,4 +633,92 @@ func FuzzVerifyGraphHostileBytes(f *testing.F) {
 			require.NotPanics(t, func() { _ = VerifyDAG(buffer, &limits[index], sections, &spec, nil) })
 		}
 	})
+}
+
+func generateDAGDispatch(shape uint8, strict bool) ([]byte, *VerifyLimits, []SectionMeta, *DAGSpec) {
+	buffer, limits, sections, spec := dagChain(1+uint32(shape), strict)
+	switch shape % 12 {
+	case 0:
+		limits = nil
+	case 1:
+		spec = nil
+	case 2:
+		sections = nil
+	case 3:
+		spec.Vertices = nil
+	case 4:
+		limits.MaxDAGNodes--
+	case 5:
+		buffer = buffer[:len(buffer)-1]
+	case 6:
+		binary.LittleEndian.PutUint32(buffer, 1)
+	case 7:
+		sections[0].Count = 0
+	case 8:
+		sections[0].Count = dagFinishedBit
+		limits.MaxDAGNodes = dagFinishedBit
+	case 9:
+		spec.Vertices[0].Slot = 1
+	}
+	return buffer, limits, sections, spec
+}
+
+func dagChain(count uint32, strict bool) ([]byte, *VerifyLimits, []SectionMeta, *DAGSpec) {
+	spec := DAGSpec{Vertices: []DAGNodeSpec{{Slot: 0, EdgeCount: 1}},
+		Edges: []DAGEdgeSpec{{TargetNode: -1, Kind: DAGEdgeRef}}, AnchorSectionID: 2, AnchorIsRoot: true}
+	buffer := make([]byte, 4*count)
+	for i := range count - 1 {
+		binary.LittleEndian.PutUint32(buffer[4*i:], i+2)
+	}
+	sections := []SectionMeta{{Count: count, ByteLength: 4 * count, Stride: 4, Present: true}}
+	limits := DefaultVerifyLimits(WithMaxDepth(count), WithMaxDAGNodes(count))
+	if strict {
+		limits.Mode = VerifyStrictCanonical
+	}
+	return buffer, &limits, sections, &spec
+}
+
+//rocq:ensures result claim=P-CODEGEN-GRAPH
+func probeDAGStackThreshold(shape uint8, strict bool) bool {
+	sizes := [...]uint32{1, dagSmallNodesMax - 1, dagSmallNodesMax, dagSmallNodesMax + 1, StackDAGNodesMax - 1, StackDAGNodesMax, StackDAGNodesMax + 1}
+	count := sizes[int(shape)%len(sizes)]
+	buffer, limits, sections, spec := dagChain(count, strict)
+	if VerifyDAG(buffer, limits, sections, spec, nil) != nil {
+		return false
+	}
+	binary.LittleEndian.PutUint32(buffer, 1)
+	return errors.Is(VerifyDAG(buffer, limits, sections, spec, nil), ErrCycleOrDAGBomb)
+}
+
+func TestDAGStackThreshold(t *testing.T) {
+	t.Parallel()
+	for shape := range uint8(7) {
+		for _, strict := range []bool{false, true} {
+			assert.True(t, probeDAGStackThreshold(shape, strict), "wrong stack threshold for shape %d, strict %t", shape, strict)
+		}
+	}
+}
+
+func TestVerifyDAGNormalisesZeroMaxPaths(t *testing.T) {
+	t.Parallel()
+	const layers = 26
+	buffer := make([]byte, layers*8)
+	for index := range layers - 1 {
+		next := uint32(index + 2)
+		binary.LittleEndian.PutUint32(buffer[index*8:], next)
+		binary.LittleEndian.PutUint32(buffer[index*8+4:], next)
+	}
+	spec := &DAGSpec{
+		Vertices: []DAGNodeSpec{{Slot: 0, EdgeStart: 0, EdgeCount: 2}},
+		Edges: []DAGEdgeSpec{
+			{FieldOffset: 0, MinStride: 8, TargetVertex: 0, TargetNode: -1, Kind: DAGEdgeRef},
+			{FieldOffset: 4, MinStride: 8, TargetVertex: 0, TargetNode: -1, Kind: DAGEdgeRef},
+		},
+		AnchorSectionID: 2,
+		AnchorIsRoot:    true,
+	}
+	sections := []SectionMeta{{Offset: 0, Count: layers, ByteLength: layers * 8, Stride: 8, Present: true}}
+	limits := &VerifyLimits{MaxDAGNodes: layers, MaxDepth: layers}
+	err := VerifyDAG(buffer, limits, sections, spec, nil)
+	require.ErrorIs(t, err, ErrCycleOrDAGBomb)
 }

@@ -37,18 +37,33 @@ func encodeTestValue(tb testing.TB, value Value, limits *VerifyLimits) (ValueTab
 
 func encodeTestValueWithPolicy(tb testing.TB, value Value, limits *VerifyLimits, policy UTF8Policy) (ValueTable, uint32) {
 	tb.Helper()
+	table, ref, err := buildTestValue(value, limits, policy)
+	require.NoError(tb, err)
+	return table, ref
+}
+
+//rocq:ensures result.2 != nil ==> result.1 == 0 claim=P-WIRE-CHECK
+//rocq:ensures result.2 == nil ==> result.1 <= result.0.NodeCount claim=P-WIRE-CHECK
+func buildTestValue(value Value, limits *VerifyLimits, policy UTF8Policy) (ValueTable, uint32, error) {
 	var stringsTable StringTable
 	stringsTable.SetPolicy(policy)
 	var counts ValueCounts
-	require.NoError(tb, CollectValue(value, &stringsTable, &counts, limits))
+	if err := CollectValue(value, &stringsTable, &counts, limits); err != nil {
+		return ValueTable{}, 0, err
+	}
 	stringsTable.Finalise()
 
 	stringSlab := make([]byte, stringsTable.SlabLength())
 	if len(stringSlab) > 0 {
-		require.NoError(tb, stringsTable.WriteSlab(stringSlab))
+		if err := stringsTable.WriteSlab(stringSlab); err != nil {
+			return ValueTable{}, 0, err
+		}
 	}
 	stringFlags := stringsTable.SlabFlags()
-	stringOffsets, stringData := testSlabSlices(tb, stringSlab, uint32(stringsTable.Len()), stringFlags)
+	stringOffsets, stringData, ok := testSlabSlices(stringSlab, uint32(stringsTable.Len()), stringFlags)
+	if !ok {
+		return ValueTable{}, 0, ErrBoundsViolation
+	}
 
 	var blobSlab []byte
 	var blobs BlobWriter
@@ -69,10 +84,16 @@ func encodeTestValueWithPolicy(tb testing.TB, value Value, limits *VerifyLimits,
 		MapEntries: make([]byte, counts.MapEntries*uint64(ValueMapEntryStride)),
 	}
 	ref, err := writer.Write(value, &blobs)
-	require.NoError(tb, err)
-	assert.Equal(tb, uint32(counts.Nodes), writer.NextNode)
-	assert.Equal(tb, uint32(counts.MapEntries), writer.NextMapEntry)
-	blobOffsets, blobData := testSlabSlices(tb, blobSlab, uint32(counts.Blobs), blobFlags)
+	if err != nil {
+		return ValueTable{}, 0, err
+	}
+	if counts.Nodes != uint64(writer.NextNode) || counts.MapEntries != uint64(writer.NextMapEntry) {
+		return ValueTable{}, 0, ErrInvalidValue
+	}
+	blobOffsets, blobData, ok := testSlabSlices(blobSlab, uint32(counts.Blobs), blobFlags)
+	if !ok {
+		return ValueTable{}, 0, ErrBoundsViolation
+	}
 
 	return ValueTable{
 		Nodes:           writer.Nodes,
@@ -87,18 +108,16 @@ func encodeTestValueWithPolicy(tb testing.TB, value Value, limits *VerifyLimits,
 		BlobCount:       uint32(counts.Blobs),
 		StringOffsets16: stringFlags&SectionFlagOffsets16 != 0,
 		BlobOffsets16:   blobFlags&SectionFlagOffsets16 != 0,
-	}, ref
+	}, ref, nil
 }
 
-func testSlabSlices(tb testing.TB, slab []byte, count uint32, flags uint8) (offsets, data []byte) {
-	tb.Helper()
+//rocq:ensures count == 0 ==> result.2 && len(result.0) == 0 && len(result.1) == 0 claim=P-WIRE-SLAB
+func testSlabSlices(slab []byte, count uint32, flags uint8) (offsets, data []byte, ok bool) {
 	if count == 0 {
-		return nil, nil
+		return nil, nil, true
 	}
 	meta := SectionMeta{Offset: 0, ByteLength: uint32(len(slab)), Count: count, Present: true, Flags: flags}
-	offsets, data, ok := TrustedSlabSlices(slab, meta, flags&SectionFlagOffsets16 != 0)
-	require.True(tb, ok)
-	return offsets, data
+	return TrustedSlabSlices(slab, meta, flags&SectionFlagOffsets16 != 0)
 }
 
 func rawValueNode(kind ValueKind, first, second uint32) []byte {
@@ -977,4 +996,17 @@ func TestValueTimeNodeEncodingIsCanonical(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestValueViewDecodesNullMapEntryAtMaxDepth(t *testing.T) {
+	t.Parallel()
+	limits := DefaultVerifyLimits(WithMaxDepth(1))
+	value := MapValue(map[string]Value{"k": NullValue()})
+	table, ref := encodeTestValue(t, value, &limits)
+	view := NewValueView(&table, ref)
+	require.True(t, view.Valid())
+	decoded, err := view.DecodeWithLimits(&limits)
+	require.NoError(t, err)
+	require.Equal(t, value, decoded)
+	require.False(t, NewValueView(&table, 999).Valid(), "a reference past the table must not be valid")
 }

@@ -16,9 +16,14 @@
 // oppression. We built this to empower people, not to enable those who would
 // strip others of their rights and dignity.
 
+//rocq:generator []string generateCommandArgs inputs=all
+//rocq:generator *flag.FlagSet generateCommandFlags inputs=all
 package main
 
 import (
+	"bytes"
+	"context"
+	"errors"
 	"flag"
 	"io"
 	"math"
@@ -108,4 +113,126 @@ func TestSchemaInputFlagLimits(t *testing.T) {
 	code, proceed = parseCommandFlags(flagSet, []string{"--unknown"})
 	assert.Equal(t, exitUsage, code)
 	assert.False(t, proceed)
+}
+
+func generateCommandArgs(mode uint8) []string {
+	switch mode % 9 {
+	case 0:
+		return nil
+	case 1:
+		return []string{"-h"}
+	case 2:
+		return []string{"--help"}
+	case 3:
+		return []string{"--unknown"}
+	case 4:
+		return []string{"--max-bytes=0"}
+	case 5:
+		return []string{"--max-total-bytes=0"}
+	case 6:
+		return []string{"--max-bytes=1", "--max-total-bytes=1"}
+	case 7:
+		return []string{"--lineage", "--help"}
+	default:
+		return []string{"-w", "--check"}
+	}
+}
+
+func generateCommandFlags(discard bool) *flag.FlagSet {
+	set := flag.NewFlagSet("command", flag.ContinueOnError)
+	set.SetOutput(generateLineageWriter(discard))
+	return set
+}
+
+//rocq:generator *schemaInputFlags generateInputFlags inputs=all
+func generateInputFlags(file, total int64) *schemaInputFlags {
+	return &schemaInputFlags{maxBytes: file, maxTotalBytes: total}
+}
+
+//rocq:ensures result claim=P-CLI-EXIT
+func probeInputLimits(file, total int64, explicit bool) bool {
+	flags := generateCommandFlags(true)
+	var config schemaInputFlags
+	config.registerInputs(flags)
+	args := []string{"--max-bytes=" + strconv.FormatInt(file, 10)}
+	if explicit {
+		args = append(args, "--max-total-bytes="+strconv.FormatInt(total, 10))
+	}
+	if code, ok := parseCommandFlags(flags, args); !ok || code != exitSuccess {
+		return false
+	}
+	if config.validateFileLimit(flags) != (file > 0 && file < math.MaxInt) {
+		return false
+	}
+	valid := config.validateTotalLimit(flags)
+	if explicit {
+		return valid == (total > 0) && config.maxTotalBytes == total
+	}
+	return valid && config.maxTotalBytes == max(file, defaultSchemaMaxBytes)
+}
+
+//rocq:ensures result claim=P-CLI-EXIT
+func probeCommandExit(mode uint8, cancelled bool) bool {
+	calls := [...][]string{nil, {"help"}, {"version"}, {"unknown"}, {"version", "extra"}, {"fmt", "--bad-flag"}, {"inspect", "-h"}, {"generate", "--help"}, {"compatibility", "--max-bytes=0"}, {"vet", "-h"}}
+	exits := [...]int{exitUsage, exitSuccess, exitSuccess, exitUsage, exitUsage, exitUsage, exitSuccess, exitSuccess, exitUsage, exitSuccess}
+	index := int(mode) % len(calls)
+	ctx, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
+	if cancelled {
+		cancel(io.ErrClosedPipe)
+	}
+	var out, report bytes.Buffer
+	actual := runContext(ctx, calls[index], nil, &out, &report)
+	if cancelled {
+		return actual == exitInternal && errors.Is(context.Cause(ctx), io.ErrClosedPipe)
+	}
+	return actual == exits[index] && (out.Len() != 0 || report.Len() != 0)
+}
+
+func TestCLIFlagReceipts(t *testing.T) {
+	t.Parallel()
+	for _, file := range []int64{math.MinInt64, -1, 0, 1, defaultSchemaMaxBytes, math.MaxInt - 1, math.MaxInt, math.MaxInt64} {
+		for _, total := range []int64{-1, 0, 1, 2, defaultSchemaMaxBytes, math.MaxInt64} {
+			for _, explicit := range []bool{false, true} {
+				require.True(t, probeInputLimits(file, total, explicit), "file=%d total=%d explicit=%t", file, total, explicit)
+			}
+		}
+	}
+	for i := range uint8(10) {
+		require.True(t, probeCommandExit(i, false), "command=%d", i)
+		require.True(t, probeCommandExit(i, true), "cancelled command=%d", i)
+	}
+}
+
+func generateParsedOperands(mode uint8) []string {
+	switch mode % 5 {
+	case 0:
+		return []string{"input.pwk"}
+	case 1:
+		return []string{"--", "-"}
+	case 2:
+		return []string{"--max-bytes=1", "input.pwk"}
+	default:
+		return generateCommandArgs(mode / 5)
+	}
+}
+
+func TestCLIParsedOperands(t *testing.T) {
+	t.Parallel()
+	for _, name := range []string{"input.pwk", "-"} {
+		var args []string
+		if name == "-" {
+			args = generateParsedOperands(1)
+		} else {
+			args = generateParsedOperands(0)
+		}
+		_, paths, code, ok := parseGenerateFlags(args, io.Discard)
+		assert.True(t, ok, "generate %q", name)
+		assert.Equal(t, exitSuccess, code, "generate %q", name)
+		assert.Equal(t, []string{name}, paths)
+		_, path, code, ok := parseInspectFlags(args, io.Discard)
+		assert.True(t, ok, "inspect %q", name)
+		assert.Equal(t, exitSuccess, code, "inspect %q", name)
+		assert.Equal(t, name, path)
+	}
 }

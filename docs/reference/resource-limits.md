@@ -58,7 +58,7 @@ counterparts. Non-positive limits restore the defaults, which the package export
 | Option | Default |
 | --- | --- |
 | `WithMaxSchemaBytes` | 16 MiB |
-| `WithMaxTokens` | 1,000,000 tokens including comments |
+| `WithMaxTokens` | 1,000,000 tokens including comments, across the root schema and all imported files |
 | `WithMaxTypeDepth` | 32 levels, with a hard limit of 256 (`MaximumTypeDepth`) |
 | `WithMaxDeclarations` | 16,384 declarations |
 | `WithMaxRoots` | 1,024 `@root` records |

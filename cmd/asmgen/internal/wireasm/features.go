@@ -41,7 +41,7 @@ func featuresFileGroup() asmgen.FileGroup[Port] {
 		Includes:        asmarch.StandardIncludes,
 		Architectures:   asmarch.OnlyAMD64,
 		Handlers: []asmgen.HandlerDefinition[Port]{
-			asmarch.KernelHandler("wordCPUFeatures", "wordCPUFeatures reads CPU features and OS register state for AVX dispatch.", frameSize, asmarch.OnlyAMD64, asmarch.ReadOnlyContract,
+			asmarch.KernelHandler("wordCPUFeatures", "wordCPUFeatures reads CPU features and OS register state for AVX dispatch.", frameSize, asmarch.OnlyAMD64, asmarch.ReadOnlyLoopContract,
 				func(e *asmgen.Emitter, arch Port) { arch.EmitCPUFeatures(e) }),
 		},
 	}

@@ -16,16 +16,31 @@
 // oppression. We built this to empower people, not to enable those who would
 // strip others of their rights and dignity.
 
+//rocq:generator *periwinkle.Lineage generateCheckedLineage inputs=all
+//rocq:generator []periwinkle.GenerateOption generateCheckOptions inputs=all
+//rocq:generator []periwinkle.LineageRevision generatePublishedRevisions inputs=all
+//rocq:generator map[uint32]*periwinkle.Schema generateProposedRevisions inputs=all
+//rocq:generator io.Writer generateLineageWriter inputs=all
+//rocq:generator []discoveredRevision generateDiscovered inputs=all
+//rocq:generator safedisk.FileHandle generateDirectoryHandle inputs=all
+//rocq:generator fs.DirEntry generateLineageEntry inputs=all
 package main
 
 import (
+	"bytes"
+	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -762,4 +777,565 @@ func TestLineageLibraryFailuresAreInternal(t *testing.T) {
 	cancelled, cancel := context.WithCancel(t.Context())
 	cancel()
 	assert.Equal(t, exitInternal, checkPreservedRevisions(cancelled, published, nil, "old", "new", io.Discard))
+}
+
+func generateLineageWriter(discard bool) io.Writer {
+	if discard {
+		return io.Discard
+	}
+	return &bytes.Buffer{}
+}
+
+func checkedRevisionSchema(source string) *periwinkle.Schema {
+	parsed, err := periwinkle.Parse([]byte(source))
+	if err != nil {
+		panic(err)
+	}
+	return parsed
+}
+
+func generatePublishedRevisions(mode uint8) []periwinkle.LineageRevision {
+	switch mode % 4 {
+	case 0:
+		return nil
+	case 1:
+		return []periwinkle.LineageRevision{{Version: 1}}
+	case 2:
+		return []periwinkle.LineageRevision{{Version: 1, Schema: checkedRevisionSchema(probeCLISchemaV1)}}
+	default:
+		return []periwinkle.LineageRevision{{Version: 1, Schema: checkedRevisionSchema(probeCLISchemaV1)}, {Version: 2, Schema: checkedRevisionSchema(probeCLISchemaV2Breaking)}}
+	}
+}
+
+func generateProposedRevisions(mode uint8) map[uint32]*periwinkle.Schema {
+	switch mode % 6 {
+	case 0:
+		return nil
+	case 1:
+		return map[uint32]*periwinkle.Schema{1: nil}
+	case 2:
+		return map[uint32]*periwinkle.Schema{1: checkedRevisionSchema(probeCLISchemaV1)}
+	case 3:
+		return map[uint32]*periwinkle.Schema{1: checkedRevisionSchema(probeCLISchemaV2Breaking)}
+	case 5:
+		return map[uint32]*periwinkle.Schema{2: checkedRevisionSchema(probeCLISchemaV2Breaking)}
+	default:
+		return map[uint32]*periwinkle.Schema{1: checkedRevisionSchema(probeCLISchemaV1), 2: checkedRevisionSchema(probeCLISchemaV2Breaking)}
+	}
+}
+
+func generateCheckedLineage(mode uint8) *periwinkle.Lineage {
+	switch mode % 4 {
+	case 0:
+		return nil
+	case 1:
+		return &periwinkle.Lineage{}
+	}
+	revisions := generatePublishedRevisions(2)
+	if mode%4 == 3 {
+		otherPackage := strings.Replace(probeCLISchemaV1, "cli_pwk", "another_pwk", 1)
+		revisions = append(revisions, periwinkle.LineageRevision{Version: 2, Schema: checkedRevisionSchema(otherPackage)})
+	}
+	lineage, err := periwinkle.NewLineage(revisions)
+	if err != nil {
+		panic(err)
+	}
+	return lineage
+}
+
+func generateCheckOptions(mode uint8) []periwinkle.GenerateOption {
+	switch mode % 3 {
+	case 0:
+		return nil
+	case 1:
+		return []periwinkle.GenerateOption{periwinkle.WithPackageOverride("combined_pwk")}
+	default:
+		return []periwinkle.GenerateOption{nil, periwinkle.WithEmitJSONInspect(true), periwinkle.WithPackageOverride("combined_pwk")}
+	}
+}
+
+type cancelOnLineageWrite struct {
+	out    bytes.Buffer
+	cancel context.CancelFunc
+	writes int
+}
+
+func (w *cancelOnLineageWrite) Write(data []byte) (int, error) {
+	w.writes++
+	w.cancel()
+	return w.out.Write(data)
+}
+
+func TestLineageExitCancellation(t *testing.T) {
+	t.Parallel()
+	for _, scenario := range []string{"diagnostic", "warning", "missing", "breaking", "empty"} {
+		t.Run(scenario, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			writer := &cancelOnLineageWrite{cancel: cancel}
+			var code int
+			switch scenario {
+			case "diagnostic":
+				code = reportLineageDiagnostics(ctx, generateCheckedLineage(3), writer)
+			case "warning":
+				code = reportLineageDiagnostics(ctx, generateCheckedLineage(3), writer, generateCheckOptions(1)...)
+			case "missing":
+				code = checkPreservedRevisions(ctx, generatePublishedRevisions(2), nil, "old", "new", writer)
+			case "breaking":
+				code = checkPreservedRevisions(ctx, generatePublishedRevisions(2), generateProposedRevisions(3), "old", "new", writer)
+			case "empty":
+				cancel()
+				code = checkPreservedRevisions(ctx, nil, nil, "old", "new", writer)
+			}
+			require.Equal(t, exitInternal, code, "diagnostics=%q", writer.out.String())
+			require.Error(t, ctx.Err())
+			if scenario != "empty" {
+				require.NotZero(t, writer.out.Len())
+				require.Equal(t, 1, writer.writes)
+			}
+		})
+	}
+}
+
+//rocq:ensures result claim=P-CLI-EXIT
+func probeLineageDiagnosticExit(shape, setting uint8) bool {
+	ctx := context.Background()
+	var stderr bytes.Buffer
+	options := generateCheckOptions(setting)
+	result := reportLineageDiagnostics(ctx, generateCheckedLineage(shape), &stderr, options...)
+	switch shape % 4 {
+	case 0:
+		return result == exitInternal && strings.Contains(stderr.String(), periwinkle.ErrNilLineage.Error())
+	case 1:
+		return result == exitInternal && strings.Contains(stderr.String(), periwinkle.ErrEmptyLineage.Error())
+	case 3:
+		if !strings.Contains(stderr.String(), "P064") {
+			return false
+		}
+		if len(options) == 0 {
+			return result == exitFailure && strings.Contains(stderr.String(), "P062")
+		}
+		return result == exitSuccess && !strings.Contains(stderr.String(), "P062")
+	}
+	return result == exitSuccess && stderr.Len() == 0
+}
+
+//rocq:ensures result claim=P-CLI-EXIT
+func probePreservedExit(shape, proposal uint8) bool {
+	ctx := context.Background()
+	var stderr bytes.Buffer
+	result := checkPreservedRevisions(ctx, generatePublishedRevisions(shape), generateProposedRevisions(proposal), "old", "new", &stderr)
+	published, proposed := shape%4, proposal%6
+	switch {
+	case published == 0:
+		return result == exitSuccess && stderr.Len() == 0
+	case proposed == 0 || proposed == 5:
+		return result == exitFailure && strings.Contains(stderr.String(), "published revision V1")
+	case published == 1 || proposed == 1:
+		return result == exitInternal && strings.Contains(stderr.String(), periwinkle.ErrNilSchema.Error())
+	case proposed == 3:
+		return result == exitFailure && strings.Contains(stderr.String(), "V1: ") && strings.Contains(stderr.String(), "P088")
+	case published == 3 && proposed != 4:
+		return result == exitFailure && strings.Contains(stderr.String(), "published revision V2")
+	default:
+		return result == exitSuccess && stderr.Len() == 0
+	}
+}
+
+func TestLineageExitContract(t *testing.T) {
+	t.Parallel()
+	for shape := range uint8(4) {
+		for setting := range uint8(3) {
+			assert.True(t, probeLineageDiagnosticExit(shape, setting), "diagnostic shape=%d options=%d", shape, setting)
+		}
+		for proposal := range uint8(6) {
+			assert.True(t, probePreservedExit(shape, proposal), "preservation shape=%d proposal=%d", shape, proposal)
+		}
+	}
+}
+
+func generateRevisionFilename(name string, version uint32, canonical bool) string {
+	if !canonical {
+		return name
+	}
+	return "v" + strconv.FormatUint(uint64(max(1, version)), 10) + "_stable.pwk"
+}
+
+//rocq:ensures result claim=P-LINEAGE-CONFINEMENT
+func probeRevisionNames(version uint32) bool {
+	expected := max(1, version)
+	name := generateRevisionFilename("", version, true)
+	parsed, valid := parseRevisionFilename(name)
+	if !valid || parsed != expected {
+		return false
+	}
+	for _, invalid := range []string{"v0.pwk", "v4294967296.pwk", "v1_.pwk", name + ".bad", "v1_!.pwk"} {
+		if got, ok := parseRevisionFilename(invalid); ok || got != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func TestLineageRevisionNames(t *testing.T) {
+	t.Parallel()
+	for _, version := range []uint32{0, 1, 2, 9, 10, 99, 100, 1 << 31, ^uint32(0)} {
+		require.True(t, probeRevisionNames(version), "revision=%d", version)
+	}
+}
+
+type lineageReadSandbox struct {
+	safedisk.Sandbox
+	dir   *lineageReadHandle
+	opens int
+}
+
+func (s *lineageReadSandbox) Open(name string) (safedisk.FileHandle, error) {
+	s.opens++
+	if name != "." {
+		return nil, fs.ErrInvalid
+	}
+	return s.dir, nil
+}
+
+type lineageReadHandle struct {
+	safedisk.FileHandle
+	entries           []fs.DirEntry
+	failure, closeErr error
+	cancel, onClose   context.CancelFunc
+	reads, closed     int
+	stalled           bool
+}
+
+func (h *lineageReadHandle) ReadDir(limit int) ([]fs.DirEntry, error) {
+	h.reads++
+	if limit <= 0 {
+		return nil, fs.ErrInvalid
+	}
+	if h.cancel != nil {
+		h.cancel()
+	}
+	if h.stalled {
+		return nil, nil
+	}
+	if len(h.entries) == 0 {
+		return nil, h.failure
+	}
+	batch := h.entries[:1]
+	h.entries = h.entries[1:]
+	if len(h.entries) == 0 {
+		return batch, h.failure
+	}
+	return batch, nil
+}
+
+func (h *lineageReadHandle) Close() error {
+	h.closed++
+	if h.onClose != nil {
+		h.onClose()
+	}
+	return h.closeErr
+}
+
+type lineageEntry struct {
+	fs.DirEntry
+	filename string
+}
+
+func (entry lineageEntry) Name() string      { return entry.filename }
+func (entry lineageEntry) Type() fs.FileMode { return 0 }
+func (entry lineageEntry) IsDir() bool       { return false }
+
+func TestCLILineageReadReceipts(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name                       string
+		failure, closeErr, want    error
+		limit                      int
+		cancel, stalled, malformed bool
+	}{
+		{name: "short", failure: io.EOF, limit: 2},
+		{name: "wide", failure: io.EOF, limit: math.MaxInt},
+		{name: "wrapped", failure: fmt.Errorf("read: %w", io.EOF), limit: 2},
+		{name: "exceeds", failure: io.EOF, limit: 1, want: errTooManyDirectoryEntries},
+		{name: "error", failure: io.ErrUnexpectedEOF, limit: 2, want: io.ErrUnexpectedEOF},
+		{name: "joined", failure: errors.Join(io.EOF, io.ErrUnexpectedEOF), limit: 2, want: io.ErrUnexpectedEOF},
+		{name: "close", failure: io.EOF, closeErr: io.ErrClosedPipe, limit: 2, want: io.ErrClosedPipe},
+		{name: "both", failure: io.ErrUnexpectedEOF, closeErr: io.ErrClosedPipe, limit: 2, want: io.ErrUnexpectedEOF},
+		{name: "cancel", failure: io.EOF, cancel: true, limit: 2, want: context.Canceled},
+		{name: "stalled", stalled: true, limit: 2, want: io.ErrNoProgress},
+		{name: "malformed", failure: io.EOF, malformed: true, limit: 2, want: fs.ErrInvalid},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			h := &lineageReadHandle{failure: test.failure, closeErr: test.closeErr, stalled: test.stalled, entries: []fs.DirEntry{lineageEntry{filename: "v1.pwk"}, lineageEntry{filename: "v2.pwk"}}}
+			if test.cancel {
+				h.entries = h.entries[:1]
+				h.cancel = cancel
+			}
+			if test.malformed {
+				h.entries[1] = nil
+			}
+			sandbox := &lineageReadSandbox{dir: h}
+			entries, err := readDirectoryBounded(ctx, sandbox, test.limit)
+			assert.Equal(t, 1, sandbox.opens, "opens")
+			assert.Equal(t, 1, h.closed, "closes")
+			assert.LessOrEqual(t, h.reads, 100, "reads")
+			if test.want == nil {
+				require.NoError(t, err)
+				require.Len(t, entries, 2)
+				assert.Equal(t, "v2.pwk", entries[1].Name())
+				return
+			}
+			assert.Nil(t, entries)
+			assert.ErrorIs(t, err, test.want)
+			if test.closeErr != nil {
+				assert.ErrorIs(t, err, test.closeErr)
+			}
+		})
+	}
+}
+
+func TestCLILineageInvalidRevisionCap(t *testing.T) {
+	t.Parallel()
+	for _, limit := range []int{-1, 0} {
+		sandbox := &lineageReadSandbox{dir: &lineageReadHandle{failure: io.EOF}}
+		list, err := discoverLineageRevisions(t.Context(), sandbox, 2, limit)
+		assert.Nil(t, list, "limit=%d", limit)
+		assert.ErrorIs(t, err, periwinkle.ErrTooManyRevisions, "limit=%d", limit)
+		assert.Zero(t, sandbox.opens, "limit=%d", limit)
+	}
+}
+
+func generateDiscovered(mask uint16, nearLimit bool) []discoveredRevision {
+	version := uint32(1)
+	if nearLimit {
+		version = math.MaxUint32 - 3
+	}
+	out := make([]discoveredRevision, 0, 8)
+	for i := range 8 {
+		digit := (mask >> (2 * i)) & 3
+		if digit == 0 {
+			continue
+		}
+		out = append(out, discoveredRevision{name: strconv.Itoa(i), version: version + uint32(digit)})
+	}
+	return out
+}
+
+//rocq:ensures result claim=P-LINEAGE-CONFINEMENT
+func probeCLILineageOrder(mask uint16, nearLimit bool) bool {
+	entries := generateDiscovered(mask, nearLimit)
+	var counts [4]int
+	for range 8 {
+		counts[mask&3]++
+		mask >>= 2
+	}
+	err := validateDiscoveredOrder(entries)
+	if len(entries) != 8-counts[0] {
+		return false
+	}
+	if len(entries) == 0 {
+		return errors.Is(err, errEmptyLineageDirectory)
+	}
+	seen, gap := false, false
+	for _, count := range counts[1:] {
+		switch {
+		case count == 0:
+			gap = seen
+		case gap:
+			return errors.Is(err, periwinkle.ErrNonContiguousRevision)
+		case count > 1:
+			return errors.Is(err, periwinkle.ErrDuplicateRevisionVersion)
+		default:
+			seen = true
+		}
+	}
+	return err == nil && slices.IsSortedFunc(entries, func(a, b discoveredRevision) int { return cmp.Compare(a.version, b.version) })
+}
+
+func TestCLILineageOrder(t *testing.T) {
+	t.Parallel()
+	for mask := range 1 << 16 {
+		for _, nearLimit := range []bool{false, true} {
+			if !probeCLILineageOrder(uint16(mask), nearLimit) {
+				require.Failf(t, "revision order differs", "mask=%x nearLimit=%t", mask, nearLimit)
+			}
+		}
+	}
+}
+
+//rocq:generator *lineageOptions generateLineageOptions inputs=all
+func generateLineageOptions(mode uint8, revisions, entries int) *lineageOptions {
+	names := [...]string{"", "_", "invalid-name", "widgets"}
+	return &lineageOptions{packageName: names[int(mode)%len(names)], schemaInputFlags: schemaInputFlags{maxBytes: 128, maxTotalBytes: 256}, maxRevisions: revisions, maxDirectoryEntries: entries}
+}
+
+func generateDirectoryHandle(mode uint8, stalled bool) safedisk.FileHandle {
+	errorsAtEnd := [...]error{io.EOF, io.ErrUnexpectedEOF, errors.Join(io.EOF, io.ErrClosedPipe)}
+	return &lineageReadHandle{entries: []fs.DirEntry{generateLineageEntry(0), generateLineageEntry(1)}, failure: errorsAtEnd[int(mode)%len(errorsAtEnd)], stalled: stalled}
+}
+
+func generateLineageEntry(mode uint8) fs.DirEntry {
+	names := [...]string{"v1.pwk", "unrelated.txt", "v2.pwk", "v0.pwk"}
+	return lineageEntry{filename: names[int(mode)%len(names)]}
+}
+
+//rocq:fixture tempdir directory
+//rocq:ensures result claim=P-LINEAGE-CONFINEMENT
+func probeCLIDirectoryStat(directory string, mode uint8) bool {
+	examples := [...]string{"", ".", "missing", "..", "./.", "bad\x00name"}
+	name := examples[int(mode)%len(examples)]
+	dir, err := statPathConfined(directory, name)
+	switch name {
+	case ".", "./.":
+		return dir && err == nil
+	case "", "missing":
+		return !dir && err == nil
+	default:
+		return !dir && err != nil
+	}
+}
+
+func TestCLIDirectoryStat(t *testing.T) {
+	t.Parallel()
+	directory := t.TempDir()
+	for mode := range uint8(6) {
+		require.True(t, probeCLIDirectoryStat(directory, mode), "path mode=%d", mode)
+	}
+}
+
+func generateUnavailableDirectory(empty bool) string {
+	if empty {
+		return ""
+	}
+	return "invalid\x00directory"
+}
+
+//rocq:ensures result claim=P-LINEAGE-CAPS,P-LINEAGE-CONFINEMENT
+func probeCLILineageCaps(entries, revisions int) bool {
+	options := generateLineageOptions(0, revisions, entries)
+	if options.validate(generateCommandFlags(true)) != (entries > 0 && revisions > 0) {
+		return false
+	}
+	sandbox := generateReadSandbox(0, []byte("schema"))
+	if sandbox == nil {
+		return false
+	}
+	discovered, err := discoverLineageRevisions(context.Background(), sandbox, entries, revisions)
+	if sandbox.Close() != nil {
+		return false
+	}
+	switch {
+	case revisions <= 0:
+		return discovered == nil && errors.Is(err, periwinkle.ErrTooManyRevisions)
+	case entries < 2:
+		return discovered == nil && errors.Is(err, errTooManyDirectoryEntries)
+	case revisions < 2:
+		return discovered == nil && errors.Is(err, periwinkle.ErrTooManyRevisions)
+	default:
+		return err == nil && len(discovered) == 2 && discovered[0].name == "v1.pwk" && discovered[0].version == 1 && discovered[1].name == "v2.pwk" && discovered[1].version == 2
+	}
+}
+
+func TestCLILineageCaps(t *testing.T) {
+	t.Parallel()
+	sizes := []int{math.MinInt, -1, 0, 1, 2, 3, math.MaxInt}
+	for _, entries := range sizes {
+		t.Run(strconv.Itoa(entries), func(t *testing.T) {
+			for _, revisions := range sizes {
+				require.True(t, probeCLILineageCaps(entries, revisions), "entries=%d revisions=%d", entries, revisions)
+			}
+		})
+	}
+}
+
+//rocq:ensures result claim=P-LINEAGE-CAPS
+func probeLineageInterrupted(closeCancel, readFailure, closeFailure bool) bool {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	h := &lineageReadHandle{failure: io.EOF, entries: []fs.DirEntry{lineageEntry{filename: "v1.pwk"}}}
+	if closeCancel {
+		h.onClose = cancel
+	} else {
+		h.cancel = cancel
+	}
+	if readFailure {
+		h.failure = io.ErrUnexpectedEOF
+	}
+	if closeFailure {
+		h.closeErr = io.ErrClosedPipe
+	}
+	got, err := readDirectoryBounded(ctx, &lineageReadSandbox{dir: h}, 1)
+	return len(got) == 0 && h.closed == 1 && errors.Is(err, context.Canceled) && errors.Is(err, io.ErrUnexpectedEOF) == readFailure && errors.Is(err, io.ErrClosedPipe) == closeFailure
+}
+
+func TestCLILineageInterruption(t *testing.T) {
+	t.Parallel()
+	for bits := range 8 {
+		assert.True(t, probeLineageInterrupted(bits&1 != 0, bits&2 != 0, bits&4 != 0), "close-cancel=%t read-error=%t close-error=%t", bits&1 != 0, bits&2 != 0, bits&4 != 0)
+	}
+	h := &lineageReadHandle{failure: io.ErrUnexpectedEOF, entries: []fs.DirEntry{lineageEntry{filename: "v1.pwk"}, lineageEntry{filename: "v2.pwk"}}}
+	got, err := readDirectoryBounded(t.Context(), &lineageReadSandbox{dir: h}, 1)
+	assert.Empty(t, got, "entries of an oversized failed page")
+	assert.Equal(t, 1, h.closed)
+	assert.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	assert.ErrorIs(t, err, errTooManyDirectoryEntries)
+}
+
+func TestCLILineageInputFailures(t *testing.T) {
+	t.Parallel()
+	missing := filepath.Join(t.TempDir(), "missing")
+	isDirectory, err := statPathDirect(missing)
+	assert.NoError(t, err)
+	assert.False(t, isDirectory)
+	sandbox, err := openLineageSandbox("", "")
+	require.ErrorIs(t, err, errNotDirectory)
+	require.Nil(t, sandbox)
+	valid := writeLineageRevisions(t, testSchemaV0)
+	options := lineageOptions{schemaInputFlags: schemaInputFlags{maxBytes: defaultSchemaMaxBytes, maxTotalBytes: defaultSchemaMaxBytes}, maxRevisions: 1, maxDirectoryEntries: 1}
+	for _, paths := range [][2]string{{missing, valid}, {valid, missing}} {
+		report := &outputReceipt{}
+		code := runCompatibilityLineageCompare(t.Context(), paths[0], paths[1], options, report)
+		assert.Equal(t, exitFailure, code, "old=%q new=%q", paths[0], paths[1])
+		assert.Equal(t, 1, report.calls, "old=%q new=%q", paths[0], paths[1])
+	}
+}
+
+type refusedLineageSandbox struct {
+	safedisk.Sandbox
+	err   error
+	opens int
+}
+
+func (s *refusedLineageSandbox) Open(string) (safedisk.FileHandle, error) {
+	s.opens++
+	return nil, s.err
+}
+
+func TestCLILineageOpenFailures(t *testing.T) {
+	t.Parallel()
+	got, err := readDirectoryBounded(t.Context(), nil, 1)
+	assert.Nil(t, got)
+	assert.ErrorIs(t, err, periwinkle.ErrNilRoot)
+	ctx, cancel := context.WithCancelCause(t.Context())
+	cancel(io.ErrClosedPipe)
+	for _, failure := range []error{nil, fs.ErrPermission} {
+		sandbox := &refusedLineageSandbox{err: failure}
+		got, err := readDirectoryBounded(ctx, sandbox, 1)
+		assert.Nil(t, got, "cancelled failure=%v", failure)
+		assert.ErrorIs(t, err, io.ErrClosedPipe, "cancelled failure=%v", failure)
+		assert.Zero(t, sandbox.opens, "cancelled failure=%v", failure)
+		want := failure
+		if want == nil {
+			want = fs.ErrInvalid
+		}
+		got, err = readDirectoryBounded(t.Context(), sandbox, 1)
+		assert.Nil(t, got, "failure=%v", failure)
+		assert.ErrorIs(t, err, want, "failure=%v", failure)
+		assert.Equal(t, 1, sandbox.opens, "failure=%v", failure)
+	}
 }

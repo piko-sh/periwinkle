@@ -16,12 +16,14 @@
 // oppression. We built this to empower people, not to enable those who would
 // strip others of their rights and dignity.
 
+//rocq:generator []GeneratedFile generateOutputBatch inputs=all
 package periwinkle
 
 import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"go/build"
 	"io/fs"
 	"os"
@@ -31,6 +33,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"unicode"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -298,7 +301,7 @@ func TestSyncParentDirectory(t *testing.T) {
 
 func TestDirectorySyncMatchesPlatform(t *testing.T) {
 	t.Parallel()
-	assert.Equal(t, runtime.GOOS != "windows" && runtime.GOOS != "plan9", directorySyncSupported)
+	assert.Equal(t, runtime.GOOS != "windows" && runtime.GOOS != "plan9" && runtime.GOOS != "js" && runtime.GOOS != "wasip1", directorySyncSupported)
 }
 
 func TestDirectorySyncBuildSplit(t *testing.T) {
@@ -311,8 +314,8 @@ func TestDirectorySyncBuildSplit(t *testing.T) {
 		{goos: "linux", goarch: "amd64", want: "output_links_unix.go"},
 		{goos: "darwin", goarch: "arm64", want: "output_links_unix.go"},
 		{goos: "freebsd", goarch: "amd64", want: "output_links_unix.go"},
-		{goos: "js", goarch: "wasm", want: "output_links_unix.go"},
-		{goos: "wasip1", goarch: "wasm", want: "output_links_unix.go"},
+		{goos: "js", goarch: "wasm", want: "output_links_wasm.go"},
+		{goos: "wasip1", goarch: "wasm", want: "output_links_wasm.go"},
 		{goos: "windows", goarch: "amd64", want: "output_links_windows.go"},
 		{goos: "plan9", goarch: "amd64", want: "output_links_plan9.go"},
 	}
@@ -353,4 +356,172 @@ func FuzzGeneratedFilePath(f *testing.F) {
 		require.NotEqual(t, ".", name)
 		require.False(t, strings.ContainsAny(name, "\\\x00\r\n"))
 	})
+}
+
+func TestOutputCaseClasses(t *testing.T) {
+	t.Parallel()
+	for r := rune(0); r <= unicode.MaxRune; r++ {
+		next := unicode.SimpleFold(r)
+		if legacy := unicode.ToLower(unicode.ToUpper(r)); legacy != r && foldOutputRune(r) != foldOutputRune(legacy) {
+			require.Failf(t, "upper and lower case runes have different keys", "%U and %U", r, legacy)
+		}
+		if next == r {
+			continue
+		}
+		left, right := string(r), string(next)
+		if !strings.EqualFold(left, right) || caseFoldedName(left) != caseFoldedName(right) {
+			require.Failf(t, "case variants have different keys", "%U and %U", r, next)
+		}
+	}
+}
+
+func TestOutputAliasesBeforePublication(t *testing.T) {
+	t.Parallel()
+	for _, pair := range [][2]string{
+		{"name.go", "Name.go"}, {"ſ.go", "S.go"}, {"K.go", "k.go"}, {"ΐ.go", "ΐ.go"}, {"ΰ.go", "ΰ.go"}, {"İ.go", "i.go"}, {"ı.go", "i.go"},
+	} {
+		t.Run(pair[0], func(t *testing.T) {
+			t.Parallel()
+			root, err := os.OpenRoot(t.TempDir())
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = root.Close() })
+			files := []GeneratedFile{{Name: "first.go", Content: []byte("new")}, {Name: pair[0]}, {Name: pair[1]}}
+			assert.ErrorIs(t, WriteFilesContext(t.Context(), root, files), ErrInvalidPath, "alias %q and %q", pair[0], pair[1])
+			_, err = root.Stat("first.go")
+			assert.ErrorIs(t, err, fs.ErrNotExist, "first file became visible")
+		})
+	}
+}
+
+func generateOutputBatch(name string, data []byte, mode uint8) []GeneratedFile {
+	switch mode % 6 {
+	case 0:
+		return nil
+	case 1:
+		return []GeneratedFile{{Name: "../outside.go", Content: data}}
+	case 2:
+		return []GeneratedFile{{Name: name, Content: data}, {Name: name}}
+	case 3:
+		return []GeneratedFile{{Name: "first.go"}, {Name: "nested/Name.go", Content: data}, {Name: "NESTED/name.go"}}
+	case 4:
+		return []GeneratedFile{{Name: "first.go", Content: data}, {Name: "Dir"}, {Name: "dir/child.go"}}
+	default:
+		return []GeneratedFile{{Name: "first.go", Content: data}, {Name: name}, {Name: ""}}
+	}
+}
+
+//rocq:ensures result claim=P-FS-CONFINED
+func probeOutputPreflight(name string, data []byte, mode uint8) bool {
+	ctx := context.Background()
+	before := bytes.Clone(data)
+	files := generateOutputBatch(name, data, mode)
+	if !errors.Is(WriteFilesContext(ctx, nil, files), ErrNilRoot) {
+		return false
+	}
+	err := ValidateOutputPaths(ctx, files)
+	if len(files) == 0 {
+		return err == nil
+	}
+	if !errors.Is(err, ErrInvalidPath) {
+		return false
+	}
+	for _, file := range files {
+		if file.Content != nil && !bytes.Equal(file.Content, before) {
+			return false
+		}
+	}
+	return true
+}
+
+func TestOutputPreflightContract(t *testing.T) {
+	t.Parallel()
+	for _, name := range []string{"", "first.go", "ok.go", "dir/name.go", "..", "/absolute.go", "invalid\x00", "\xff.go"} {
+		for mode := range uint8(6) {
+			require.True(t, probeOutputPreflight(name, []byte("hello"), mode), "name=%q mode=%d", name, mode)
+		}
+	}
+}
+
+//rocq:ensures result claim=P-FS-CONFINED,P-CLI-OUTPUT-PATH
+func probeOutputCaseClass(input rune) bool {
+	input = rune(uint32(input) % (unicode.MaxRune + 1))
+	first, second := string(input)+".go", string(unicode.SimpleFold(input))+".go"
+	batch := []GeneratedFile{{Name: first}, {Name: second}}
+	return strings.EqualFold(first, second) && caseFoldedName(first) == caseFoldedName(second) &&
+		errors.Is(ValidateOutputPaths(context.Background(), batch), ErrInvalidPath)
+}
+
+func TestOutputClassProbes(t *testing.T) {
+	t.Parallel()
+	for _, r := range []rune{'A', 'a', 'ſ', 'K', 'ϴ', 'Σ', 'ς', 'ΐ', 'ΐ', 'ΰ', 'ΰ', 'İ', 'ı', 'ß', 'ẞ', '\uFFFD'} {
+		require.True(t, probeOutputCaseClass(r), "missed %U", r)
+	}
+	for _, s := range []string{"bad\xff.go", "x/\x80", "a\xef\xbf"} {
+		require.False(t, ValidOutputPath(s), "accepted malformed name %q", s)
+		require.ErrorIs(t, ValidateOutputPaths(t.Context(), []GeneratedFile{{Name: s}}), ErrInvalidPath, "malformed name %q", s)
+	}
+}
+
+func TestOutputValidationAllocations(t *testing.T) {
+	ctx := context.Background()
+	var result string
+	require.Zero(t, testing.AllocsPerRun(25, func() { result = caseFoldedName("generated/widget_0123.go") }), "canonical name allocations")
+	require.Equal(t, "generated/widget_0123.go", result)
+	for _, n := range []int{0, 1, 2, 8, 64, 256, 1024} {
+		files := make([]GeneratedFile, n)
+		for index := range files {
+			files[index].Name = fmt.Sprintf("lib/%d.go", index)
+		}
+		var err error
+		allocs := testing.AllocsPerRun(25, func() { err = ValidateOutputPaths(ctx, files) })
+		require.NoError(t, err, "batch size=%d", n)
+		require.LessOrEqual(t, allocs, float64(8), "allocations for batch size=%d", n)
+		if n <= 8 {
+			require.Zero(t, allocs, "allocations for batch size=%d", n)
+		}
+	}
+}
+
+func TestOutputAncestorBeforePublication(t *testing.T) {
+	t.Parallel()
+	root, err := os.OpenRoot(t.TempDir())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = root.Close() })
+	require.NoError(t, root.WriteFile("first.go", []byte("previous"), 0o600))
+	for _, pair := range [][2]string{{"folder", "folder/child.go"}, {"folder/child.go", "folder"}, {"folder", "FOLDER/sub/child.go"}, {"a/b/c.go", "A/B"}} {
+		files := []GeneratedFile{{Name: "first.go"}, {Name: pair[0]}, {Name: pair[1]}}
+		assert.ErrorIs(t, ValidateOutputPaths(t.Context(), files), ErrInvalidPath, "check %q / %q", pair[0], pair[1])
+		files[0].Content = []byte("replacement")
+		assert.ErrorIs(t, WriteFiles(root, files), ErrInvalidPath, "write %q / %q", pair[0], pair[1])
+		got, err := root.ReadFile("first.go")
+		require.NoError(t, err)
+		require.Equal(t, "previous", string(got), "file replaced by %q / %q", pair[0], pair[1])
+	}
+	require.NoError(t, ValidateOutputPaths(t.Context(), []GeneratedFile{{Name: "dir"}, {Name: "directory/child.go"}, {Name: "directory/child.go.bak"}}), "unrelated prefixes")
+}
+
+//rocq:ensures result claim=P-FS-CONFINED,P-CLI-OUTPUT-PATH
+func probeOutputTree(left, right string) bool {
+	files := []GeneratedFile{{Name: left}, {Name: right}}
+	err := ValidateOutputPaths(context.Background(), files)
+	a, b := caseFoldedName(left), caseFoldedName(right)
+	invalid := !ValidOutputPath(left) || !ValidOutputPath(right) || a == b || strings.HasPrefix(a, b+"/") || strings.HasPrefix(b, a+"/")
+	if invalid {
+		return errors.Is(err, ErrInvalidPath)
+	}
+	return err == nil
+}
+
+func TestOutputTreeModel(t *testing.T) {
+	t.Parallel()
+	for _, depth := range []int{0, 1, 16, 8192} {
+		parent := strings.Repeat("a/", depth) + "dir"
+		for _, suffix := range []string{"", "!", "/x", "/x/y", "/x/z", "0", "0/x", "//bad", ".go", "\x80"} {
+			other := parent + suffix
+			require.True(t, probeOutputTree(parent, other), "depth=%d suffix=%q", depth, suffix)
+			require.True(t, probeOutputTree(other, parent), "reversed depth=%d suffix=%q", depth, suffix)
+		}
+		files := []GeneratedFile{{Name: parent}, {Name: parent + "!"}, {Name: parent + "."}, {Name: parent + "-"}, {Name: parent + "0"}, {Name: parent + "/x"}}
+		assert.ErrorIs(t, ValidateOutputPaths(t.Context(), files), ErrInvalidPath, "ancestor among adjacent names at depth=%d", depth)
+	}
 }

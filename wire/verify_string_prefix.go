@@ -408,6 +408,45 @@ func markGeneralRecord(data []byte, base int, offsets [verifyMaxStringGroupField
 	}
 }
 
+// boundedMaskHeaderValid checks that a 96-byte block mask can describe the records.
+//
+// Takes stride (uint32) which gives the record byte width.
+// Takes fieldCount (int) which counts the string fields (1..4).
+//
+// Returns bool which is true when whole records fill the block and the count is in range.
+//
+//rocq:allocates 0 claim=P-PERF-ZEROALLOC
+//rocq:no-narrowing claim=P-CODEGEN-STRING-RECORDS
+//rocq:nopanic claim=P-CODEGEN-STRING-RECORDS
+//rocq:ensures result == (stride >= verifyRefWidth && RecordBlockSize%stride == 0 && fieldCount >= 1 && fieldCount <= verifyMaxStringGroupFields) claim=P-CODEGEN-STRING-RECORDS
+func boundedMaskHeaderValid(stride uint32, fieldCount int) bool {
+	return stride >= verifyRefWidth && RecordBlockSize%stride == 0 && fieldCount >= 1 && fieldCount <= verifyMaxStringGroupFields
+}
+
+// tiledBlockMaskCovers reports whether a block mask covers the same words of each record.
+//
+// Takes actual (uint32) which has one bit per 32-bit word of the 96-byte block.
+// Takes recordMask (uint32) which has one bit per needed word of the first record.
+// Takes strideWords (uint32) which gives the record width in 32-bit words.
+//
+// Returns bool which is false when a needed bit is clear or strideWords is zero.
+//
+//rocq:allocates 0 claim=P-PERF-ZEROALLOC
+//rocq:no-narrowing claim=P-CODEGEN-STRING-RECORDS
+//rocq:nopanic claim=P-CODEGEN-STRING-RECORDS
+//rocq:terminates claim=P-CODEGEN-STRING-RECORDS
+func tiledBlockMaskCovers(actual, recordMask, strideWords uint32) bool {
+	if strideWords == 0 {
+		return false
+	}
+	const blockWords = RecordBlockSize / verifyRefWidth
+	var required uint32
+	for shift := uint32(0); shift < blockWords; shift += strideWords {
+		required |= recordMask << shift
+	}
+	return actual&required == required
+}
+
 // boundedMaskCoversStrings checks that the 96-byte block mask covers every string field.
 //
 // An incomplete mask requires a record-by-record scan to check the omitted references.
@@ -425,10 +464,20 @@ func markGeneralRecord(data []byte, base int, offsets [verifyMaxStringGroupField
 //rocq:ensures spec.Stride < verifyRefWidth || RecordBlockSize % spec.Stride != 0 ==> !result claim=P-CODEGEN-STRING-RECORDS
 func boundedMaskCoversStrings(spec *StringRecordSpec, fieldCount int) bool {
 	stride := spec.Stride
-	if stride < verifyRefWidth || RecordBlockSize%stride != 0 || fieldCount < 1 || fieldCount > verifyMaxStringGroupFields {
+	if !boundedMaskHeaderValid(stride, fieldCount) {
 		return false
 	}
 	offsets := spec.StrOffsets[:fieldCount]
+	if stride%verifyRefWidth == 0 {
+		var recordMask uint32
+		for _, offset := range offsets {
+			if offset > stride-verifyRefWidth || offset%verifyRefWidth != 0 {
+				return false
+			}
+			recordMask |= uint32(1) << (offset / verifyRefWidth)
+		}
+		return tiledBlockMaskCovers(spec.BoundedMask, recordMask, stride/verifyRefWidth)
+	}
 	for start := uint32(0); start < RecordBlockSize; start += stride {
 		for _, offset := range offsets {
 			position := start + offset
@@ -436,6 +485,113 @@ func boundedMaskCoversStrings(spec *StringRecordSpec, fieldCount int) bool {
 				spec.BoundedMask&(uint32(1)<<(position/verifyRefWidth)) == 0 {
 				return false
 			}
+		}
+	}
+	return true
+}
+
+// validStringRecordSpec checks that every string reference and padding span fits inside
+// spec.Stride.
+//
+// Takes spec (*StringRecordSpec) which describes the record layout.
+// Takes fieldCount (int) which counts the string fields (1..4).
+//
+// Returns bool which is false for a nil spec, a count out of range or a field outside the
+// record.
+//
+//rocq:allocates 0 claim=P-PERF-ZEROALLOC
+//rocq:no-narrowing claim=P-CODEGEN-STRING-RECORDS
+//rocq:nopanic claim=P-CODEGEN-STRING-RECORDS
+func validStringRecordSpec(spec *StringRecordSpec, fieldCount int) bool {
+	if spec == nil || spec.Stride == 0 || fieldCount < 1 || fieldCount > verifyMaxStringGroupFields ||
+		spec.PadCount > verifyMaxStringGroupFields {
+		return false
+	}
+	stride := uint64(spec.Stride)
+	for index := range fieldCount {
+		if uint64(spec.StrOffsets[index])+verifyRefWidth > stride {
+			return false
+		}
+	}
+	for index := range int(spec.PadCount) {
+		if uint64(spec.PadOffsets[index])+uint64(spec.PadLengths[index]) > stride {
+			return false
+		}
+	}
+	return true
+}
+
+// paddingMaskCoversRecord checks that spec.PaddingMask covers the padding of one record.
+//
+// Takes spec (*StringRecordSpec) which describes the padding ranges and the block mask.
+// Takes start (uint32) which gives the record's byte offset in the 96-byte block.
+// Takes padCount (int) which counts the padding ranges (0..4).
+//
+// Returns bool which is false when a padding word is missing from the mask.
+//
+//rocq:allocates 0 claim=P-PERF-ZEROALLOC
+//rocq:no-narrowing claim=P-CODEGEN-STRING-RECORDS
+//rocq:requires spec != nil claim=P-CODEGEN-STRING-RECORDS
+//rocq:nopanic claim=P-CODEGEN-STRING-RECORDS
+//rocq:terminates claim=P-CODEGEN-STRING-RECORDS
+func paddingMaskCoversRecord(spec *StringRecordSpec, start uint32, padCount int) bool {
+	stride := uint64(spec.Stride)
+	for index := range padCount {
+		length := spec.PadLengths[index]
+		if length == 0 {
+			continue
+		}
+		offset := spec.PadOffsets[index]
+		if uint64(offset)+uint64(length) > stride {
+			return false
+		}
+		firstWord := (start + offset) / verifyRefWidth
+		lastWord := (start + offset + length - 1) / verifyRefWidth
+		for word := firstWord; word <= lastWord; word++ {
+			if spec.PaddingMask&(uint32(1)<<word) == 0 {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// paddingMaskCoversPadding checks that spec.PaddingMask covers all padding in a block.
+//
+// An incomplete mask requires a record-by-record scan to check the omitted padding.
+//
+// Takes spec (*StringRecordSpec) which describes the padding ranges and the block mask.
+//
+// Returns bool which is true when the 96-byte block mask covers every padding byte.
+func paddingMaskCoversPadding(spec *StringRecordSpec) bool {
+	if spec.PadCount == 0 {
+		return true
+	}
+	stride := spec.Stride
+	if stride == 0 || RecordBlockSize%stride != 0 || spec.PadCount > verifyMaxStringGroupFields {
+		return false
+	}
+	padCount := int(spec.PadCount)
+	if stride%verifyRefWidth == 0 {
+		var recordMask uint32
+		for index := range padCount {
+			length := spec.PadLengths[index]
+			if length == 0 {
+				continue
+			}
+			offset := spec.PadOffsets[index]
+			if uint64(offset)+uint64(length) > uint64(stride) {
+				return false
+			}
+			firstWord := offset / verifyRefWidth
+			lastWord := (offset + length - 1) / verifyRefWidth
+			recordMask |= ((uint32(1) << (lastWord - firstWord + 1)) - 1) << firstWord
+		}
+		return tiledBlockMaskCovers(spec.PaddingMask, recordMask, stride/verifyRefWidth)
+	}
+	for start := uint32(0); start < RecordBlockSize; start += stride {
+		if !paddingMaskCoversRecord(spec, start, padCount) {
+			return false
 		}
 	}
 	return true

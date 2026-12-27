@@ -20,6 +20,7 @@ package schema
 
 import (
 	"bytes"
+	"encoding/hex"
 	"math"
 	"math/rand/v2"
 	"testing"
@@ -146,6 +147,29 @@ func TestSchemaIdentityMatchesWireWithoutSalt(t *testing.T) {
 	require.Equal(t, wire.SaltedFingerprint(definition.CanonicalASTBytes, nil), definition.Fingerprint)
 	require.Equal(t, wire.SaltedCompatibilityID(definition.LineageASTBytes, nil), definition.CompatibilityID)
 	require.NotEqual(t, definition.Fingerprint, wire.SaltedFingerprint(definition.CanonicalASTBytes, []byte("salt")))
+}
+
+func TestValueSchemaIdentityGolden(t *testing.T) {
+	t.Parallel()
+	int64Type := TypeExpression{Kind: TypeScalar, Scalar: ScalarI64}
+	definition := &Schema{
+		Name:    "string_free_value_roots",
+		Package: "string_free_value_roots",
+		Emit:    &EmitConfig{VerifyOnEncodeDefault: true, HasVerifyOnEncodeDefault: true},
+		Records: []RecordDeclaration{
+			{Name: "TaskConfig", IsRoot: true, Fields: []FieldDeclaration{
+				{Name: "TimeoutNanos", Type: int64Type},
+				{Name: "MaxRetries", Type: int64Type},
+				{Name: "Enabled", Type: TypeExpression{Kind: TypeScalar, Scalar: ScalarBool}},
+			}},
+			{Name: "TaskData", IsRoot: true, Fields: []FieldDeclaration{
+				{Name: "Data", Type: TypeExpression{Kind: TypeValue, Optional: true}},
+			}},
+		},
+	}
+	require.Empty(t, probeResolve(definition), "the schema must resolve without findings")
+	require.Equal(t, uint64(0x883f7811da8dd7b3), definition.CompatibilityID, "published frames carry this compatibility ID")
+	require.Equal(t, "aa4bbb7fbdd1b608f7cdf75aaae45a62", hex.EncodeToString(definition.Fingerprint[:]), "published frames carry this fingerprint")
 }
 
 func FuzzSchemaIdentityMatchesWireWithoutSalt(f *testing.F) {

@@ -21,6 +21,7 @@
 From Stdlib Require Import ZArith String List Bool Lia.
 From RocqHopper.Spec Require Import RSE Tactics.
 From RocqHopper.Profiles.Go Require Import GoStrings3.
+From RocqHopper.Profiles.Go Require InterfaceNull.
 From RocqHopper.RH Require Import ApiV2Slices.
 From Proofs.proofs.lib Require Import EntryHeapAll.
 Import ListNotations.
@@ -2409,3 +2410,62 @@ Ltac rh_step_str3 :=
     end;
     try (erewrite assign_results_one by rh_step_assign_local);
     cbn [GoEffects.on_normal] ].
+
+(**
+  [rh_header_non_nil] uses the interface observation API to decide the
+  slice entry guard. A nil interface cannot supply a registered header.
+*)
+Lemma rh_header_non_nil v b o l c :
+  Memory.typed Memory.Interface v = true ->
+  SliceOps.hdr_opt v = Some (b, o, l, c) ->
+  exists tag payload, v = Memory.InterfaceValue (Some (tag, payload)).
+Proof.
+  intros Htyped Hhdr.
+  destruct (InterfaceNull.defined v Htyped) as [[|] Hnull].
+  - apply InterfaceNull.true_iff in Hnull.
+    injection Hnull as Hv. rewrite Hv in Hhdr. discriminate.
+  - apply InterfaceNull.false_iff in Hnull as (tag & payload & Hv).
+    exists tag, payload. now injection Hv.
+Qed.
+
+(**
+  [rh_prepare_owned_slice] distinguishes nil and non-nil input slices.
+  A non-nil slice acquires the same block, offset, length and capacity
+  when the entry guard calls [#slice.own].
+*)
+Ltac rh_prepare_owned_slice :=
+  rh_split_slice_reg;
+  try match goal with
+  | Hhdr : SliceOps.hdr_opt ?v = Some (?b, ?o, ?l, ?c),
+    Hty : Memory.typed Memory.Interface ?v = true |- _ =>
+      destruct (rh_header_non_nil v b o l c Hty Hhdr) as (tag & payload & ->)
+  end.
+
+(** [rh_note_owned_header] records the header that ownership preserves. *)
+Ltac rh_note_owned_header :=
+  try match goal with
+  | Hhdr : SliceOps.hdr_opt ?v = Some (?base, ?off, ?len, ?cap) |- _ =>
+      pose proof (SliceOps.hdr_opt_value_of base off len cap ltac:(lia) ltac:(lia)) as Howned
+  end.
+
+(**
+  [rh_step_slice_entry] evaluates a known nil check before ordinary steps.
+  The checked expression decides the branch directly.
+*)
+Ltac rh_step_slice_entry :=
+  lazymatch goal with
+  | |- GoEffectsExt.wp _ _ _ _ _ _ (E.HIf (E.EIsNil _) _ _) _ _ _ _ =>
+      eapply wp_hif_single; [rh_step_eval | cbn beta iota]
+  end.
+
+(**
+  [rh_decided_guard] converts an implication to the short-circuit form
+  emitted by the Go front end when the antecedent is decidable.
+*)
+Lemma rh_decided_guard (P Q : Prop) :
+  {P} + {~ P} -> (P -> Q) -> ~ P \/ P /\ Q.
+Proof.
+  intros [Hp | Hnp] H.
+  - right. split; [exact Hp | exact (H Hp)].
+  - left. exact Hnp.
+Qed.

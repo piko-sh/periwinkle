@@ -86,3 +86,20 @@ func TestCheckSectionDescriptorChargesRecords(t *testing.T) {
 	vector.ByteOffset = 72
 	require.ErrorIs(t, wire.CheckSectionDescriptor(vector, 72, uint32(vector.ID), 128, &limits, &totalRecords), wire.ErrLimitExceeded)
 }
+
+func TestCheckSectionDescriptorRejectsNilArguments(t *testing.T) {
+	t.Parallel()
+	limits := wire.DefaultVerifyLimits()
+	var total uint64
+	descriptor := wire.SectionDescriptor{Kind: wire.SectionKindStringSlab, ID: wire.SectionIDStringSlab, ByteOffset: 48, ByteLength: 4}
+	require.ErrorIs(t, wire.CheckSectionDescriptor(descriptor, 48, 0, 64, nil, &total), wire.ErrInvalidValue)
+	require.ErrorIs(t, wire.CheckSectionDescriptor(descriptor, 48, 0, 64, &limits, nil), wire.ErrInvalidValue)
+}
+
+func TestCheckSectionDescriptorRejectsSlabStride(t *testing.T) {
+	t.Parallel()
+	limits := wire.DefaultVerifyLimits()
+	var total uint64
+	descriptor := wire.SectionDescriptor{Kind: wire.SectionKindStringSlab, ID: wire.SectionIDStringSlab, ByteOffset: 48, ByteLength: 4, RecordStride: 8}
+	require.ErrorIs(t, wire.CheckSectionDescriptor(descriptor, 48, 0, 64, &limits, &total), wire.ErrInvalidDirectory)
+}

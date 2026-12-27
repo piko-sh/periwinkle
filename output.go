@@ -27,7 +27,10 @@ import (
 	"io/fs"
 	"os"
 	"path"
+	"slices"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"piko.sh/periwinkle/internal/codegen"
 )
@@ -77,8 +80,50 @@ type GeneratedFile struct {
 //rocq:nopanic claim=P-FS-CONFINED,P-CLI-OUTPUT-PATH
 //rocq:ensures name == "" ==> !result claim=P-FS-CONFINED,P-CLI-OUTPUT-PATH
 //rocq:ensures name == "." ==> !result claim=P-FS-CONFINED,P-CLI-OUTPUT-PATH
+//rocq:ensures rocq.has_prefix(name,"/") || rocq.contains(name,"//") ==> !result claim=P-FS-CONFINED
 func ValidOutputPath(name string) bool {
 	return codegen.ValidOutputPath(name)
+}
+
+// ValidateOutputPaths checks the names of a batch without accessing the filesystem.
+//
+// Every name must satisfy [ValidOutputPath]. Names that differ only in letter case count
+// as duplicates, and a name cannot also be a parent directory of another name.
+//
+// Takes files ([]GeneratedFile) which supplies the names. Their contents are not read.
+//
+// Returns error which reports cancellation or wraps ErrInvalidPath for an unsafe name, a
+// duplicate name or a name that is also a parent directory.
+//
+//rocq:requires len(files) == 0 || ctx != nil claim=P-FS-CONFINED,P-CLI-OUTPUT-PATH
+//rocq:ensures len(files) == 0 ==> result == nil claim=P-FS-CONFINED
+func ValidateOutputPaths(ctx context.Context, files []GeneratedFile) error {
+	seen := make(map[string]string, min(len(files), initialTargetCapacity))
+	nested := false
+	for index := range files {
+		if err := context.Cause(ctx); err != nil {
+			return err
+		}
+		name := files[index].Name
+		if err := validateRelativeFilePath(name); err != nil {
+			return err
+		}
+		if len(files) == 1 {
+			continue
+		}
+		key := caseFoldedName(name)
+		if previous, duplicate := seen[key]; duplicate {
+			return fmt.Errorf("%w: duplicate target %q (also given as %q)", ErrInvalidPath, name, previous)
+		}
+		seen[key] = name
+		nested = nested || strings.IndexByte(key, '/') >= 0
+	}
+	if nested {
+		if parent := outputAncestor(seen); parent != "" {
+			return fmt.Errorf("%w: target %q is also a parent directory", ErrInvalidPath, parent)
+		}
+	}
+	return nil
 }
 
 // WriteFiles checks all destinations before replacing each file atomically.
@@ -91,6 +136,9 @@ func ValidOutputPath(name string) bool {
 // Takes files ([]GeneratedFile) which supplies the names and contents in write order.
 //
 // Returns error which reports validation or publication failures.
+//
+//rocq:ensures root == nil ==> result != nil claim=P-FS-CONFINED
+//rocq:ensures root != nil && len(files) == 0 ==> result == nil claim=P-FS-CONFINED
 func WriteFiles(root *os.Root, files []GeneratedFile) error {
 	return WriteFilesContext(context.Background(), root, files)
 }
@@ -104,7 +152,8 @@ func WriteFiles(root *os.Root, files []GeneratedFile) error {
 //
 // New files are created with mode 0600, subject to the umask. A replaced file keeps its
 // permission bits. Names that differ only in letter case count as duplicates, because
-// they name the same file on case-insensitive filesystems.
+// they name the same file on case-insensitive filesystems. A file cannot also be a
+// parent directory of another target in the same batch.
 //
 // The caller must keep the directory layout and file contents stable until return.
 //
@@ -115,6 +164,7 @@ func WriteFiles(root *os.Root, files []GeneratedFile) error {
 // ErrNilRoot, cancellation or a filesystem failure.
 //
 //rocq:ensures root == nil ==> result != nil claim=P-FS-CONFINED
+//rocq:requires root == nil || ctx != nil claim=P-FS-CONFINED
 func WriteFilesContext(ctx context.Context, root *os.Root, files []GeneratedFile) error {
 	if root == nil {
 		return ErrNilRoot
@@ -122,7 +172,7 @@ func WriteFilesContext(ctx context.Context, root *os.Root, files []GeneratedFile
 	if err := context.Cause(ctx); err != nil {
 		return err
 	}
-	if err := validateWritePaths(ctx, files); err != nil {
+	if err := ValidateOutputPaths(ctx, files); err != nil {
 		return err
 	}
 	for index := range files {
@@ -162,38 +212,102 @@ func validateRelativeFilePath(name string) error {
 	return nil
 }
 
-// validateWritePaths checks names and rejects duplicate destinations before any I/O.
+// outputAncestor finds an output that is also required as a directory.
 //
-// Takes files ([]GeneratedFile) which supplies the destination names in write order.
+// It sorts the keys and searches them once per key. Looking up every parent of every key
+// would hash the same bytes many times for deep paths.
 //
-// Returns error which reports cancellation or wraps ErrInvalidPath for an unsafe name or
-// for two names that are equal when letter case is ignored.
-func validateWritePaths(ctx context.Context, files []GeneratedFile) error {
-	seen := make(map[string]string, min(len(files), initialTargetCapacity))
-	for index := range files {
-		if err := context.Cause(ctx); err != nil {
-			return err
-		}
-		name := files[index].Name
-		if err := validateRelativeFilePath(name); err != nil {
-			return err
-		}
-		key := caseFoldedName(name)
-		if previous, duplicate := seen[key]; duplicate {
-			return fmt.Errorf("%w: duplicate target %q (also given as %q)", ErrInvalidPath, name, previous)
-		}
-		seen[key] = name
+// Takes names (map[string]string) which maps folded keys to validated names.
+//
+// Returns string which names a conflicting file or is empty for no conflict.
+//
+//rocq:requires len(names) > 1 claim=P-FS-CONFINED,P-CLI-OUTPUT-PATH
+func outputAncestor(names map[string]string) string {
+	var local [8]string
+	keys := local[:0]
+	if len(names) > len(local) {
+		keys = make([]string, 0, len(names))
 	}
-	return nil
+	for key := range names {
+		keys = append(keys, key)
+	}
+	slices.Sort(keys)
+	for _, key := range keys {
+		if _, exists := slices.BinarySearchFunc(keys, key, compareOutputDescendant); exists {
+			return names[key]
+		}
+	}
+	return ""
 }
 
-// caseFoldedName maps names that strings.EqualFold treats as equal to one key.
+// compareOutputDescendant compares a key with the keys that lie inside parent.
 //
-// Takes name (string) which supplies the destination path.
+// Those keys start with parent and a slash, so they are next to each other in sorted
+// order. The parent itself sorts before them.
 //
-// Returns string which is equal for two names that differ only in letter case.
+// Takes key (string) which holds a folded destination.
+// Takes parent (string) which holds a possible ancestor.
+//
+// Returns int which is negative before the range, positive after it and zero
+// inside it.
+//
+//rocq:allocates 0 claim=P-FS-CONFINED
+//rocq:ensures key == parent ==> result < 0 claim=P-FS-CONFINED,P-CLI-OUTPUT-PATH
+//rocq:ensures result == 0 ==> len(key) > len(parent) && key[len(parent)] == '/' claim=P-FS-CONFINED,P-CLI-OUTPUT-PATH
+func compareOutputDescendant(key, parent string) int {
+	if key == parent {
+		return -1
+	}
+	if len(key) > len(parent) && strings.HasPrefix(key, parent) {
+		return int(key[len(parent)]) - int('/')
+	}
+	return strings.Compare(key, parent)
+}
+
+// caseFoldedName gives the key that finds duplicate output names.
+//
+// Takes name (string) which holds a valid UTF-8 output path.
+//
+// Returns string which is equal for names that differ only in letter case, as decided by
+// foldOutputRune.
+//
+//rocq:ensures (len(name) == 0) == (len(result) == 0) claim=P-FS-CONFINED,P-CLI-OUTPUT-PATH
 func caseFoldedName(name string) string {
-	return strings.ToLower(strings.ToUpper(name))
+	upper := false
+	for index := range len(name) {
+		character := name[index]
+		if character >= utf8.RuneSelf {
+			return strings.Map(foldOutputRune, name)
+		}
+		upper = upper || ('A' <= character && character <= 'Z')
+	}
+	if upper {
+		return strings.ToLower(name)
+	}
+	return name
+}
+
+// foldOutputRune gives one rune for all runes that differ only in letter case.
+//
+// It takes the smallest rune among the Unicode simple case variants, then converts it to
+// upper case and back to lower case. The conversion also joins letters that simple
+// folding keeps apart, such as i with the dotted capital and dotless small forms.
+//
+// Takes character (rune) which belongs to a validated output path.
+//
+// Returns rune which stands for every case variant of character.
+//
+//rocq:allocates 0 claim=P-FS-CONFINED
+//rocq:ensures 'A' <= character && character <= 'Z' ==> result == character + ('a' - 'A') claim=P-FS-CONFINED,P-CLI-OUTPUT-PATH
+//rocq:ensures 'a' <= character && character <= 'z' ==> result == character claim=P-FS-CONFINED,P-CLI-OUTPUT-PATH
+func foldOutputRune(character rune) rune {
+	for {
+		next := unicode.SimpleFold(character)
+		if next <= character {
+			return unicode.ToLower(unicode.ToUpper(next))
+		}
+		character = next
+	}
 }
 
 // validateOutputTarget rejects links and non-regular destinations before publication.
@@ -202,9 +316,11 @@ func caseFoldedName(name string) string {
 // Takes target (string) which names a validated relative path.
 //
 // Returns error which reports an unsafe or missing parent or an invalid target.
+//
+//rocq:requires root != nil && ctx != nil claim=P-FS-CONFINED
 func validateOutputTarget(ctx context.Context, root *os.Root, target string) error {
-	for index, character := range target {
-		if character != '/' {
+	for index := range len(target) {
+		if target[index] != '/' {
 			continue
 		}
 		if err := context.Cause(ctx); err != nil {
@@ -242,6 +358,8 @@ func validateOutputTarget(ctx context.Context, root *os.Root, target string) err
 //
 //rocq:expects state=confined-rel-path target claim=P-FS-CONFINED
 //rocq:taint sink=cli-path target claim=P-FS-CONFINED
+//rocq:requires root != nil && ctx != nil claim=P-FS-ATOMIC
+//rocq:borrows content claim=P-FS-ATOMIC
 func writeSingleFileAtomic(ctx context.Context, root *os.Root, target string, content []byte) (err error) {
 	//rocq:meter name=atomic_temp_file
 	directory := path.Dir(target)
@@ -292,6 +410,8 @@ func writeSingleFileAtomic(ctx context.Context, root *os.Root, target string, co
 // Returns bool which reports whether a regular file is being replaced.
 // Returns error which reports a failed lookup or wraps ErrInvalidPath for a non-regular
 // file.
+//
+//rocq:requires root != nil claim=P-FS-ATOMIC
 func existingFileMode(root *os.Root, target string) (fs.FileMode, bool, error) {
 	info, err := root.Lstat(target)
 	switch {
@@ -302,6 +422,9 @@ func existingFileMode(root *os.Root, target string) (fs.FileMode, bool, error) {
 	case !info.Mode().IsRegular():
 		return 0, false, fmt.Errorf("%w: expected regular file %q", ErrInvalidPath, target)
 	default:
+		if err := validateOutputLinks(root, target, info); err != nil {
+			return 0, false, err
+		}
 		return info.Mode().Perm(), true, nil
 	}
 }
@@ -314,6 +437,8 @@ func existingFileMode(root *os.Root, target string) (fs.FileMode, bool, error) {
 // Takes directory (string) which names the parent of the published file.
 //
 // Returns error which reports failures to open, sync or close the directory.
+//
+//rocq:requires !directorySyncSupported || root != nil claim=P-FS-ATOMIC
 func syncParentDirectory(root *os.Root, directory string) error {
 	if !directorySyncSupported {
 		return nil
@@ -334,6 +459,8 @@ func syncParentDirectory(root *os.Root, directory string) error {
 // Returns string which names the temporary file relative to root.
 // Returns *os.File which the caller must close before renaming or removing the file.
 // Returns error which reports creation failure or exhausted filename attempts.
+//
+//rocq:requires root != nil claim=P-FS-ATOMIC
 func openTemporaryFile(root *os.Root, directory string, mode fs.FileMode) (string, *os.File, error) {
 	for range temporaryFileAttempts {
 		name := path.Join(directory, temporaryFilePrefix+rand.Text())
@@ -354,6 +481,9 @@ func openTemporaryFile(root *os.Root, directory string, mode fs.FileMode) (strin
 // Takes content ([]byte) which holds the output bytes.
 //
 // Returns error which combines any write, cancellation or sync error with a close error.
+//
+//rocq:requires file != nil && ctx != nil claim=P-FS-ATOMIC
+//rocq:borrows content claim=P-FS-ATOMIC
 func writeSyncClose(ctx context.Context, file *os.File, content []byte) (err error) {
 	defer func() { err = errors.Join(err, file.Close()) }()
 	for len(content) > 0 {

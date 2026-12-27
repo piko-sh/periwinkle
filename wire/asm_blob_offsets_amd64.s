@@ -25,6 +25,7 @@
 // blobOffsetsAVX2 checks offset order and entry lengths in eight lanes.
 //
 //rocq:abi go
+//rocq:premise offsets_no_wrap offsets_base + offsets_len >= offsets_base
 //rocq:preserves BP
 //rocq:writes none
 //rocq:terminates
@@ -64,6 +65,7 @@ invalid:
 // blobOffsetsAVX512 checks offset order and entry lengths in sixteen lanes.
 //
 //rocq:abi go
+//rocq:premise offsets_no_wrap offsets_base + offsets_len >= offsets_base
 //rocq:preserves BP
 //rocq:writes none
 //rocq:terminates
@@ -96,6 +98,7 @@ invalid:
 // blobOffsets16AVX2 checks 16-bit offset order and entry lengths in sixteen lanes.
 //
 //rocq:abi go
+//rocq:premise offsets_no_wrap offsets_base + offsets_len >= offsets_base
 //rocq:preserves BP
 //rocq:writes none
 //rocq:terminates
@@ -135,6 +138,7 @@ invalid:
 // blobOffsets16AVX512 checks 16-bit offset order and entry lengths in thirty-two lanes.
 //
 //rocq:abi go
+//rocq:premise offsets_no_wrap offsets_base + offsets_len >= offsets_base
 //rocq:preserves BP
 //rocq:writes none
 //rocq:terminates

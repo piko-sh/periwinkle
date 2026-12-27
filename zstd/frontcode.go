@@ -68,6 +68,7 @@ type slabOffsetWidth interface {
 // Returns int which equals (count + 1) multiplied by the offset width.
 //
 //rocq:allocates 0 claim=P-ZSTD-FRAMING
+//rocq:no-narrowing claim=P-ZSTD-FRAMING
 //rocq:nopanic claim=P-ZSTD-FRAMING
 //rocq:requires count >= 0 && ((offsets16 && count <= wire.MaxWireBytesV1/offsetWidth16-1) || (!offsets16 && count <= wire.MaxWireBytesV1/offsetWidth32-1)) claim=P-ZSTD-FRAMING
 //rocq:ensures offsets16 ==> result == (count + 1) * offsetWidth16 claim=P-ZSTD-FRAMING
@@ -133,6 +134,8 @@ func writeSlabOffset[Width slabOffsetWidth](out []byte, offset int) []byte {
 // Takes offsets16 (bool) which reports whether the slab uses 16-bit offsets.
 //
 // Returns []byte which holds output with the encoded StringSlab appended.
+//
+//rocq:requires count >= 0 && ((offsets16 && count <= wire.MaxWireBytesV1/offsetWidth16-1) || (!offsets16 && count <= wire.MaxWireBytesV1/offsetWidth32-1)) claim=P-ZSTD-FRAMING
 func appendStringSlabSection(output, input []byte, count int, offsets16 bool) []byte {
 	tableBytes := slabTableBytes(count, offsets16)
 	if count >= minFrontCodeCount {
@@ -160,6 +163,8 @@ func appendStringSlabSection(output, input []byte, count int, offsets16 bool) []
 // Takes offsets16 (bool) which reports whether the slab uses 16-bit offsets.
 //
 // Returns []byte which holds output with the encoded slab appended.
+//
+//rocq:requires count >= 0 && ((offsets16 && count <= wire.MaxWireBytesV1/offsetWidth16-1) || (!offsets16 && count <= wire.MaxWireBytesV1/offsetWidth32-1)) claim=P-ZSTD-FRAMING
 func appendOffsetsDeltaSection(output, input []byte, count int, offsets16 bool) []byte {
 	tableBytes := slabTableBytes(count, offsets16)
 	start := len(output)
@@ -379,6 +384,7 @@ func appendSuffixLength(output []byte, length int) []byte {
 // Returns int which is in the range 0 to 255.
 //
 //rocq:allocates 0 claim=P-ZSTD-FRAMING
+//rocq:no-narrowing claim=P-ZSTD-FRAMING
 //rocq:nopanic claim=P-ZSTD-FRAMING
 //rocq:terminates claim=P-ZSTD-FRAMING
 //rocq:ensures result >= 0 && result <= maxInlineLength claim=P-ZSTD-FRAMING
@@ -756,6 +762,7 @@ func reconstructStringSlabNibbleTyped[Width slabOffsetWidth](destinationOffsets,
 // Returns bool which is true when both copies stay within bounds.
 //
 //rocq:allocates 0 claim=P-ZSTD-FRAMING
+//rocq:no-narrowing claim=P-ZSTD-FRAMING
 //rocq:nopanic claim=P-ZSTD-FRAMING
 //rocq:requires dataPos >= 0 && expectedData >= 0 && dataPos <= expectedData && prefix >= 0 && suffixPos >= 0 && suffixTotal >= 0 && suffixPos <= suffixTotal && suffixLength >= 0 claim=P-ZSTD-FRAMING
 //rocq:ensures result == (prefix <= expectedData - dataPos && suffixLength <= expectedData - dataPos - prefix && suffixLength <= suffixTotal - suffixPos) claim=P-ZSTD-FRAMING

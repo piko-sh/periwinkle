@@ -381,18 +381,22 @@ func (c *directoryCheck) recordTable(spec *SectionSpec) error {
 	if c.kind != SectionKindRecordTable || c.recordStride == 0 || c.recordStride&recordStrideAlignmentMask != 0 {
 		return c.fail("invalid record table kind or stride", ErrInvalidDirectory)
 	}
+	if c.recordStride > c.limits.MaxRecordStride {
+		return c.fail("record stride exceeds MaxRecordStride", ErrLimitExceeded)
+	}
 	switch {
 	case c.limits.Mode == VerifyStrictCanonical:
 		if c.recordStride != spec.Stride {
 			return c.fail("non-canonical record stride", ErrNonCanonical)
 		}
 	case c.recordStride <= spec.Stride:
-		if !slices.Contains(spec.Strides, c.recordStride) {
+		if len(spec.Strides) == 0 {
+			if c.recordStride != spec.Stride {
+				return c.fail("mid-epoch split record stride", ErrInvalidDirectory)
+			}
+		} else if !slices.Contains(spec.Strides, c.recordStride) {
 			return c.fail("mid-epoch split record stride", ErrInvalidDirectory)
 		}
-	}
-	if c.recordStride > c.limits.MaxRecordStride {
-		return c.fail("record stride exceeds MaxRecordStride", ErrLimitExceeded)
 	}
 	return c.table("record table byte length mismatch")
 }

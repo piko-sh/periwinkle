@@ -240,6 +240,13 @@ type lexer struct {
 // Takes options (ParseOptions) which configures the parser limits.
 //
 // Returns *lexer which starts at line one and column one.
+//
+//rocq:ensures result.line == 1 && result.column == 1 && result.offset == 0 && result.tokenCount == 0 claim=P-PARSER-LIMITS
+//rocq:ensures result.maximumTokens == options.MaxTokens && result.maximumDiagnostics == options.MaxDiagnostics && result.maximumIdentifierBytes == options.MaxIdentifierBytes claim=P-PARSER-LIMITS
+//rocq:inline claim=P-PERF-INLINE
+//rocq:generator ParseOptions generateLexerOptions
+//rocq:ensures result != nil && result.file == filename claim=P-PARSER-LIMITS
+//rocq:ensures !result.halted && !result.limitExceeded claim=P-PARSER-LIMITS
 func newLexer(filename string, source []byte, options ParseOptions) *lexer {
 	return &lexer{
 		source:                 source,
@@ -261,6 +268,12 @@ func newLexer(filename string, source []byte, options ParseOptions) *lexer {
 // report stops scanning when another diagnostic would exceed the budget.
 //
 // Takes diagnostic (schema.Diagnostic) which supplies the diagnostic to report.
+//
+//rocq:requires self != nil claim=P-PARSER-LIMITS
+//rocq:ensures len(self.diagnostics) == old(len(self.diagnostics)) + 1 claim=P-PARSER-LIMITS
+//rocq:ensures len(self.diagnostics) > self.maximumDiagnostics ==> self.halted claim=P-PARSER-LIMITS
+//rocq:inline claim=P-PERF-INLINE
+//rocq:generator *lexer generateLexerInput
 func (l *lexer) report(diagnostic schema.Diagnostic) {
 	l.diagnostics = append(l.diagnostics, diagnostic)
 	if len(l.diagnostics) > l.maximumDiagnostics {
@@ -271,6 +284,12 @@ func (l *lexer) report(diagnostic schema.Diagnostic) {
 // nextToken scans and returns the next lexical token with any preceding comments.
 //
 // Returns token which contains the scanned token and its position.
+//
+//rocq:requires self != nil && ctx != nil claim=P-PARSER-LIMITS
+//rocq:ensures result.kind == tokenEOF ==> result.literal == "" claim=P-PARSER-LIMITS
+//rocq:ensures self.tokenCount >= old(self.tokenCount) && self.offset >= old(self.offset) claim=P-PARSER-LIMITS
+//rocq:generator *lexer generateLexerInput
+//rocq:ensures result.kind != tokenEOF ==> self.tokenCount > old(self.tokenCount) claim=P-PARSER-LIMITS
 func (l *lexer) nextToken(ctx context.Context) token {
 	var leading []commentTrivia
 
@@ -309,6 +328,12 @@ func (l *lexer) nextToken(ctx context.Context) token {
 // currentPosition returns the lexer's current 1-based source Position.
 //
 // Returns schema.Position which locates the next unread byte.
+//
+//rocq:requires self != nil claim=P-PARSER-LIMITS
+//rocq:ensures result.File == self.file && result.Offset == self.offset && result.Line == self.line && result.Column == self.column claim=P-PARSER-LIMITS
+//rocq:inline claim=P-PERF-INLINE
+//rocq:allocates 0 claim=P-PERF-ZEROALLOC
+//rocq:generator *lexer generateLexerInput
 func (l *lexer) currentPosition() schema.Position {
 	return schema.Position{
 		File:   l.file,
@@ -369,6 +394,12 @@ func (l *lexer) skipWhitespace() {
 // scanLineComment reads a // comment through the end of the current line.
 //
 // Returns commentTrivia which preserves the comment and its preceding spacing.
+//
+//rocq:requires self != nil claim=P-PARSER-LIMITS
+//rocq:ensures len(result.text) <= self.offset - old(self.offset) claim=P-PARSER-LIMITS
+//rocq:ensures self.offset == len(self.source) || self.source[self.offset] == '\n' claim=P-PARSER-LIMITS
+//rocq:generator *lexer generateLexerInput
+//rocq:ensures self.previousEndLine == self.line && self.line == old(self.line) claim=P-PARSER-LIMITS
 func (l *lexer) scanLineComment() commentTrivia {
 	position := l.currentPosition()
 	start := l.offset
@@ -380,7 +411,7 @@ func (l *lexer) scanLineComment() commentTrivia {
 		l.column++
 	}
 
-	text := strings.TrimRight(string(l.source[start:l.offset]), " \t\r")
+	text := string(bytes.TrimRight(l.source[start:l.offset], " \t\r"))
 	l.previousEndLine = position.Line
 	return commentTrivia{
 		text:            text,
@@ -393,7 +424,10 @@ func (l *lexer) scanLineComment() commentTrivia {
 //
 // Returns token which contains the scanned token and its position.
 //
-//rocq:requires self.offset < len(self.source)
+//rocq:requires self != nil && self.offset < len(self.source) claim=P-PARSER-LIMITS
+//rocq:generator *lexer generateLexerInput
+//rocq:ensures self.offset > old(self.offset) claim=P-PARSER-LIMITS
+//rocq:ensures result.kind == tokenEOF ==> self.halted && self.limitExceeded claim=P-PARSER-LIMITS
 func (l *lexer) scanOneToken() token {
 	position := l.currentPosition()
 	character := l.source[l.offset]
@@ -434,7 +468,11 @@ func (l *lexer) scanOneToken() token {
 //
 // Returns token which contains the scanned token and its position.
 //
-//rocq:requires self.offset < len(self.source)
+//rocq:requires self != nil && self.offset < len(self.source) claim=P-PARSER-LIMITS
+//rocq:generator *lexer generateLexerInput
+//rocq:ensures self.offset > old(self.offset) claim=P-PARSER-LIMITS
+//rocq:ensures result.kind == tokenAttribute || result.kind == tokenEOF || result.kind == tokenIllegal claim=P-PARSER-LIMITS
+//rocq:ensures result.kind == tokenEOF ==> self.halted && self.limitExceeded claim=P-PARSER-LIMITS
 func (l *lexer) scanAttribute(position schema.Position) token {
 	start := l.offset
 	l.offset++
@@ -463,6 +501,12 @@ func (l *lexer) scanAttribute(position schema.Position) token {
 // Takes position (schema.Position) which locates the input in the source.
 //
 // Returns token which contains the scanned token and its position.
+//
+//rocq:requires self != nil claim=P-PARSER-LIMITS
+//rocq:ensures result.kind == tokenEOF || result.kind == tokenIdentifier claim=P-PARSER-LIMITS
+//rocq:ensures result.kind == tokenEOF ==> self.halted && self.limitExceeded && result.literal == "" claim=P-PARSER-LIMITS
+//rocq:ensures result.kind == tokenIdentifier ==> len(result.literal) == self.offset - old(self.offset) && len(result.literal) <= self.maximumIdentifierBytes claim=P-PARSER-LIMITS
+//rocq:generator *lexer generateLexerInput
 func (l *lexer) scanIdentifier(position schema.Position) token {
 	start := l.offset
 	for l.offset < len(l.source) && isIdentifierPart(l.source[l.offset]) {
@@ -487,11 +531,11 @@ func (l *lexer) scanIdentifier(position schema.Position) token {
 //
 //rocq:requires self.offset < len(self.source)
 func (l *lexer) scanNumber(position schema.Position) token {
-	start := l.offset
 	if l.hasHexadecimalPrefix() {
-		return l.scanHexadecimalInteger(position, start)
+		return l.scanHexadecimalInteger(position)
 	}
 
+	start := l.offset
 	l.scanDigits()
 	kind, ok := l.scanFloatTail(position)
 	if !ok {
@@ -515,12 +559,19 @@ func (l *lexer) scanNumber(position schema.Position) token {
 // hasHexadecimalPrefix reports whether the lexer sits at a 0x or 0X prefix.
 //
 // Returns bool which reports whether a hexadecimal prefix follows.
+//
+//rocq:requires self != nil claim=P-PARSER-LIMITS
+//rocq:ensures result == (len(self.source) - self.offset >= 2 && self.source[self.offset] == '0' && (self.source[self.offset + 1] == 'x' || self.source[self.offset + 1] == 'X')) claim=P-PARSER-LIMITS
+//rocq:inline claim=P-PERF-INLINE
+//rocq:allocates 0 claim=P-PERF-ZEROALLOC
+//rocq:generator *lexer generateLexerInput
+//rocq:codegen boundschecks == 0 claim=P-PARSER-LIMITS
 func (l *lexer) hasHexadecimalPrefix() bool {
-	if l.offset+1 >= len(l.source) || l.source[l.offset] != '0' {
+	if l.offset < 0 || l.offset >= len(l.source) {
 		return false
 	}
-	next := l.source[l.offset+1]
-	return next == 'x' || next == 'X'
+	rest := l.source[l.offset:]
+	return len(rest) >= 2 && rest[0] == '0' && (rest[1] == 'x' || rest[1] == 'X')
 }
 
 // scanDigits advances past consecutive ASCII decimal digits.
@@ -541,6 +592,12 @@ func (l *lexer) scanDigits() {
 //
 // Returns tokenKind which distinguishes integer and floating-point syntax.
 // Returns bool which reports whether the number is well formed.
+//
+//rocq:requires self != nil claim=P-PARSER-LIMITS
+//rocq:ensures result.1 ==> result.0 == tokenInteger || result.0 == tokenFloat claim=P-PARSER-LIMITS
+//rocq:ensures result.0 == tokenInteger ==> self.offset == old(self.offset) claim=P-PARSER-LIMITS
+//rocq:generator *lexer generateLexerInput
+//rocq:ensures !result.1 ==> result.0 == tokenIllegal claim=P-PARSER-LIMITS
 func (l *lexer) scanFloatTail(position schema.Position) (tokenKind, bool) {
 	kind := tokenInteger
 	if l.offset < len(l.source) && l.source[l.offset] == '.' {
@@ -561,12 +618,16 @@ func (l *lexer) scanFloatTail(position schema.Position) (tokenKind, bool) {
 // scanHexadecimalInteger reads a 0x-prefixed hexadecimal integer literal.
 //
 // Takes position (schema.Position) which locates the input in the source.
-// Takes start (int) which indexes the first byte of the number.
 //
 // Returns token which contains the scanned token and its position.
 //
-//rocq:requires self.offset + 2 <= len(self.source)
-func (l *lexer) scanHexadecimalInteger(position schema.Position, start int) token {
+//rocq:requires self != nil && self.offset + 2 <= len(self.source) claim=P-PARSER-LIMITS
+//rocq:generator *lexer generateLexerInput
+//rocq:ensures self.offset >= old(self.offset) + 2 claim=P-PARSER-LIMITS
+//rocq:ensures result.kind == tokenInteger || result.kind == tokenIllegal claim=P-PARSER-LIMITS
+//rocq:ensures len(result.literal) == self.offset - old(self.offset) claim=P-PARSER-LIMITS
+func (l *lexer) scanHexadecimalInteger(position schema.Position) token {
+	start := l.offset
 	l.offset += 2
 	l.column += 2
 	digitsStart := l.offset
@@ -638,17 +699,23 @@ func (l *lexer) scanExponent(position schema.Position) bool {
 // Takes start (int) which indexes the first byte of the number.
 //
 // Returns token which contains the scanned token and its position.
+//
+//rocq:requires self != nil && 0 <= start && start <= self.offset claim=P-PARSER-LIMITS
+//rocq:ensures result.kind == tokenIllegal && len(result.literal) == self.offset - start claim=P-PARSER-LIMITS
+//rocq:generator *lexer generateLexerInput
+//rocq:ensures self.offset >= old(self.offset) claim=P-PARSER-LIMITS
 func (l *lexer) failNumberSuffix(position schema.Position, start int) token {
 	for l.offset < len(l.source) && isIdentifierPart(l.source[l.offset]) {
 		l.offset++
 		l.column++
 	}
+	literal := string(l.source[start:l.offset])
 	l.report(newDiagnostic(
 		schema.CodeSyntax,
 		position,
-		fmt.Sprintf("invalid numeric literal %s", schema.QuotedPreview(string(l.source[start:l.offset]))),
+		fmt.Sprintf("invalid numeric literal %s", schema.QuotedPreview(literal)),
 	))
-	return token{leading: nil, literal: string(l.source[start:l.offset]), position: position, kind: tokenIllegal, blankLineBefore: false}
+	return token{leading: nil, literal: literal, position: position, kind: tokenIllegal, blankLineBefore: false}
 }
 
 // scanString reads a double-quoted string literal with basic escape sequences.
@@ -657,7 +724,10 @@ func (l *lexer) failNumberSuffix(position schema.Position, start int) token {
 //
 // Returns token which contains the scanned token and its position.
 //
-//rocq:requires self.offset < len(self.source)
+//rocq:requires self != nil && self.offset < len(self.source) claim=P-PARSER-LIMITS
+//rocq:generator *lexer generateLexerInput
+//rocq:ensures self.offset > old(self.offset) claim=P-PARSER-LIMITS
+//rocq:ensures result.kind == tokenString || result.kind == tokenIllegal claim=P-PARSER-LIMITS
 func (l *lexer) scanString(position schema.Position) token {
 	l.offset++
 	l.column++
@@ -841,28 +911,32 @@ func isHexadecimalDigit(character byte) bool {
 // Returns bool which is true when the source has neither.
 //
 //rocq:nopanic claim=P-PARSER-LIMITS
+//rocq:ensures result.1 ==> result.0.Code == "" && result.0.Message == "" claim=P-PARSER-LIMITS
+//rocq:ensures !result.1 ==> result.0.Code == schema.CodeSyntax && result.0.Severity == schema.SeverityError && len(result.0.Message) != 0 claim=P-PARSER-LIMITS
+//rocq:ensures len(source) == 0 ==> result.1 claim=P-PARSER-LIMITS
+//rocq:codegen boundschecks == 0 claim=P-PARSER-LIMITS
+//rocq:allocates 0 claim=P-PERF-ZEROALLOC
 func checkLineEndings(filename string, source []byte) (schema.Diagnostic, bool) {
-	if len(source) >= len(byteOrderMark) && string(source[:len(byteOrderMark)]) == byteOrderMark {
+	if bytes.HasPrefix(source, []byte(byteOrderMark)) {
 		return newDiagnostic(
 			schema.CodeSyntax,
 			schema.Position{File: filename, Line: 1, Column: 1, Offset: 0},
 			"schema source starts with a UTF-8 byte order mark; save the file without one",
 		), false
 	}
-	offset := 0
-	for {
-		index := bytes.IndexByte(source[offset:], '\r')
-		if index < 0 {
+	for rest := source; ; {
+		_, after, found := bytes.Cut(rest, []byte{'\r'})
+		if !found {
 			return schema.Diagnostic{}, true
 		}
-		offset += index + 1
-		if offset == len(source) || source[offset] != '\n' {
+		if len(after) == 0 || after[0] != '\n' {
 			return newDiagnostic(
 				schema.CodeSyntax,
-				sourcePosition(filename, source, offset-1),
+				sourcePosition(filename, source, len(source)-len(after)-1),
 				"carriage return must be followed by a line feed; use LF or CRLF line endings",
 			), false
 		}
+		rest = after
 	}
 }
 
@@ -876,13 +950,28 @@ func checkLineEndings(filename string, source []byte) (schema.Diagnostic, bool) 
 //
 //rocq:requires 0 <= offset && offset <= len(source) claim=P-PARSER-LIMITS
 //rocq:nopanic claim=P-PARSER-LIMITS
+//rocq:ensures result.File == filename && result.Offset == offset claim=P-PARSER-LIMITS
+//rocq:ensures result.Line >= 1 && result.Column >= 1 claim=P-PARSER-LIMITS
+//rocq:ensures offset == 0 ==> result.Line == 1 && result.Column == 1 claim=P-PARSER-LIMITS
+//rocq:inline claim=P-PERF-INLINE
+//rocq:allocates 0 claim=P-PERF-ZEROALLOC
 func sourcePosition(filename string, source []byte, offset int) schema.Position {
-	prefix := source[:offset]
-	lineStart := bytes.LastIndexByte(prefix, '\n') + 1
-	return schema.Position{
-		File:   filename,
-		Line:   bytes.Count(prefix, []byte{'\n'}) + 1,
-		Column: utf8.RuneCount(prefix[lineStart:]) + 1,
-		Offset: offset,
+	position := schema.Position{File: filename, Line: 1, Column: 1, Offset: offset}
+	runeStart := 0
+	for index, character := range source {
+		if utf8.RuneStart(character) {
+			runeStart = index
+		}
+		if index >= offset {
+			position.Column += max(0, index-runeStart-1)
+			break
+		}
+		if character == '\n' {
+			position.Line++
+			position.Column = 1
+		} else if index == runeStart {
+			position.Column++
+		}
 	}
+	return position
 }

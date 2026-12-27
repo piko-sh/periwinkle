@@ -22,6 +22,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"path"
 	"slices"
 	"strings"
@@ -35,16 +36,6 @@ const (
 	// entryModuleKey identifies the root schema when its filename is not a clean relative
 	// path.
 	entryModuleKey = "<entry>"
-
-	// asciiControlLimit is the first printable ASCII byte (space).
-	asciiControlLimit = 0x20
-
-	// asciiDelete is the ASCII DEL control byte.
-	asciiDelete = 0x7f
-
-	// forbiddenImportPathCharacters lists characters that an import path may not contain
-	// because file systems or shells treat them specially.
-	forbiddenImportPathCharacters = "\\:<>\"|?*"
 
 	// currentDirectoryPrefix is the redundant leading segment stripped from entry filenames.
 	currentDirectoryPrefix = "./"
@@ -117,6 +108,9 @@ type parsedModule struct {
 
 	// unaliased lists canonical target module keys imported without an alias.
 	unaliased []string
+
+	// height is the longest path of import edges below this module, including aliases.
+	height int
 }
 
 // importResolver loads, validates and flattens compile-time schema imports.
@@ -174,8 +168,77 @@ type importResolver struct {
 	// totalFields counts cumulative fields, values and variants across all modules.
 	totalFields int
 
+	// totalTokens counts cumulative scanned tokens across entry and imported schemas.
+	totalTokens int
+
 	// limitExceeded records whether any import resource budget was exceeded.
 	limitExceeded bool
+}
+
+// fitsDepth checks whether one edge and the target's known descendants fit.
+//
+// A nil target has not been loaded yet. Its own edges are checked as it loads.
+//
+// Takes depth (int) which counts edges to the parent module.
+// Takes limit (int) which bounds the full path.
+//
+// Returns bool which is true if the path fits.
+//
+//rocq:requires depth >= 0 claim=P-SCHEMA-IMPORTS
+//rocq:ensures result ==> depth < limit claim=P-SCHEMA-IMPORTS
+//rocq:ensures depth < limit ==> result == (self == nil || self.height < limit - depth) claim=P-SCHEMA-IMPORTS
+//rocq:allocates 0 claim=P-SCHEMA-IMPORTS
+func (m *parsedModule) fitsDepth(depth, limit int) bool {
+	return depth < limit && (m == nil || m.height < limit-depth)
+}
+
+// enqueueUnseen records a module's newly discovered children at their
+// shortest distance from the source.
+//
+// Takes queue ([]string) which holds previous discoveries.
+// Takes seen (map[string]int) which maps visited modules to shortest distances.
+// Takes source (string) which names the starting module.
+// Takes distance (int) which counts edges from the source to each child.
+//
+// Returns []string which appends newly reached children in declaration order.
+//
+//rocq:requires seen != nil claim=P-SCHEMA-IMPORTS
+//rocq:ensures len(result) >= len(queue) claim=P-SCHEMA-IMPORTS
+//rocq:ensures self == nil ==> len(result) == len(queue) claim=P-SCHEMA-IMPORTS
+func (m *parsedModule) enqueueUnseen(queue []string, seen map[string]int, source string, distance int) []string {
+	if m == nil {
+		return queue
+	}
+	for _, child := range m.unaliased {
+		if _, exists := seen[child]; exists || child == source {
+			continue
+		}
+		seen[child] = distance
+		queue = append(queue, child)
+	}
+	return queue
+}
+
+// bindAlias installs the first binding for alias. Imports without an alias
+// do not need an alias map.
+//
+// Takes alias (string) which names a local qualifier.
+// Takes target (string) which names the imported module.
+//
+// Returns string which holds the prior target on a duplicate.
+// Returns bool which is true for a new binding.
+//
+//rocq:requires self != nil && alias != "" && target != "" claim=P-SCHEMA-IMPORTS
+//rocq:ensures result.1 ==> result.0 == "" claim=P-SCHEMA-IMPORTS
+func (m *parsedModule) bindAlias(alias, target string) (string, bool) {
+	if prior, bound := m.aliases[alias]; bound {
+		return prior, false
+	}
+	if m.aliases == nil {
+		m.aliases = make(map[string]string)
+	}
+	m.aliases[alias] = target
+	return "", true
 }
 
 // report appends one diagnostic unless the diagnostic cap has been passed.
@@ -186,6 +249,10 @@ type importResolver struct {
 // Takes code (string) which identifies the diagnostic code.
 // Takes position (schema.Position) which locates the offending source item.
 // Takes message (string) which explains the failure.
+//
+//rocq:requires self != nil claim=P-SCHEMA-IMPORTS
+//rocq:ensures old(len(self.diagnostics)) <= self.options.MaxDiagnostics ==> len(self.diagnostics) == old(len(self.diagnostics)) + 1 claim=P-SCHEMA-IMPORTS
+//rocq:ensures old(len(self.diagnostics)) > self.options.MaxDiagnostics ==> len(self.diagnostics) == old(len(self.diagnostics)) claim=P-SCHEMA-IMPORTS
 func (r *importResolver) report(code string, position schema.Position, message string) {
 	if len(r.diagnostics) > r.options.MaxDiagnostics {
 		return
@@ -197,6 +264,10 @@ func (r *importResolver) report(code string, position schema.Position, message s
 //
 // Takes position (schema.Position) which locates the offending import.
 // Takes message (string) which explains the exceeded limit.
+//
+//rocq:requires self != nil claim=P-SCHEMA-IMPORTS
+//rocq:ensures self.limitExceeded claim=P-SCHEMA-IMPORTS
+//rocq:ensures old(self.limitExceeded) ==> len(self.diagnostics) == old(len(self.diagnostics)) claim=P-SCHEMA-IMPORTS
 func (r *importResolver) reportLimit(position schema.Position, message string) {
 	if r.limitExceeded {
 		return
@@ -211,15 +282,18 @@ func (r *importResolver) reportLimit(position schema.Position, message string) {
 // Takes depth (int) which counts the current import nesting depth.
 //
 // Returns error which reports context cancellation.
+//
+//rocq:requires module != nil && module.schema != nil && ctx != nil && depth >= 0 claim=P-SCHEMA-IMPORTS
 func (r *importResolver) loadEdges(ctx context.Context, module *parsedModule, depth int) error {
-	for index := range module.schema.Imports {
+	imports := module.schema.Imports
+	for index := range imports {
 		if err := context.Cause(ctx); err != nil {
 			return err
 		}
 		if r.limitExceeded {
 			return nil
 		}
-		if err := r.loadOneImport(ctx, module, &module.schema.Imports[index], depth); err != nil {
+		if err := r.loadOneImport(ctx, module, &imports[index], depth); err != nil {
 			return err
 		}
 	}
@@ -234,6 +308,9 @@ func (r *importResolver) loadEdges(ctx context.Context, module *parsedModule, de
 // Takes depth (int) which counts the enclosing import nesting depth.
 //
 // Returns error which reports context cancellation.
+//
+//rocq:ensures module.height >= old(module.height) claim=P-SCHEMA-IMPORTS
+//rocq:requires ctx != nil && module != nil && importDeclaration != nil && depth >= 0 claim=P-SCHEMA-IMPORTS
 func (r *importResolver) loadOneImport(
 	ctx context.Context,
 	module *parsedModule,
@@ -250,7 +327,7 @@ func (r *importResolver) loadOneImport(
 		return nil
 	}
 	if alias := importDeclaration.Alias; alias != "" {
-		if existing, duplicate := module.aliases[alias]; duplicate {
+		if existing, bound := module.bindAlias(alias, cleanPath); !bound {
 			r.report(
 				schema.CodeImportNameCollision,
 				importDeclaration.Position,
@@ -258,7 +335,6 @@ func (r *importResolver) loadOneImport(
 			)
 			return nil
 		}
-		module.aliases[alias] = cleanPath
 		if existing, exists := r.preferredAlias[cleanPath]; !exists || alias < existing {
 			r.preferredAlias[cleanPath] = alias
 		}
@@ -274,14 +350,24 @@ func (r *importResolver) loadOneImport(
 		)
 		return nil
 	}
-	if _, alreadyLoaded := r.modules[cleanPath]; alreadyLoaded || r.failed[cleanPath] {
+	if r.failed[cleanPath] {
 		return nil
 	}
-	if depth+1 > r.options.MaxImportDepth {
+	child := r.modules[cleanPath]
+	if !child.fitsDepth(depth, r.options.MaxImportDepth) {
 		r.reportLimit(importDeclaration.Position, fmt.Sprintf("schema import depth exceeds limit %d", r.options.MaxImportDepth))
 		return nil
 	}
-	return r.fetchAndParse(ctx, cleanPath, importDeclaration.Position, depth+1)
+	if child == nil {
+		if err := r.fetchAndParse(ctx, cleanPath, importDeclaration.Position, depth+1); err != nil {
+			return err
+		}
+		child = r.modules[cleanPath]
+	}
+	if child != nil {
+		module.height = max(module.height, child.height+1)
+	}
+	return nil
 }
 
 // fetchAndParse reads one imported schema via ImportLoader and parses its edges.
@@ -291,6 +377,9 @@ func (r *importResolver) loadOneImport(
 // Takes depth (int) which records the nesting depth of the imported file.
 //
 // Returns error which reports context cancellation.
+//
+//rocq:ensures self.importedFiles >= old(self.importedFiles) && self.totalBytes >= old(self.totalBytes) claim=P-SCHEMA-IMPORTS
+//rocq:requires ctx != nil && depth > 0 claim=P-SCHEMA-IMPORTS
 func (r *importResolver) fetchAndParse(
 	ctx context.Context,
 	cleanPath string,
@@ -310,17 +399,17 @@ func (r *importResolver) fetchAndParse(
 		return nil
 	}
 	remaining := min(r.options.MaxSchemaBytes, r.options.MaxTotalSchemaBytes-r.totalBytes)
-	if remaining < 0 {
+	if remaining <= 0 {
 		r.reportLimit(position, fmt.Sprintf("total imported schema bytes exceed limit %d", r.options.MaxTotalSchemaBytes))
 		return nil
 	}
 	r.importedFiles++
 
 	source, err := r.loadSource(ctx, cleanPath, remaining)
+	if cause := context.Cause(ctx); cause != nil {
+		return cause
+	}
 	if err != nil {
-		if cause := context.Cause(ctx); cause != nil {
-			return cause
-		}
 		r.failed[cleanPath] = true
 		if errors.Is(err, ErrLimitExceeded) {
 			r.reportLimit(position, fmt.Sprintf("imported schema %s exceeds a size limit: %v", schema.QuotedPreview(cleanPath), err))
@@ -350,6 +439,9 @@ func (r *importResolver) fetchAndParse(
 // Takes depth (int) which records the nesting depth of the imported file.
 //
 // Returns error which reports context cancellation.
+//
+//rocq:ensures len(self.activeStack) == old(len(self.activeStack)) claim=P-SCHEMA-IMPORTS
+//rocq:requires ctx != nil && depth > 0 claim=P-SCHEMA-IMPORTS
 func (r *importResolver) parseImported(
 	ctx context.Context,
 	cleanPath string,
@@ -370,6 +462,12 @@ func (r *importResolver) parseImported(
 		r.failed[cleanPath] = true
 		return nil
 	}
+	if file.tokenCount > r.options.MaxTokens-r.totalTokens {
+		r.failed[cleanPath] = true
+		r.reportLimit(position, fmt.Sprintf("total token count across imports exceeds limit %d", r.options.MaxTokens))
+		return nil
+	}
+	r.totalTokens += file.tokenCount
 	if file.schema.Emit != nil {
 		r.report(
 			schema.CodeImportedEmitBlock,
@@ -397,11 +495,21 @@ func (r *importResolver) parseImported(
 //
 // Returns []byte which holds the schema source.
 // Returns error which reports loader failures.
+//
+//rocq:requires self != nil && ctx != nil && self.options.ImportLoader != nil && maxBytes > 0 claim=P-SCHEMA-IMPORTS
+//rocq:ensures result.1 != nil ==> len(result.0) == 0 claim=P-SCHEMA-IMPORTS
 func (r *importResolver) loadSource(ctx context.Context, cleanPath string, maxBytes int) ([]byte, error) {
+	var data []byte
+	var err error
 	if budgeted, ok := r.options.ImportLoader.(budgetedSchemaLoader); ok {
-		return budgeted.LoadSchemaWithLimit(ctx, cleanPath, maxBytes)
+		data, err = budgeted.LoadSchemaWithLimit(ctx, cleanPath, maxBytes)
+	} else {
+		data, err = r.options.ImportLoader.LoadSchema(ctx, cleanPath)
 	}
-	return r.options.ImportLoader.LoadSchema(ctx, cleanPath)
+	if err != nil {
+		return nil, err
+	}
+	return data, nil
 }
 
 // addModuleTotals adds the declaration and field counts of parsed to the running totals.
@@ -410,6 +518,10 @@ func (r *importResolver) loadSource(ctx context.Context, cleanPath string, maxBy
 // Takes position (schema.Position) which locates the requesting import directive.
 //
 // Returns bool which is false when a total exceeds its limit.
+//
+//rocq:requires self != nil && parsed != nil claim=P-SCHEMA-IMPORTS
+//rocq:ensures result ==> self.totalDeclarations <= self.options.MaxDeclarations && self.totalFields <= self.options.MaxFields claim=P-SCHEMA-IMPORTS
+//rocq:ensures !result ==> self.limitExceeded claim=P-SCHEMA-IMPORTS
 func (r *importResolver) addModuleTotals(parsed *schema.Schema, position schema.Position) bool {
 	r.totalDeclarations += countSchemaDeclarations(parsed)
 	if r.totalDeclarations > r.options.MaxDeclarations {
@@ -429,6 +541,9 @@ func (r *importResolver) addModuleTotals(parsed *schema.Schema, position schema.
 // Takes err (error) which is the error returned by parseInternal.
 // Takes cleanPath (string) which names the imported file.
 // Takes position (schema.Position) which locates the import directive.
+//
+//rocq:requires self != nil && err != nil claim=P-SCHEMA-IMPORTS
+//rocq:ensures len(self.diagnostics) >= old(len(self.diagnostics)) claim=P-SCHEMA-IMPORTS
 func (r *importResolver) absorbParseError(err error, cleanPath string, position schema.Position) {
 	parsedErr, ok := errors.AsType[*ParseError](err)
 	if !ok || len(parsedErr.Diagnostics) == 0 {
@@ -451,19 +566,20 @@ func (r *importResolver) absorbParseError(err error, cleanPath string, position 
 // declare it.
 //
 // Takes entry (*parsedModule) which is the root schema module.
+//
+//rocq:ensures len(self.sortedKeys) <= len(self.modules) claim=P-SCHEMA-IMPORTS
+//rocq:requires self != nil && entry != nil claim=P-SCHEMA-IMPORTS
 func (r *importResolver) indexModules(entry *parsedModule) {
 	r.sortedKeys = make([]string, 0, len(r.modules))
-	for key := range r.modules {
+	for key, module := range r.modules {
 		if key != entry.key {
 			r.sortedKeys = append(r.sortedKeys, key)
 		}
-	}
-	slices.Sort(r.sortedKeys)
-	for _, key := range slices.Concat([]string{entry.key}, r.sortedKeys) {
-		for name := range r.modules[key].declared {
+		for name := range module.declared {
 			r.declaredBy[name] = append(r.declaredBy[name], key)
 		}
 	}
+	slices.Sort(r.sortedKeys)
 	for name := range r.declaredBy {
 		slices.Sort(r.declaredBy[name])
 	}
@@ -472,6 +588,8 @@ func (r *importResolver) indexModules(entry *parsedModule) {
 // markUnaliasedReachable marks all modules reachable via unaliased edges from entry.
 //
 // Takes entry (*parsedModule) which starts the traversal.
+//
+//rocq:requires self != nil && entry != nil && self.unaliasedReachable != nil && self.distances != nil claim=P-SCHEMA-IMPORTS
 func (r *importResolver) markUnaliasedReachable(entry *parsedModule) {
 	for key := range r.unaliasedDistances(entry) {
 		r.unaliasedReachable[key] = true
@@ -484,27 +602,25 @@ func (r *importResolver) markUnaliasedReachable(entry *parsedModule) {
 // Takes module (*parsedModule) which starts the traversal.
 //
 // Returns map[string]int which maps module keys to their distance.
+//
+//rocq:ensures result != nil claim=P-SCHEMA-IMPORTS
+//rocq:requires self != nil && module != nil claim=P-SCHEMA-IMPORTS
 func (r *importResolver) unaliasedDistances(module *parsedModule) map[string]int {
 	if cached, ok := r.distances[module.key]; ok {
 		return cached
 	}
 	result := make(map[string]int, len(module.unaliased))
-	frontier := slices.Clone(module.unaliased)
-	for distance := 1; len(frontier) > 0; distance++ {
-		var next []string
-		for _, key := range frontier {
-			if key == module.key {
-				continue
-			}
-			if _, seen := result[key]; seen {
-				continue
-			}
-			result[key] = distance
-			if target := r.modules[key]; target != nil {
-				next = append(next, target.unaliased...)
-			}
+	for _, key := range module.unaliased {
+		if key != module.key {
+			result[key] = 1
 		}
-		frontier = next
+	}
+	queue := slices.Clip(module.unaliased)
+	for index := 0; index < len(queue); index++ {
+		key := queue[index]
+		if key != module.key {
+			queue = r.modules[key].enqueueUnseen(queue, result, module.key, result[key]+1)
+		}
 	}
 	r.distances[module.key] = result
 	return result
@@ -519,6 +635,8 @@ func (r *importResolver) unaliasedDistances(module *parsedModule) map[string]int
 // byte order of their keys, so the result does not depend on import statement order.
 //
 // Takes entry (*parsedModule) which owns the target schema.
+//
+//rocq:requires self != nil && entry != nil && self.usedNames != nil && self.originToFlat != nil claim=P-SCHEMA-IMPORTS
 func (r *importResolver) assignNames(entry *parsedModule) {
 	for name := range entry.declared {
 		origin := importOrigin{file: entry.key, name: name}
@@ -557,21 +675,27 @@ func (r *importResolver) assignNames(entry *parsedModule) {
 //
 // Takes module (*parsedModule) which supplies the declarations.
 // Takes visit (func(string, schema.Position)) which receives each name and position.
+//
+//rocq:requires module == nil || (module.schema != nil && visit != nil) claim=P-SCHEMA-IMPORTS
 func (*importResolver) forEachDeclaration(module *parsedModule, visit func(name string, position schema.Position)) {
 	if module == nil {
 		return
 	}
-	for index := range module.schema.Enums {
-		visit(module.schema.Enums[index].Name, module.schema.Enums[index].Position)
+	enums := module.schema.Enums
+	for index := range enums {
+		visit(enums[index].Name, enums[index].Position)
 	}
-	for index := range module.schema.Structs {
-		visit(module.schema.Structs[index].Name, module.schema.Structs[index].Position)
+	structs := module.schema.Structs
+	for index := range structs {
+		visit(structs[index].Name, structs[index].Position)
 	}
-	for index := range module.schema.Unions {
-		visit(module.schema.Unions[index].Name, module.schema.Unions[index].Position)
+	unions := module.schema.Unions
+	for index := range unions {
+		visit(unions[index].Name, unions[index].Position)
 	}
-	for index := range module.schema.Records {
-		visit(module.schema.Records[index].Name, module.schema.Records[index].Position)
+	records := module.schema.Records
+	for index := range records {
+		visit(records[index].Name, records[index].Position)
 	}
 }
 
@@ -579,6 +703,8 @@ func (*importResolver) forEachDeclaration(module *parsedModule, visit func(name 
 //
 // Takes origin (importOrigin) which identifies the declaration.
 // Takes position (schema.Position) which locates the declaration for diagnostics.
+//
+//rocq:requires self != nil && self.usedNames != nil && self.originToFlat != nil claim=P-SCHEMA-IMPORTS
 func (r *importResolver) assignBareName(origin importOrigin, position schema.Position) {
 	if _, exists := r.originToFlat[origin]; exists {
 		return
@@ -600,13 +726,17 @@ func (r *importResolver) assignBareName(origin importOrigin, position schema.Pos
 //
 // Takes origin (importOrigin) which identifies the declaration.
 // Takes position (schema.Position) which locates the declaration for diagnostics.
+//
+//rocq:requires self != nil && self.usedNames != nil && self.originToFlat != nil claim=P-SCHEMA-IMPORTS
 func (r *importResolver) assignQualifiedName(origin importOrigin, position schema.Position) {
 	if _, exists := r.originToFlat[origin]; exists {
 		return
 	}
-	prefix := modulePathPrefix(origin.file)
+	var prefix string
 	if alias, ok := r.preferredAlias[origin.file]; ok {
 		prefix = exportedAliasPrefix(alias)
+	} else {
+		prefix = modulePathPrefix(origin.file)
 	}
 	candidate := prefix + "_" + origin.name
 	if existing, taken := r.usedNames[candidate]; taken && existing != origin {
@@ -631,6 +761,10 @@ func (r *importResolver) assignQualifiedName(origin importOrigin, position schem
 // Takes name (string) which names the referenced type.
 //
 // Returns visibleLookup which describes the chosen declaration or the ambiguity.
+//
+//rocq:ensures !(result.found && result.ambiguous) claim=P-SCHEMA-IMPORTS
+//rocq:ensures module == nil ==> !result.found && !result.ambiguous claim=P-SCHEMA-IMPORTS
+//rocq:requires self != nil claim=P-SCHEMA-IMPORTS
 func (r *importResolver) resolveVisible(module *parsedModule, name string) visibleLookup {
 	if module == nil {
 		return visibleLookup{}
@@ -666,24 +800,29 @@ func (r *importResolver) resolveVisible(module *parsedModule, name string) visib
 // rewriteModuleTypes resolves qualified and bare type references in module to flat names.
 //
 // Takes module (*parsedModule) which contains the declarations to rewrite.
+//
+//rocq:requires module == nil || (self != nil && module.schema != nil) claim=P-SCHEMA-IMPORTS
 func (r *importResolver) rewriteModuleTypes(module *parsedModule) {
 	if module == nil {
 		return
 	}
-	for index := range module.schema.Structs {
-		fields := module.schema.Structs[index].Fields
+	structs := module.schema.Structs
+	for index := range structs {
+		fields := structs[index].Fields
 		for fieldIndex := range fields {
 			r.rewriteTypeExpression(module, &fields[fieldIndex].Type)
 		}
 	}
-	for index := range module.schema.Unions {
-		variants := module.schema.Unions[index].Variants
+	unions := module.schema.Unions
+	for index := range unions {
+		variants := unions[index].Variants
 		for variantIndex := range variants {
 			r.rewriteTypeExpression(module, variants[variantIndex].Payload)
 		}
 	}
-	for index := range module.schema.Records {
-		fields := module.schema.Records[index].Fields
+	records := module.schema.Records
+	for index := range records {
+		fields := records[index].Fields
 		for fieldIndex := range fields {
 			r.rewriteTypeExpression(module, &fields[fieldIndex].Type)
 		}
@@ -694,6 +833,8 @@ func (r *importResolver) rewriteModuleTypes(module *parsedModule) {
 //
 // Takes module (*parsedModule) which provides the alias and bare lookup scope.
 // Takes expression (*schema.TypeExpression) which is updated in place.
+//
+//rocq:requires expression == nil || module != nil claim=P-SCHEMA-IMPORTS
 func (r *importResolver) rewriteTypeExpression(module *parsedModule, expression *schema.TypeExpression) {
 	if expression == nil {
 		return
@@ -714,6 +855,9 @@ func (r *importResolver) rewriteTypeExpression(module *parsedModule, expression 
 //
 // Takes module (*parsedModule) which provides the lexical scope.
 // Takes expression (*schema.TypeExpression) which is updated in place.
+//
+//rocq:requires self != nil && module != nil && expression != nil claim=P-SCHEMA-IMPORTS
+//rocq:ensures expression.Qualifier == "" || expression.Qualifier == old(expression.Qualifier) claim=P-SCHEMA-IMPORTS
 func (r *importResolver) rewriteNamedType(module *parsedModule, expression *schema.TypeExpression) {
 	scope := module
 	if expression.Qualifier != "" {
@@ -727,6 +871,9 @@ func (r *importResolver) rewriteNamedType(module *parsedModule, expression *sche
 			return
 		}
 		scope = r.modules[targetPath]
+		if scope == nil {
+			return
+		}
 	}
 
 	lookup := r.resolveVisible(scope, expression.Name)
@@ -766,9 +913,27 @@ func (r *importResolver) rewriteNamedType(module *parsedModule, expression *sche
 // entry.schema.
 //
 // Takes entry (*parsedModule) which receives the merged declarations.
+//
+//rocq:requires self != nil && entry != nil && entry.schema != nil claim=P-SCHEMA-IMPORTS
+//rocq:ensures len(entry.schema.Structs) >= old(len(entry.schema.Structs)) && len(entry.schema.Records) >= old(len(entry.schema.Records)) claim=P-SCHEMA-IMPORTS
+//rocq:ensures len(entry.schema.Enums) >= old(len(entry.schema.Enums)) && len(entry.schema.Unions) >= old(len(entry.schema.Unions)) claim=P-SCHEMA-IMPORTS
 func (r *importResolver) flattenInto(entry *parsedModule) {
+	target := entry.schema
+	var enums, structs, unions, records int
 	for _, key := range r.sortedKeys {
-		r.appendModuleDeclarations(entry.schema, r.modules[key])
+		module := r.modules[key].schema
+		enums += len(module.Enums)
+		structs += len(module.Structs)
+		unions += len(module.Unions)
+		records += len(module.Records)
+	}
+	target.Enums = slices.Grow(target.Enums, enums)
+	target.Structs = slices.Grow(target.Structs, structs)
+	target.Unions = slices.Grow(target.Unions, unions)
+	target.Records = slices.Grow(target.Records, records)
+
+	for _, key := range r.sortedKeys {
+		r.appendModuleDeclarations(target, r.modules[key])
 	}
 }
 
@@ -776,24 +941,34 @@ func (r *importResolver) flattenInto(entry *parsedModule) {
 //
 // Takes target (*schema.Schema) which receives the flattened declarations.
 // Takes module (*parsedModule) which supplies the imported declarations.
+//
+//rocq:requires self != nil && module != nil && module.schema != nil && target != nil claim=P-SCHEMA-IMPORTS
+//rocq:ensures len(target.Enums) == old(len(target.Enums)) + old(len(module.schema.Enums)) claim=P-SCHEMA-IMPORTS
+//rocq:ensures len(target.Structs) == old(len(target.Structs)) + old(len(module.schema.Structs)) claim=P-SCHEMA-IMPORTS
+//rocq:ensures len(target.Unions) == old(len(target.Unions)) + old(len(module.schema.Unions)) claim=P-SCHEMA-IMPORTS
+//rocq:ensures len(target.Records) == old(len(target.Records)) + old(len(module.schema.Records)) claim=P-SCHEMA-IMPORTS
 func (r *importResolver) appendModuleDeclarations(target *schema.Schema, module *parsedModule) {
-	for index := range module.schema.Enums {
-		enumDeclaration := module.schema.Enums[index]
+	enums := module.schema.Enums
+	for index := range enums {
+		enumDeclaration := enums[index]
 		enumDeclaration.Name = r.flatName(module.key, enumDeclaration.Name)
 		target.Enums = append(target.Enums, enumDeclaration)
 	}
-	for index := range module.schema.Structs {
-		structDeclaration := module.schema.Structs[index]
+	structs := module.schema.Structs
+	for index := range structs {
+		structDeclaration := structs[index]
 		structDeclaration.Name = r.flatName(module.key, structDeclaration.Name)
 		target.Structs = append(target.Structs, structDeclaration)
 	}
-	for index := range module.schema.Unions {
-		unionDeclaration := module.schema.Unions[index]
+	unions := module.schema.Unions
+	for index := range unions {
+		unionDeclaration := unions[index]
 		unionDeclaration.Name = r.flatName(module.key, unionDeclaration.Name)
 		target.Unions = append(target.Unions, unionDeclaration)
 	}
-	for index := range module.schema.Records {
-		recordDeclaration := module.schema.Records[index]
+	records := module.schema.Records
+	for index := range records {
+		recordDeclaration := records[index]
 		recordDeclaration.Name = r.flatName(module.key, recordDeclaration.Name)
 		recordDeclaration.IsRoot = false
 		recordDeclaration.Since = 0
@@ -807,6 +982,9 @@ func (r *importResolver) appendModuleDeclarations(target *schema.Schema, module 
 // Takes name (string) which names the declaration in file.
 //
 // Returns string which is the assigned name, or name when none was assigned.
+//
+//rocq:requires self != nil claim=P-SCHEMA-IMPORTS
+//rocq:allocates 0 claim=P-SCHEMA-IMPORTS
 func (r *importResolver) flatName(file, name string) string {
 	if assigned, ok := r.originToFlat[importOrigin{file: file, name: name}]; ok {
 		return assigned
@@ -817,6 +995,9 @@ func (r *importResolver) flatName(file, name string) string {
 // parseImports parses zero or more import directives between schema and emit/type.
 //
 // Takes file (*parsedFile) which receives the parsed imports and trivia.
+//
+//rocq:requires self != nil && ctx != nil && self.lexer != nil && file != nil && file.schema != nil claim=P-SCHEMA-IMPORTS
+//rocq:ensures len(file.schema.Imports) - old(len(file.schema.Imports)) == len(file.imports) - old(len(file.imports)) claim=P-SCHEMA-IMPORTS
 func (p *parser) parseImports(ctx context.Context, file *parsedFile) {
 	for p.current.kind == tokenIdentifier && p.current.literal == keywordImport && !p.limitExceeded && !p.lexer.halted {
 		leading := p.takeLeading()
@@ -860,6 +1041,8 @@ func (p *parser) parseImports(ctx context.Context, file *parsedFile) {
 // unexpected tokens at top-level declaration position and recovers.
 //
 // Takes file (*parsedFile) which holds header state for duplicate-emit reporting.
+//
+//rocq:requires self != nil && ctx != nil && self.lexer != nil && file != nil && file.schema != nil claim=P-SCHEMA-IMPORTS
 func (p *parser) handleUnexpectedDeclarationToken(ctx context.Context, file *parsedFile) {
 	if p.current.kind == tokenIdentifier && p.current.literal == keywordEmit {
 		if file.schema.Emit != nil {
@@ -882,6 +1065,9 @@ func (p *parser) handleUnexpectedDeclarationToken(ctx context.Context, file *par
 // skipLine advances past tokens remaining on line for error recovery.
 //
 // Takes line (int) which selects the line to skip.
+//
+//rocq:requires self != nil && ctx != nil && self.lexer != nil claim=P-SCHEMA-IMPORTS
+//rocq:ensures self.current.kind == tokenEOF || self.current.position.Line != line || self.lexer.halted claim=P-SCHEMA-IMPORTS
 func (p *parser) skipLine(ctx context.Context, line int) {
 	for p.current.kind != tokenEOF && p.current.position.Line == line && !p.lexer.halted {
 		p.advance(ctx)
@@ -899,19 +1085,21 @@ func (p *parser) skipLine(ctx context.Context, line int) {
 //
 // Returns string which contains the clean relative path on success.
 // Returns bool which reports whether rawPath is valid.
+//
+//rocq:ensures result.1 ==> result.0 == rawPath && rawPath != "" && rawPath != "." && rawPath != ".." claim=P-SCHEMA-IMPORTS
+//rocq:ensures !result.1 ==> result.0 == "" claim=P-SCHEMA-IMPORTS
+//rocq:ensures rocq.has_prefix(rawPath,"/") || rocq.contains(rawPath,"//") ==> !result.1 claim=P-SCHEMA-IMPORTS
+//rocq:allocates 0 claim=P-SCHEMA-IMPORTS
 func ValidateImportPath(rawPath string) (string, bool) {
-	if rawPath == "" || strings.HasPrefix(rawPath, "/") || !utf8.ValidString(rawPath) ||
-		strings.ContainsAny(rawPath, forbiddenImportPathCharacters) {
+	if rawPath == "." || !fs.ValidPath(rawPath) {
 		return "", false
 	}
-	for index := range len(rawPath) {
-		character := rawPath[index]
-		if character < asciiControlLimit || character == asciiDelete {
+	for _, character := range rawPath {
+		switch character {
+		case '\\', ':', '<', '>', '"', '|', '?', '*':
 			return "", false
 		}
-	}
-	for segment := range strings.SplitSeq(rawPath, "/") {
-		if segment == "" || segment == "." || segment == ".." {
+		if unicode.IsControl(character) {
 			return "", false
 		}
 	}
@@ -923,22 +1111,77 @@ func ValidateImportPath(rawPath string) (string, bool) {
 // Takes filename (string) which identifies the entry schema file.
 // Takes root (*schema.Schema) which is updated in place with flattened imported types.
 // Takes sourceBytes (int) which counts the entry schema source size.
+// Takes entryTokens (int) which counts the scanned tokens of the entry schema.
 // Takes options (ParseOptions) which supplies the loader and resource budgets.
 //
 // Returns error which reports import diagnostics, resource limits or cancellation.
+//
+//rocq:requires ctx != nil && root != nil && sourceBytes >= 0 && options.MaxDiagnostics > 0 claim=P-SCHEMA-IMPORTS
 func resolveSchemaImports(
 	ctx context.Context,
 	filename string,
 	root *schema.Schema,
 	sourceBytes int,
+	entryTokens int,
 	options ParseOptions,
 ) error {
 	if len(root.Imports) == 0 && !schemaHasQualifiedType(root) {
-		return nil
+		return context.Cause(ctx)
 	}
 
 	entry := newParsedModule(entryKey(filename), root)
-	resolver := &importResolver{
+	resolver := newImportResolver(entry, sourceBytes, options)
+	resolver.totalTokens = entryTokens
+
+	if err := resolver.loadEdges(ctx, entry, 0); err != nil {
+		return err
+	}
+	if err := context.Cause(ctx); err != nil {
+		return err
+	}
+	if len(resolver.diagnostics) == 0 {
+		resolver.indexModules(entry)
+		resolver.markUnaliasedReachable(entry)
+		resolver.assignNames(entry)
+	}
+	if len(resolver.diagnostics) == 0 {
+		resolver.rewriteModuleTypes(entry)
+		for _, key := range resolver.sortedKeys {
+			if err := context.Cause(ctx); err != nil {
+				return err
+			}
+			resolver.rewriteModuleTypes(resolver.modules[key])
+		}
+	}
+	if err := context.Cause(ctx); err != nil {
+		return err
+	}
+	if len(resolver.diagnostics) == 0 {
+		resolver.flattenInto(entry)
+		return context.Cause(ctx)
+	}
+	cause := ErrSyntax
+	if resolver.limitExceeded {
+		cause = ErrLimitExceeded
+	}
+	return &ParseError{
+		Cause:       cause,
+		Diagnostics: schema.LimitDiagnostics(resolver.diagnostics, options.MaxDiagnostics),
+	}
+}
+
+// newImportResolver seeds an isolated graph and its resource counts.
+//
+// Takes entry (*parsedModule) which holds the entry schema.
+// Takes sourceBytes (int) which counts the entry source.
+// Takes options (ParseOptions) which contains the effective resource limits.
+//
+// Returns importResolver which starts with only the entry on the active path.
+//
+//rocq:requires entry != nil && entry.schema != nil && sourceBytes >= 0 claim=P-SCHEMA-IMPORTS
+//rocq:ensures result.totalBytes == sourceBytes && result.importedFiles == 0 && !result.limitExceeded claim=P-SCHEMA-IMPORTS
+func newImportResolver(entry *parsedModule, sourceBytes int, options ParseOptions) importResolver {
+	return importResolver{
 		modules:            map[string]*parsedModule{entry.key: entry},
 		activeSet:          map[string]bool{entry.key: true},
 		failed:             make(map[string]bool),
@@ -954,36 +1197,10 @@ func resolveSchemaImports(
 		options:            options,
 		importedFiles:      0,
 		totalBytes:         sourceBytes,
-		totalDeclarations:  countSchemaDeclarations(root),
-		totalFields:        countSchemaFields(root),
+		totalTokens:        0,
+		totalDeclarations:  countSchemaDeclarations(entry.schema),
+		totalFields:        countSchemaFields(entry.schema),
 		limitExceeded:      false,
-	}
-
-	if err := resolver.loadEdges(ctx, entry, 0); err != nil {
-		return err
-	}
-	if len(resolver.diagnostics) == 0 {
-		resolver.indexModules(entry)
-		resolver.markUnaliasedReachable(entry)
-		resolver.assignNames(entry)
-	}
-	if len(resolver.diagnostics) == 0 {
-		resolver.rewriteModuleTypes(entry)
-		for _, key := range resolver.sortedKeys {
-			resolver.rewriteModuleTypes(resolver.modules[key])
-		}
-	}
-	if len(resolver.diagnostics) == 0 {
-		resolver.flattenInto(entry)
-		return nil
-	}
-	cause := ErrSyntax
-	if resolver.limitExceeded {
-		cause = ErrLimitExceeded
-	}
-	return &ParseError{
-		Cause:       cause,
-		Diagnostics: schema.LimitDiagnostics(resolver.diagnostics, options.MaxDiagnostics),
 	}
 }
 
@@ -995,6 +1212,11 @@ func resolveSchemaImports(
 // Takes filename (string) which identifies the entry schema file.
 //
 // Returns string which is the entry module key.
+//
+//rocq:ensures len(result) > 0 claim=P-SCHEMA-IMPORTS
+//rocq:ensures len(filename) == 0 ==> result == entryModuleKey claim=P-SCHEMA-IMPORTS
+//rocq:ensures result != entryModuleKey ==> len(result) <= len(filename) claim=P-SCHEMA-IMPORTS
+//rocq:allocates 0 claim=P-SCHEMA-IMPORTS
 func entryKey(filename string) string {
 	trimmed := filename
 	for strings.HasPrefix(trimmed, currentDirectoryPrefix) {
@@ -1012,26 +1234,34 @@ func entryKey(filename string) string {
 // Takes parsed (*schema.Schema) which supplies the module's declarations.
 //
 // Returns *parsedModule which holds the indexed module metadata.
+//
+//rocq:requires parsed != nil claim=P-SCHEMA-IMPORTS
+//rocq:ensures result != nil && result.key == key && result.height == 0 claim=P-SCHEMA-IMPORTS
 func newParsedModule(key string, parsed *schema.Schema) *parsedModule {
 	declared := make(map[string]bool, countSchemaDeclarations(parsed))
-	for index := range parsed.Enums {
-		declared[parsed.Enums[index].Name] = true
+	enums := parsed.Enums
+	for index := range enums {
+		declared[enums[index].Name] = true
 	}
-	for index := range parsed.Structs {
-		declared[parsed.Structs[index].Name] = true
+	structs := parsed.Structs
+	for index := range structs {
+		declared[structs[index].Name] = true
 	}
-	for index := range parsed.Unions {
-		declared[parsed.Unions[index].Name] = true
+	unions := parsed.Unions
+	for index := range unions {
+		declared[unions[index].Name] = true
 	}
-	for index := range parsed.Records {
-		declared[parsed.Records[index].Name] = true
+	records := parsed.Records
+	for index := range records {
+		declared[records[index].Name] = true
 	}
 	return &parsedModule{
 		schema:    parsed,
-		aliases:   make(map[string]string),
+		aliases:   nil,
 		declared:  declared,
 		unaliased: nil,
 		key:       key,
+		height:    0,
 	}
 }
 
@@ -1041,6 +1271,10 @@ func newParsedModule(key string, parsed *schema.Schema) *parsedModule {
 // Takes target (string) which names the repeated module path.
 //
 // Returns string which formats the cycle from target back to target.
+//
+//rocq:ensures len(stack) == 0 ==> result == target claim=P-SCHEMA-IMPORTS
+//rocq:borrows stack claim=P-SCHEMA-IMPORTS
+//rocq:ensures len(result) >= len(target) claim=P-SCHEMA-IMPORTS
 func formatCycle(stack []string, target string) string {
 	start := max(slices.Index(stack, target), 0)
 	return strings.Join(slices.Concat(stack[start:], []string{target}), " -> ")
@@ -1051,6 +1285,9 @@ func formatCycle(stack []string, target string) string {
 // Takes alias (string) which supplies the declared import alias.
 //
 // Returns string which starts with an uppercase letter.
+//
+//rocq:requires len(alias) > 0 claim=P-SCHEMA-IMPORTS
+//rocq:ensures len(result) > 0 claim=P-SCHEMA-IMPORTS
 func exportedAliasPrefix(alias string) string {
 	first, size := utf8.DecodeRuneInString(alias)
 	return string(unicode.ToUpper(first)) + alias[size:]
@@ -1066,6 +1303,9 @@ func exportedAliasPrefix(alias string) string {
 // Takes key (string) which is the module path.
 //
 // Returns string which starts with an uppercase ASCII letter.
+//
+//rocq:ensures len(result) > 0 && result[0] >= 'A' && result[0] <= 'Z' claim=P-SCHEMA-IMPORTS
+//rocq:ensures len(result) <= len(key) + len(fallbackPrefix) claim=P-SCHEMA-IMPORTS
 func modulePathPrefix(key string) string {
 	base := strings.TrimSuffix(key, path.Ext(key))
 	var builder strings.Builder
@@ -1081,6 +1321,9 @@ func modulePathPrefix(key string) string {
 		default:
 			startOfPart = true
 			continue
+		}
+		if builder.Cap() == 0 {
+			builder.Grow(min(len(base)-index, DefaultMaxIdentifierBytes))
 		}
 		startOfPart = false
 		builder.WriteByte(character)
@@ -1098,6 +1341,10 @@ func modulePathPrefix(key string) string {
 // Takes parsed (*schema.Schema) which supplies the declarations to inspect.
 //
 // Returns bool which is true if at least one qualified type reference appears.
+//
+//rocq:requires parsed != nil claim=P-SCHEMA-IMPORTS
+//rocq:ensures len(parsed.Structs) == 0 && len(parsed.Unions) == 0 && len(parsed.Records) == 0 ==> !result claim=P-SCHEMA-IMPORTS
+//rocq:allocates 0 claim=P-SCHEMA-IMPORTS
 func schemaHasQualifiedType(parsed *schema.Schema) bool {
 	return structsHaveQualifiedType(parsed.Structs) ||
 		unionsHaveQualifiedType(parsed.Unions) ||
@@ -1109,10 +1356,14 @@ func schemaHasQualifiedType(parsed *schema.Schema) bool {
 // Takes declarations ([]schema.StructDeclaration) which lists the structs to inspect.
 //
 // Returns bool which is true when any field references an import alias.
+//
+//rocq:ensures len(declarations) == 0 ==> !result claim=P-SCHEMA-IMPORTS
+//rocq:allocates 0 claim=P-SCHEMA-IMPORTS
 func structsHaveQualifiedType(declarations []schema.StructDeclaration) bool {
 	for index := range declarations {
-		for fieldIndex := range declarations[index].Fields {
-			if typeExpressionHasQualifier(&declarations[index].Fields[fieldIndex].Type) {
+		fields := declarations[index].Fields
+		for fieldIndex := range fields {
+			if typeExpressionHasQualifier(&fields[fieldIndex].Type) {
 				return true
 			}
 		}
@@ -1125,10 +1376,14 @@ func structsHaveQualifiedType(declarations []schema.StructDeclaration) bool {
 // Takes declarations ([]schema.UnionDeclaration) which lists the unions to inspect.
 //
 // Returns bool which is true when any variant payload references an import alias.
+//
+//rocq:ensures len(declarations) == 0 ==> !result claim=P-SCHEMA-IMPORTS
+//rocq:allocates 0 claim=P-SCHEMA-IMPORTS
 func unionsHaveQualifiedType(declarations []schema.UnionDeclaration) bool {
 	for index := range declarations {
-		for variantIndex := range declarations[index].Variants {
-			if typeExpressionHasQualifier(declarations[index].Variants[variantIndex].Payload) {
+		variants := declarations[index].Variants
+		for variantIndex := range variants {
+			if typeExpressionHasQualifier(variants[variantIndex].Payload) {
 				return true
 			}
 		}
@@ -1141,10 +1396,14 @@ func unionsHaveQualifiedType(declarations []schema.UnionDeclaration) bool {
 // Takes declarations ([]schema.RecordDeclaration) which lists the records to inspect.
 //
 // Returns bool which is true when any field references an import alias.
+//
+//rocq:ensures len(declarations) == 0 ==> !result claim=P-SCHEMA-IMPORTS
+//rocq:allocates 0 claim=P-SCHEMA-IMPORTS
 func recordsHaveQualifiedType(declarations []schema.RecordDeclaration) bool {
 	for index := range declarations {
-		for fieldIndex := range declarations[index].Fields {
-			if typeExpressionHasQualifier(&declarations[index].Fields[fieldIndex].Type) {
+		fields := declarations[index].Fields
+		for fieldIndex := range fields {
+			if typeExpressionHasQualifier(&fields[fieldIndex].Type) {
 				return true
 			}
 		}
@@ -1158,6 +1417,10 @@ func recordsHaveQualifiedType(declarations []schema.RecordDeclaration) bool {
 // Takes expression (*schema.TypeExpression) which supplies the type tree to inspect.
 //
 // Returns bool which is true when a non-empty Qualifier is present.
+//
+//rocq:ensures expression == nil ==> !result claim=P-SCHEMA-IMPORTS
+//rocq:ensures expression != nil && expression.Kind == schema.TypeNamed ==> result == (expression.Qualifier != "") claim=P-SCHEMA-IMPORTS
+//rocq:allocates 0 claim=P-SCHEMA-IMPORTS
 func typeExpressionHasQualifier(expression *schema.TypeExpression) bool {
 	if expression == nil {
 		return false
@@ -1179,6 +1442,10 @@ func typeExpressionHasQualifier(expression *schema.TypeExpression) bool {
 // Takes parsed (*schema.Schema) which supplies the declarations.
 //
 // Returns int which counts enums, structs, unions and records.
+//
+//rocq:requires parsed != nil claim=P-SCHEMA-IMPORTS
+//rocq:ensures result == len(parsed.Enums) + len(parsed.Structs) + len(parsed.Unions) + len(parsed.Records) claim=P-SCHEMA-IMPORTS
+//rocq:allocates 0 claim=P-SCHEMA-IMPORTS
 func countSchemaDeclarations(parsed *schema.Schema) int {
 	return len(parsed.Enums) + len(parsed.Structs) + len(parsed.Unions) + len(parsed.Records)
 }
@@ -1188,6 +1455,10 @@ func countSchemaDeclarations(parsed *schema.Schema) int {
 // Takes parsed (*schema.Schema) which supplies the declarations.
 //
 // Returns int which counts enum values, struct fields, union variants and record fields.
+//
+//rocq:requires parsed != nil claim=P-SCHEMA-IMPORTS
+//rocq:ensures len(parsed.Enums) == 0 && len(parsed.Structs) == 0 && len(parsed.Unions) == 0 && len(parsed.Records) == 0 ==> result == 0 claim=P-SCHEMA-IMPORTS
+//rocq:allocates 0 claim=P-SCHEMA-IMPORTS
 func countSchemaFields(parsed *schema.Schema) int {
 	total := 0
 	for index := range parsed.Enums {

@@ -41,8 +41,15 @@ func deltaEncodeSIMD(data []byte) bool {
 	}
 	if useAVX512BW && len(data) >= deltaAVX512Block {
 		full := len(data) &^ (deltaAVX512Block - 1)
-		for index := len(data) - 1; index >= full; index-- {
+		tail := data[full:]
+		tailAligned := len(tail) &^ (deltaSIMDBlock - 1)
+		for index := len(data) - 1; index >= full+tailAligned; index-- {
 			data[index] -= data[index-1]
+		}
+		if tailAligned > 0 {
+			previous := data[full-1]
+			deltaEncodeAVX2(tail[:tailAligned])
+			tail[0] -= previous
 		}
 		deltaEncodeAVX512(data[:full])
 		return true
@@ -69,7 +76,13 @@ func deltaDecodeSIMD(data []byte) bool {
 	if useAVX512BW && len(data) >= deltaAVX512Block {
 		full := len(data) &^ (deltaAVX512Block - 1)
 		deltaDecodeAVX512(data[:full])
-		for index := full; index < len(data); index++ {
+		tail := data[full:]
+		tailAligned := len(tail) &^ (deltaSIMDBlock - 1)
+		if tailAligned > 0 {
+			tail[0] += data[full-1]
+			deltaDecodeAVX2(tail[:tailAligned])
+		}
+		for index := full + tailAligned; index < len(data); index++ {
 			data[index] += data[index-1]
 		}
 		return true

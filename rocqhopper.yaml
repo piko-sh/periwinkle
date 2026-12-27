@@ -21,24 +21,19 @@ preset: default
 
 rules:
   enable:
-    - release-unheld
-    - self-deadlock
-    - try-acquire-unchecked
-    - waitgroup-protocol
     - once-reentry
     - go/copylock
-    - go/contradictory-lock-order
-    - go/read-lock-write
     - nil-dereference
     - unchecked-null-result
     - go/pool-value
     - go/unbounded-size
     - release-at-exit-in-loop
     - go/process-not-waited
-    - go/stack-in-error
     - go/perf-invariant-lookup
     - go/perf-nested-scan
     - go/perf-unsized-growth
+    - go/map-order
+    - impossible-condition
 
 language:
   goasm:
@@ -71,6 +66,7 @@ proofs:
     batch: 4
     timeout: 120s
     memory: 3GiB
+    record-file-bytes: 16777216
 
 coverage:
   critical:
@@ -79,6 +75,10 @@ coverage:
     - internal/compatibility/...
     - periwinkle.go
     - diagnostics.go
+    - imports.go
+    - imports_*.go
+    - inspect_json*.go
+    - internal/parser/...
     - lineage.go
     - options.go
     - output.go

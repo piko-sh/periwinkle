@@ -109,3 +109,29 @@ func TestEncodeShuffledReportsUnreadableDescriptors(t *testing.T) {
 	_, err = codec.encodeShuffled(corrupted, wire.HeaderSize, wire.HeaderSize+2*wire.SectionDescriptorSize, 2)
 	require.ErrorIs(t, err, wire.ErrUnsupportedFlags, "a section must never be skipped silently")
 }
+
+func TestFrameWriterKeepsShuffledBytesOutOfDestination(t *testing.T) {
+	t.Parallel()
+	const stream = shuffledMagic + "payload"
+	for split := range len(stream) {
+		storage := make([]byte, 32)
+		copy(storage, "prefix")
+		writer := frameWriter{
+			data:           storage[:len("prefix")],
+			prefixLen:      len("prefix"),
+			remaining:      16,
+			shuffledBudget: 16,
+			allowShuffled:  true,
+		}
+		for _, block := range []string{stream[:split], stream[split:]} {
+			_, err := writer.Write([]byte(block))
+			require.NoError(t, err, "split %d", split)
+		}
+		require.True(t, writer.switchedScratch, "split %d", split)
+		require.Equal(t, stream, string(writer.data), "split %d", split)
+		require.Equal(t, uint64(16-len(stream)), writer.remaining, "split %d", split)
+		want := make([]byte, len(storage))
+		copy(want, "prefix")
+		require.Equal(t, want, storage, "PWS1 bytes reached the caller's buffer, split %d", split)
+	}
+}

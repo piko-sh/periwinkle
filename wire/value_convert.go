@@ -47,6 +47,12 @@ const (
 
 	// valueTooManyNodesFormat formats ErrValueTooManyNodes with the active node cap.
 	valueTooManyNodesFormat = "%w: more than %d"
+
+	// valueIndexErrorFormat adds the failing list index to a conversion error.
+	valueIndexErrorFormat = "index %d: %w"
+
+	// valueKeyErrorFormat adds the failing map key to a conversion error.
+	valueKeyErrorFormat = "key %q: %w"
 )
 
 var (
@@ -102,19 +108,12 @@ type valueOptions struct {
 	zeroCopy bool
 }
 
-// valueFromAnyConverter turns Go values into dynamic values within the limits.
-type valueFromAnyConverter struct {
-	// options holds the conversion settings.
-	options *valueOptions
-
-	// nodes counts the values converted so far.
-	nodes int
-}
-
-// valueToAnyConverter turns dynamic values into Go values within the limits.
-type valueToAnyConverter struct {
-	// options holds the conversion settings.
-	options *valueOptions
+// valueConverter shares one node and depth budget in either direction.
+//
+// Options are resolved once, before visiting the root.
+type valueConverter struct {
+	// options holds the resolved settings of the conversion.
+	options valueOptions
 
 	// nodes counts the values converted so far.
 	nodes int
@@ -130,13 +129,18 @@ type valueToAnyConverter struct {
 // Returns any which holds nil, bool, int64, uint64, float64, string, []byte, time.Time,
 // []any or map[string]any.
 // Returns error which reports ErrValueTooDeep, ErrValueTooManyNodes or ErrInvalidValue.
+//
+//rocq:borrows options claim=P-VALUE-CONVERT
+//rocq:ensures self.kind <= ValueBytes ==> result.1 == nil claim=P-VALUE-CONVERT
+//rocq:ensures self.kind > ValueTime ==> result.1 != nil claim=P-VALUE-CONVERT
 func (v Value) ToAny(options ...ValueOption) (any, error) {
-	converter := valueToAnyConverter{options: resolveValueOptions(options), nodes: 0}
+	converter := valueConverter{options: resolveValueOptions(options), nodes: 0}
 	return converter.fromValue(v, 0)
 }
 
 // ToAny converts a verified frame's dynamic value to the same Go types as Value.ToAny.
 //
+// A node or entry range outside the table reports ErrBoundsViolation.
 // By default, ToAny copies strings, map keys and byte slices. If you pass
 // WithValueZeroCopy(true), keep the frame alive and unchanged while using the result.
 //
@@ -144,20 +148,60 @@ func (v Value) ToAny(options ...ValueOption) (any, error) {
 //
 // Returns any which holds the converted Go value, or nil for ValueNull.
 // Returns error which reports ErrValueTooDeep, ErrValueTooManyNodes or ErrInvalidValue.
+//
+//rocq:borrows options claim=P-VALUE-CONVERT
+//rocq:ensures self.ref == 0 ==> result.1 == nil claim=P-VALUE-CONVERT
 func (v ValueView) ToAny(options ...ValueOption) (any, error) {
-	converter := valueToAnyConverter{options: resolveValueOptions(options), nodes: 0}
+	converter := valueConverter{options: resolveValueOptions(options), nodes: 0}
 	return converter.fromView(v, 0)
 }
 
 // countNode counts the next value against the node limit.
 //
 // Returns error which wraps ErrValueTooManyNodes if the count exceeds the limit.
-func (c *valueToAnyConverter) countNode() error {
-	c.nodes++
-	if c.nodes > c.options.maxNodes {
-		return fmt.Errorf(valueTooManyNodesFormat, ErrValueTooManyNodes, c.options.maxNodes)
+//
+//rocq:inline callers=(*valueConverter).fromValue,(*valueConverter).fromView,(*valueConverter).convert,(*valueConverter).validateOwnedList,(*valueConverter).validateOwnedMap claim=P-PERF-INLINE
+//rocq:allocates 0 via=tooManyValueNodes claim=P-PERF-ZEROALLOC
+//rocq:ensures (result == nil) == (old(self.nodes) < self.options.maxNodes) claim=P-VALUE-CONVERT
+//rocq:ensures result == nil ==> self.nodes == old(self.nodes) + 1 claim=P-VALUE-CONVERT
+//rocq:ensures result != nil ==> self.nodes == old(self.nodes) claim=P-VALUE-CONVERT
+func (c *valueConverter) countNode() error {
+	if c.nodes >= c.options.maxNodes {
+		return tooManyValueNodes(c.options.maxNodes)
 	}
+	c.nodes++
 	return nil
+}
+
+// tooManyValueNodes builds the error for a value that exceeds the node limit.
+//
+// Takes limit (int) which is the active node limit.
+//
+// Returns error which wraps ErrValueTooManyNodes.
+//
+//rocq:ensures result != nil claim=P-VALUE-CONVERT
+func tooManyValueNodes(limit int) error {
+	return fmt.Errorf(valueTooManyNodesFormat, ErrValueTooManyNodes, limit)
+}
+
+// tooManyValueLevels builds the error for a value that exceeds the nesting limit.
+//
+// Takes limit (int) which is the active nesting limit.
+//
+// Returns error which wraps ErrValueTooDeep.
+//
+//rocq:ensures result != nil claim=P-VALUE-CONVERT
+func tooManyValueLevels(limit int) error {
+	return fmt.Errorf("%w: limit %d", ErrValueTooDeep, limit)
+}
+
+// unsupportedValueType builds the error for a Go type without a dynamic value form.
+//
+// Takes value (reflect.Value) which supplies the rejected type.
+//
+// Returns error which wraps ErrValueUnsupported.
+func unsupportedValueType(value reflect.Value) error {
+	return fmt.Errorf("%w: %s", ErrValueUnsupported, value.Type())
 }
 
 // checkDepth checks whether another list or map can nest at depth.
@@ -165,9 +209,14 @@ func (c *valueToAnyConverter) countNode() error {
 // Takes depth (int) which counts the enclosing lists and maps.
 //
 // Returns error which wraps ErrValueTooDeep when the limit is reached.
-func (c *valueToAnyConverter) checkDepth(depth int) error {
+//
+//rocq:inline callers=(*valueConverter).fromViewList,(*valueConverter).fromViewMap,(*valueConverter).convertList,(*valueConverter).convertMap claim=P-PERF-INLINE
+//rocq:allocates 0 via=tooManyValueLevels claim=P-PERF-ZEROALLOC
+//rocq:ensures (result != nil) == (depth >= self.options.maxDepth) claim=P-VALUE-CONVERT
+//rocq:ensures self.nodes == old(self.nodes) claim=P-VALUE-CONVERT
+func (c *valueConverter) checkDepth(depth int) error {
 	if depth >= c.options.maxDepth {
-		return fmt.Errorf("%w: limit %d", ErrValueTooDeep, c.options.maxDepth)
+		return tooManyValueLevels(c.options.maxDepth)
 	}
 	return nil
 }
@@ -177,9 +226,14 @@ func (c *valueToAnyConverter) checkDepth(depth int) error {
 // Takes count (int) which gives the number of direct children in a list or map.
 //
 // Returns error which wraps ErrValueTooManyNodes when count exceeds the remaining budget.
-func (c *valueToAnyConverter) checkChildCount(count int) error {
+//
+//rocq:inline callers=(*valueConverter).fromViewList,(*valueConverter).fromViewMap,(*valueConverter).validateOwnedList,(*valueConverter).validateOwnedMap claim=P-PERF-INLINE
+//rocq:allocates 0 via=tooManyValueNodes claim=P-PERF-ZEROALLOC
+//rocq:ensures (result != nil) == (count > self.options.maxNodes - self.nodes) claim=P-VALUE-CONVERT
+//rocq:ensures self.nodes == old(self.nodes) claim=P-VALUE-CONVERT
+func (c *valueConverter) checkChildCount(count int) error {
 	if count > c.options.maxNodes-c.nodes {
-		return fmt.Errorf(valueTooManyNodesFormat, ErrValueTooManyNodes, c.options.maxNodes)
+		return tooManyValueNodes(c.options.maxNodes)
 	}
 	return nil
 }
@@ -191,7 +245,10 @@ func (c *valueToAnyConverter) checkChildCount(count int) error {
 //
 // Returns any which holds the converted Go value.
 // Returns error which reports a limit violation or an invalid value.
-func (c *valueToAnyConverter) fromValue(value Value, depth int) (any, error) {
+//
+//rocq:ensures old(self.nodes) >= self.options.maxNodes ==> result.1 != nil claim=P-VALUE-CONVERT
+//rocq:ensures self.nodes >= old(self.nodes) && self.nodes <= max(old(self.nodes),self.options.maxNodes) claim=P-VALUE-CONVERT
+func (c *valueConverter) fromValue(value Value, depth int) (any, error) {
 	if err := c.countNode(); err != nil {
 		return nil, err
 	}
@@ -220,7 +277,13 @@ func (c *valueToAnyConverter) fromValue(value Value, depth int) (any, error) {
 //
 // Returns any which holds the elements in order as []any.
 // Returns error which reports excessive nesting or the first element error.
-func (c *valueToAnyConverter) fromValueList(items []Value, depth int) (any, error) {
+//
+//rocq:codegen boundschecks == 0 claim=P-VALUE-CONVERT
+//rocq:ensures depth >= self.options.maxDepth ==> result.1 != nil claim=P-VALUE-CONVERT
+//rocq:ensures self.nodes >= old(self.nodes) claim=P-VALUE-CONVERT
+//rocq:ensures self.nodes <= max(old(self.nodes), self.options.maxNodes) claim=P-VALUE-CONVERT
+//rocq:ensures result.1 == nil ==> self.nodes - old(self.nodes) >= len(items) claim=P-VALUE-CONVERT
+func (c *valueConverter) fromValueList(items []Value, depth int) (any, error) {
 	if err := c.checkDepth(depth); err != nil {
 		return nil, err
 	}
@@ -245,7 +308,11 @@ func (c *valueToAnyConverter) fromValueList(items []Value, depth int) (any, erro
 //
 // Returns any which holds the converted entries as map[string]any.
 // Returns error which reports excessive nesting or a map entry error.
-func (c *valueToAnyConverter) fromValueMap(entries map[string]Value, depth int) (any, error) {
+//
+//rocq:ensures depth >= self.options.maxDepth ==> result.1 != nil claim=P-VALUE-CONVERT
+//rocq:ensures self.nodes >= old(self.nodes) claim=P-VALUE-CONVERT
+//rocq:ensures self.nodes <= max(old(self.nodes), self.options.maxNodes) claim=P-VALUE-CONVERT
+func (c *valueConverter) fromValueMap(entries map[string]Value, depth int) (any, error) {
 	if err := c.checkDepth(depth); err != nil {
 		return nil, err
 	}
@@ -270,7 +337,11 @@ func (c *valueToAnyConverter) fromValueMap(entries map[string]Value, depth int) 
 //
 // Returns any which holds the converted Go value.
 // Returns error which reports a limit violation, bounds error or an invalid value.
-func (c *valueToAnyConverter) fromView(view ValueView, depth int) (any, error) {
+//
+//rocq:codegen boundschecks == 0 claim=P-VALUE-CONVERT
+//rocq:ensures old(self.nodes) >= self.options.maxNodes ==> result.1 != nil claim=P-VALUE-CONVERT
+//rocq:ensures self.nodes >= old(self.nodes) && self.nodes <= max(old(self.nodes),self.options.maxNodes) claim=P-VALUE-CONVERT
+func (c *valueConverter) fromView(view ValueView, depth int) (any, error) {
 	if err := c.countNode(); err != nil {
 		return nil, err
 	}
@@ -278,7 +349,7 @@ func (c *valueToAnyConverter) fromView(view ValueView, depth int) (any, error) {
 		return nil, nil
 	}
 	node := view.nodeSlice()
-	if node == nil {
+	if len(node) != int(ValueNodeStride) {
 		return nil, ErrBoundsViolation
 	}
 	kind := ValueKind(node[0])
@@ -286,10 +357,13 @@ func (c *valueToAnyConverter) fromView(view ValueView, depth int) (any, error) {
 		return nil, ErrInvalidValue
 	}
 	switch kind {
-	case ValueList:
-		return c.fromViewList(view.table, node, depth)
-	case ValueMap:
-		return c.fromViewMap(view.table, node, depth)
+	case ValueList, ValueMap:
+		start := binary.LittleEndian.Uint32(node[valuePayloadOffset:])
+		count := binary.LittleEndian.Uint32(node[valueSecondWordOffset:])
+		if kind == ValueList {
+			return c.fromViewList(view.table, start, count, depth)
+		}
+		return c.fromViewMap(view.table, start, count, depth)
 	case ValueString:
 		reference := binary.LittleEndian.Uint32(node[valuePayloadOffset:])
 		if reference > view.table.StringCount {
@@ -318,7 +392,12 @@ func (c *valueToAnyConverter) fromView(view ValueView, depth int) (any, error) {
 // Takes raw ([]byte) which supplies the byte payload.
 //
 // Returns []byte which is non-nil and owns a copy unless zeroCopy is enabled.
-func (c *valueToAnyConverter) viewBytes(raw []byte) []byte {
+//
+//rocq:inline callers=(*valueConverter).fromView,(*valueConverter).fromValue claim=P-PERF-INLINE
+//rocq:ensures result != nil claim=P-VALUE-CONVERT
+//rocq:ensures len(result) == len(raw) claim=P-VALUE-CONVERT
+//rocq:ensures forall i in [0,len(raw)): result[i] == old(raw[i]) claim=P-VALUE-CONVERT
+func (c *valueConverter) viewBytes(raw []byte) []byte {
 	if c.options.zeroCopy {
 		if raw == nil {
 			return []byte{}
@@ -333,7 +412,11 @@ func (c *valueToAnyConverter) viewBytes(raw []byte) []byte {
 // Takes raw ([]byte) which borrows the UTF-8 bytes.
 //
 // Returns string which copies raw unless zero-copy mode and the build permit sharing.
-func (c *valueToAnyConverter) viewString(raw []byte) string {
+//
+//rocq:inline callers=(*valueConverter).fromView,(*valueConverter).fromViewMap claim=P-PERF-INLINE
+//rocq:ensures len(result) == len(raw) claim=P-VALUE-CONVERT
+//rocq:ensures forall i in [0,len(raw)): result[i] == old(raw[i]) claim=P-VALUE-CONVERT
+func (c *valueConverter) viewString(raw []byte) string {
 	if len(raw) == 0 {
 		return ""
 	}
@@ -346,17 +429,21 @@ func (c *valueToAnyConverter) viewString(raw []byte) string {
 // fromViewList converts the elements of a borrowed list.
 //
 // Takes table (*ValueTable) which borrows the frame's value tables and slabs.
-// Takes node ([]byte) which supplies the 16-byte list node.
+// Takes start (uint32) which names the first list entry.
+// Takes count (uint32) which is the number of entries.
 // Takes depth (int) which counts the enclosing lists and maps.
 //
 // Returns any which holds the elements in order as []any.
 // Returns error which reports excessive nesting, bounds or element conversion failures.
-func (c *valueToAnyConverter) fromViewList(table *ValueTable, node []byte, depth int) (any, error) {
+//
+//rocq:codegen boundschecks == 0 claim=P-VALUE-CONVERT
+//rocq:ensures depth >= self.options.maxDepth ==> result.1 != nil claim=P-VALUE-CONVERT
+//rocq:ensures self.nodes >= old(self.nodes) claim=P-VALUE-CONVERT
+//rocq:ensures self.nodes <= max(old(self.nodes), self.options.maxNodes) claim=P-VALUE-CONVERT
+func (c *valueConverter) fromViewList(table *ValueTable, start, count uint32, depth int) (any, error) {
 	if err := c.checkDepth(depth); err != nil {
 		return nil, err
 	}
-	start := binary.LittleEndian.Uint32(node[valuePayloadOffset:])
-	count := binary.LittleEndian.Uint32(node[valueSecondWordOffset:])
 	if count == 0 {
 		return []any{}, nil
 	}
@@ -367,8 +454,9 @@ func (c *valueToAnyConverter) fromViewList(table *ValueTable, node []byte, depth
 		return nil, err
 	}
 	result := make([]any, count)
-	for index := range count {
-		item, err := c.fromView(ValueView{table: table, ref: start + index + 1}, depth+1)
+	for index := range result {
+		start++
+		item, err := c.fromView(ValueView{table: table, ref: start}, depth+1)
 		if err != nil {
 			return nil, err
 		}
@@ -380,17 +468,20 @@ func (c *valueToAnyConverter) fromViewList(table *ValueTable, node []byte, depth
 // fromViewMap converts the entries of a borrowed map.
 //
 // Takes table (*ValueTable) which borrows the frame's value tables and slabs.
-// Takes node ([]byte) which supplies the 16-byte map node.
+// Takes start (uint32) which names the first map entry.
+// Takes count (uint32) which is the number of entries.
 // Takes depth (int) which counts the enclosing lists and maps.
 //
 // Returns any which holds the converted entries as map[string]any.
 // Returns error which reports excessive nesting, bounds or map entry conversion failures.
-func (c *valueToAnyConverter) fromViewMap(table *ValueTable, node []byte, depth int) (any, error) {
+//
+//rocq:ensures depth >= self.options.maxDepth ==> result.1 != nil claim=P-VALUE-CONVERT
+//rocq:ensures self.nodes >= old(self.nodes) claim=P-VALUE-CONVERT
+//rocq:ensures self.nodes <= max(old(self.nodes), self.options.maxNodes) claim=P-VALUE-CONVERT
+func (c *valueConverter) fromViewMap(table *ValueTable, start, count uint32, depth int) (any, error) {
 	if err := c.checkDepth(depth); err != nil {
 		return nil, err
 	}
-	start := binary.LittleEndian.Uint32(node[valuePayloadOffset:])
-	count := binary.LittleEndian.Uint32(node[valueSecondWordOffset:])
 	if count == 0 {
 		return map[string]any{}, nil
 	}
@@ -402,13 +493,13 @@ func (c *valueToAnyConverter) fromViewMap(table *ValueTable, node []byte, depth 
 		return nil, err
 	}
 	result := make(map[string]any, count)
-	for index := range count {
-		entryOffset := uint64(index) << valueMapEntryStrideShift
-		keyRef := binary.LittleEndian.Uint32(entries[entryOffset:])
+	for len(entries) >= int(ValueMapEntryStride) {
+		keyRef := binary.LittleEndian.Uint32(entries)
 		if keyRef > table.StringCount {
 			return nil, ErrBoundsViolation
 		}
-		valRef := binary.LittleEndian.Uint32(entries[entryOffset+valueMapValueOffset:])
+		valRef := binary.LittleEndian.Uint32(entries[valueMapValueOffset:])
+		entries = entries[ValueMapEntryStride:]
 		item, err := c.fromView(NewValueView(table, valRef), depth+1)
 		if err != nil {
 			return nil, err
@@ -425,10 +516,13 @@ func (c *valueToAnyConverter) fromViewMap(table *ValueTable, node []byte, depth 
 //
 // Returns Value which holds the converted node.
 // Returns error which reports a conversion failure or a limit violation.
-func (c *valueFromAnyConverter) convert(value any, depth int) (Value, error) {
-	c.nodes++
-	if c.nodes > c.options.maxNodes {
-		return NullValue(), fmt.Errorf(valueTooManyNodesFormat, ErrValueTooManyNodes, c.options.maxNodes)
+//
+//rocq:generator any generateConversionInput inputs=all
+//rocq:ensures old(self.nodes) >= self.options.maxNodes ==> result.1 != nil claim=P-VALUE-CONVERT
+//rocq:ensures self.nodes >= old(self.nodes) && self.nodes <= max(old(self.nodes),self.options.maxNodes) claim=P-VALUE-CONVERT
+func (c *valueConverter) convert(value any, depth int) (Value, error) {
+	if err := c.countNode(); err != nil {
+		return NullValue(), err
 	}
 	if converted, handled, err := c.convertCommon(value, depth); handled {
 		return converted, err
@@ -436,15 +530,69 @@ func (c *valueFromAnyConverter) convert(value any, depth int) (Value, error) {
 	return c.convertReflected(reflect.ValueOf(value), depth, true)
 }
 
-// convertCommon handles common Go types without reflection.
+// convertCommonContainer converts common Go slice and map types without reflection.
+//
+// Takes value (any) which supplies the next node.
+// Takes depth (int) which counts the enclosing lists and maps.
+//
+// Returns Value which holds the converted list or map.
+// Returns bool which is false when the type needs reflection.
+// Returns error which reports excessive nesting or the first failing index or key.
+func (c *valueConverter) convertCommonContainer(value any, depth int) (Value, bool, error) {
+	switch typed := value.(type) {
+	case []string:
+		if typed == nil {
+			converted, err := c.nilContainer(ValueList, depth)
+			return converted, true, err
+		}
+		converted, err := c.convertStringSlice(typed, depth)
+		return converted, true, err
+	case map[string]string:
+		if typed == nil {
+			converted, err := c.nilContainer(ValueMap, depth)
+			return converted, true, err
+		}
+		converted, err := c.convertStringToStringMap(typed, depth)
+		return converted, true, err
+	case map[string]Value:
+		if typed == nil {
+			converted, err := c.nilContainer(ValueMap, depth)
+			return converted, true, err
+		}
+		converted, err := c.convertStringToValueMap(typed, depth)
+		return converted, true, err
+	case map[string]any:
+		if typed == nil {
+			converted, err := c.nilContainer(ValueMap, depth)
+			return converted, true, err
+		}
+		converted, err := c.convertStringMap(typed, depth)
+		return converted, true, err
+	case []any:
+		if typed == nil {
+			converted, err := c.nilContainer(ValueList, depth)
+			return converted, true, err
+		}
+		converted, err := c.convertAnySlice(typed, depth)
+		return converted, true, err
+	default:
+		return NullValue(), false, nil
+	}
+}
+
+// convertCommon converts common Go types without reflection.
 //
 // Takes value (any) which supplies the next node.
 // Takes depth (int) which counts the enclosing lists and maps.
 //
 // Returns Value which holds the converted node.
-// Returns bool which reports whether the type matched, even if conversion failed.
-// Returns error which reports an invalid time or a failed list or map conversion.
-func (c *valueFromAnyConverter) convertCommon(value any, depth int) (Value, bool, error) {
+// Returns bool which is false when the type needs reflection.
+// Returns error which reports a conversion failure or a limit violation.
+//
+//rocq:generator any generateConversionInput inputs=all
+//rocq:ensures result.2 != nil ==> result.1 && result.0.kind == ValueNull claim=P-VALUE-CONVERT
+//rocq:ensures !result.1 ==> result.0.kind == ValueNull && result.2 == nil claim=P-VALUE-CONVERT
+func (c *valueConverter) convertCommon(value any, depth int) (Value, bool, error) {
 	switch typed := value.(type) {
 	case nil:
 		return NullValue(), true, nil
@@ -454,18 +602,28 @@ func (c *valueFromAnyConverter) convertCommon(value any, depth int) (Value, bool
 		return StringValue(typed), true, nil
 	case []byte:
 		if typed == nil {
-			return c.nilContainer(ValueBytes), true, nil
+			converted, err := c.nilContainer(ValueBytes, depth)
+			return converted, true, err
 		}
 		return BytesValue(typed), true, nil
 	case int:
 		return IntValue(int64(typed)), true, nil
 	case int64:
 		return IntValue(typed), true, nil
+	case uint64:
+		return c.convertUint(typed), true, nil
+	case float32:
+		return FloatValue(float64(typed)), true, nil
 	case float64:
 		return FloatValue(typed), true, nil
 	case time.Time:
 		converted, err := convertTime(typed)
 		return converted, true, err
+	case time.Duration:
+		if c.options.durationAsInt {
+			return IntValue(int64(typed)), true, nil
+		}
+		return StringValue(typed.String()), true, nil
 	case Value:
 		return c.validateOwnedValue(typed, depth)
 	case *Value:
@@ -473,20 +631,8 @@ func (c *valueFromAnyConverter) convertCommon(value any, depth int) (Value, bool
 			return NullValue(), true, nil
 		}
 		return c.validateOwnedValue(*typed, depth)
-	case map[string]any:
-		if typed == nil {
-			return c.nilContainer(ValueMap), true, nil
-		}
-		converted, err := c.convertStringMap(typed, depth)
-		return converted, true, err
-	case []any:
-		if typed == nil {
-			return c.nilContainer(ValueList), true, nil
-		}
-		converted, err := c.convertAnySlice(typed, depth)
-		return converted, true, err
 	default:
-		return NullValue(), false, nil
+		return c.convertCommonContainer(value, depth)
 	}
 }
 
@@ -498,7 +644,10 @@ func (c *valueFromAnyConverter) convertCommon(value any, depth int) (Value, bool
 //
 // Returns Value which holds the converted node.
 // Returns error which reports an unsupported type or a conversion failure.
-func (c *valueFromAnyConverter) convertReflected(value reflect.Value, depth int, allowHandler bool) (Value, error) {
+//
+//rocq:ensures result.1 != nil ==> result.0.kind == ValueNull claim=P-VALUE-CONVERT
+//rocq:ensures result.1 == nil ==> result.0.kind <= ValueTime claim=P-VALUE-CONVERT
+func (c *valueConverter) convertReflected(value reflect.Value, depth int, allowHandler bool) (Value, error) {
 	if !value.IsValid() {
 		return NullValue(), nil
 	}
@@ -509,15 +658,15 @@ func (c *valueFromAnyConverter) convertReflected(value reflect.Value, depth int,
 		if hops >= maxPointerIndirections {
 			return NullValue(), fmt.Errorf("%w: pointer indirection limit %d", ErrValueTooDeep, maxPointerIndirections)
 		}
-		if converted, handled, err := c.convertSpecial(value); handled {
-			return converted, err
+		if value.Kind() == reflect.Pointer {
+			if converted, handled, err := c.convertSpecial(value); handled {
+				return converted, err
+			}
 		}
 		value = value.Elem()
 	}
 	if value.Type() == valueType {
-		owned, _ := reflect.TypeAssert[Value](value)
-		converted, _, err := c.validateOwnedValue(owned, depth)
-		return converted, err
+		return c.convertReflectedValue(value, depth)
 	}
 	if converted, handled, err := c.convertSpecial(value); handled {
 		return converted, err
@@ -540,8 +689,24 @@ func (c *valueFromAnyConverter) convertReflected(value reflect.Value, depth int,
 	case reflect.Struct:
 		return c.convertStruct(value, depth, allowHandler)
 	default:
-		return NullValue(), fmt.Errorf("%w: %s", ErrValueUnsupported, value.Type())
+		return NullValue(), unsupportedValueType(value)
 	}
+}
+
+// convertReflectedValue checks a pre-built Value that was reached through reflection.
+//
+// Takes value (reflect.Value) which holds a Value.
+// Takes depth (int) which counts the enclosing lists and maps.
+//
+// Returns Value which holds the same value on success.
+// Returns error which reports another type, a limit violation or an invalid value.
+func (c *valueConverter) convertReflectedValue(value reflect.Value, depth int) (Value, error) {
+	owned, ok := reflect.TypeAssert[Value](value)
+	if !ok {
+		return NullValue(), unsupportedValueType(value)
+	}
+	converted, _, err := c.validateOwnedValue(owned, depth)
+	return converted, err
 }
 
 // convertSpecial handles times, durations and text marshalers before conversion by kind.
@@ -551,7 +716,11 @@ func (c *valueFromAnyConverter) convertReflected(value reflect.Value, depth int,
 // Returns Value which holds the converted time, duration or text.
 // Returns bool which reports whether a special rule applied.
 // Returns error which reports an out-of-range time or a MarshalText failure.
-func (c *valueFromAnyConverter) convertSpecial(value reflect.Value) (Value, bool, error) {
+//
+//rocq:ensures result.2 != nil ==> result.1 && result.0.kind == ValueNull claim=P-VALUE-CONVERT
+//rocq:ensures !result.1 ==> result.0.kind == ValueNull && result.2 == nil claim=P-VALUE-CONVERT
+//rocq:ensures result.1 && result.2 == nil ==> result.0.kind == ValueInt || result.0.kind == ValueTime || result.0.kind == ValueString claim=P-VALUE-CONVERT
+func (c *valueConverter) convertSpecial(value reflect.Value) (Value, bool, error) {
 	if value.Kind() == reflect.Pointer && !value.IsNil() {
 		if element := value.Type().Elem(); element == timeType || element == durationType {
 			value = value.Elem()
@@ -559,14 +728,20 @@ func (c *valueFromAnyConverter) convertSpecial(value reflect.Value) (Value, bool
 	}
 	switch value.Type() {
 	case timeType:
-		instant, _ := reflect.TypeAssert[time.Time](value)
+		instant, ok := reflect.TypeAssert[time.Time](value)
+		if !ok {
+			return NullValue(), true, unsupportedValueType(value)
+		}
 		converted, err := convertTime(instant)
 		return converted, true, err
 	case durationType:
 		if c.options.durationAsInt {
 			return IntValue(value.Int()), true, nil
 		}
-		duration, _ := reflect.TypeAssert[time.Duration](value)
+		duration, ok := reflect.TypeAssert[time.Duration](value)
+		if !ok {
+			return NullValue(), true, unsupportedValueType(value)
+		}
 		return StringValue(duration.String()), true, nil
 	default:
 	}
@@ -594,7 +769,10 @@ func (c *valueFromAnyConverter) convertSpecial(value reflect.Value) (Value, bool
 // Returns Value which holds the converted replacement.
 // Returns error which reports ErrValueStruct if no handler can run, a handler error or a
 // failure to convert the replacement.
-func (c *valueFromAnyConverter) convertStruct(value reflect.Value, depth int, allowHandler bool) (Value, error) {
+//
+//rocq:ensures !allowHandler ==> result.1 != nil claim=P-VALUE-CONVERT
+//rocq:ensures result.1 != nil ==> result.0.kind == ValueNull claim=P-VALUE-CONVERT
+func (c *valueConverter) convertStruct(value reflect.Value, depth int, allowHandler bool) (Value, error) {
 	if c.options.structHandler == nil || !allowHandler {
 		return NullValue(), fmt.Errorf("%w: %s", ErrValueStruct, value.Type())
 	}
@@ -615,7 +793,11 @@ func (c *valueFromAnyConverter) convertStruct(value reflect.Value, depth int, al
 //
 // Returns Value which holds the converted entries under their original keys.
 // Returns error which reports excessive nesting or a map entry error.
-func (c *valueFromAnyConverter) convertStringMap(value map[string]any, depth int) (Value, error) {
+//
+//rocq:ensures depth >= self.options.maxDepth ==> result.1 != nil claim=P-VALUE-CONVERT
+//rocq:ensures self.nodes >= old(self.nodes) claim=P-VALUE-CONVERT
+//rocq:ensures self.nodes <= max(old(self.nodes), self.options.maxNodes) claim=P-VALUE-CONVERT
+func (c *valueConverter) convertStringMap(value map[string]any, depth int) (Value, error) {
 	if err := c.checkDepth(depth); err != nil {
 		return NullValue(), err
 	}
@@ -626,7 +808,7 @@ func (c *valueFromAnyConverter) convertStringMap(value map[string]any, depth int
 	for key, item := range value {
 		converted, err := c.convert(item, depth+1)
 		if err != nil {
-			return NullValue(), fmt.Errorf("key %q: %w", key, err)
+			return NullValue(), fmt.Errorf(valueKeyErrorFormat, key, err)
 		}
 		entries[key] = converted
 	}
@@ -640,7 +822,12 @@ func (c *valueFromAnyConverter) convertStringMap(value map[string]any, depth int
 //
 // Returns Value which holds the converted elements in order.
 // Returns error which reports excessive nesting or the first failing index.
-func (c *valueFromAnyConverter) convertAnySlice(value []any, depth int) (Value, error) {
+//
+//rocq:codegen boundschecks == 0 claim=P-VALUE-CONVERT
+//rocq:ensures depth >= self.options.maxDepth ==> result.1 != nil claim=P-VALUE-CONVERT
+//rocq:ensures self.nodes >= old(self.nodes) claim=P-VALUE-CONVERT
+//rocq:ensures self.nodes <= max(old(self.nodes), self.options.maxNodes) claim=P-VALUE-CONVERT
+func (c *valueConverter) convertAnySlice(value []any, depth int) (Value, error) {
 	if err := c.checkDepth(depth); err != nil {
 		return NullValue(), err
 	}
@@ -651,11 +838,87 @@ func (c *valueFromAnyConverter) convertAnySlice(value []any, depth int) (Value, 
 	for index, item := range value {
 		converted, err := c.convert(item, depth+1)
 		if err != nil {
-			return NullValue(), fmt.Errorf("index %d: %w", index, err)
+			return NullValue(), fmt.Errorf(valueIndexErrorFormat, index, err)
 		}
 		items[index] = converted
 	}
 	return ListValue(items...), nil
+}
+
+// convertStringSlice converts a non-nil []string without reflection.
+//
+// Takes value ([]string) which supplies the elements to convert.
+// Takes depth (int) which counts the enclosing lists and maps.
+//
+// Returns Value which holds the elements in order as a ValueList.
+// Returns error which reports excessive nesting or the first failing index.
+func (c *valueConverter) convertStringSlice(value []string, depth int) (Value, error) {
+	if err := c.checkDepth(depth); err != nil {
+		return NullValue(), err
+	}
+	if err := c.checkChildCount(len(value)); err != nil {
+		return NullValue(), err
+	}
+	items := make([]Value, len(value))
+	for index, item := range value {
+		if err := c.countNode(); err != nil {
+			return NullValue(), fmt.Errorf(valueIndexErrorFormat, index, err)
+		}
+		items[index] = StringValue(item)
+	}
+	return ListValue(items...), nil
+}
+
+// convertStringToStringMap converts a non-nil map[string]string without reflection.
+//
+// Takes value (map[string]string) which supplies the entries to convert.
+// Takes depth (int) which counts the enclosing lists and maps.
+//
+// Returns Value which holds the entries under their original keys.
+// Returns error which reports excessive nesting or a map entry error.
+func (c *valueConverter) convertStringToStringMap(value map[string]string, depth int) (Value, error) {
+	if err := c.checkDepth(depth); err != nil {
+		return NullValue(), err
+	}
+	if err := c.checkChildCount(len(value)); err != nil {
+		return NullValue(), err
+	}
+	entries := make(map[string]Value, len(value))
+	for key, item := range value {
+		if err := c.countNode(); err != nil {
+			return NullValue(), fmt.Errorf(valueKeyErrorFormat, key, err)
+		}
+		entries[key] = StringValue(item)
+	}
+	return MapValue(entries), nil
+}
+
+// convertStringToValueMap converts a non-nil map[string]Value without reflection.
+//
+// Takes value (map[string]Value) which supplies the entries to check and copy.
+// Takes depth (int) which counts the enclosing lists and maps.
+//
+// Returns Value which holds the entries under their original keys.
+// Returns error which reports excessive nesting or a map entry error.
+func (c *valueConverter) convertStringToValueMap(value map[string]Value, depth int) (Value, error) {
+	if err := c.checkDepth(depth); err != nil {
+		return NullValue(), err
+	}
+	if err := c.checkChildCount(len(value)); err != nil {
+		return NullValue(), err
+	}
+	entries := make(map[string]Value, len(value))
+	for key, item := range value {
+		if err := c.countNode(); err != nil {
+			return NullValue(), fmt.Errorf(valueKeyErrorFormat, key, err)
+		}
+		converted, _, err := c.validateOwnedValue(item, depth+1)
+		if err != nil {
+			return NullValue(), fmt.Errorf(valueKeyErrorFormat, key, err)
+		}
+		entries[key] = converted
+	}
+	return MapValue(entries), nil
 }
 
 // convertList converts a slice or array to ValueList or ValueBytes.
@@ -666,13 +929,19 @@ func (c *valueFromAnyConverter) convertAnySlice(value []any, depth int) (Value, 
 // Returns Value which holds bytes for uint8 elements, a list for other elements or
 // ValueNull for a nil slice by default.
 // Returns error which reports excessive nesting or the first failing index.
-func (c *valueFromAnyConverter) convertList(value reflect.Value, depth int) (Value, error) {
+//
+//rocq:generator reflect.Value generateReflectedList inputs=all
+//rocq:ensures result.1 != nil ==> result.0.kind == ValueNull claim=P-VALUE-CONVERT
+//rocq:ensures result.1 == nil ==> result.0.kind == ValueNull || result.0.kind == ValueBytes || result.0.kind == ValueList claim=P-VALUE-CONVERT
+//rocq:ensures self.nodes >= old(self.nodes) && self.nodes <= max(old(self.nodes), self.options.maxNodes) claim=P-VALUE-CONVERT
+//rocq:codegen boundschecks == 0 claim=P-VALUE-CONVERT
+func (c *valueConverter) convertList(value reflect.Value, depth int) (Value, error) {
 	isBytes := value.Type().Elem().Kind() == reflect.Uint8
 	if value.Kind() == reflect.Slice && value.IsNil() {
 		if isBytes {
-			return c.nilContainer(ValueBytes), nil
+			return c.nilContainer(ValueBytes, depth)
 		}
-		return c.nilContainer(ValueList), nil
+		return c.nilContainer(ValueList, depth)
 	}
 	if isBytes {
 		return BytesValue(valueByteContents(value)), nil
@@ -685,9 +954,19 @@ func (c *valueFromAnyConverter) convertList(value reflect.Value, depth int) (Val
 	}
 	items := make([]Value, value.Len())
 	for index := range items {
-		converted, err := c.convert(value.Index(index).Interface(), depth+1)
+		item := value.Index(index)
+		var converted Value
+		var err error
+		switch item.Kind() {
+		case reflect.Interface, reflect.Map, reflect.Struct:
+			converted, err = c.convert(item.Interface(), depth+1)
+		default:
+			if err = c.countNode(); err == nil {
+				converted, err = c.convertReflected(item, depth+1, true)
+			}
+		}
 		if err != nil {
-			return NullValue(), fmt.Errorf("index %d: %w", index, err)
+			return NullValue(), fmt.Errorf(valueIndexErrorFormat, index, err)
 		}
 		items[index] = converted
 	}
@@ -702,12 +981,17 @@ func (c *valueFromAnyConverter) convertList(value reflect.Value, depth int) (Val
 // Returns Value which holds the converted entries or the configured nil map value.
 // Returns error which reports a non-string key type, excessive nesting or a failed entry
 // conversion.
-func (c *valueFromAnyConverter) convertMap(value reflect.Value, depth int) (Value, error) {
+//
+//rocq:generator reflect.Value generateReflectedMap inputs=all
+//rocq:ensures result.1 != nil ==> result.0.kind == ValueNull claim=P-VALUE-CONVERT
+//rocq:ensures result.1 == nil ==> result.0.kind == ValueNull || result.0.kind == ValueMap claim=P-VALUE-CONVERT
+//rocq:ensures self.nodes >= old(self.nodes) && self.nodes <= max(old(self.nodes), self.options.maxNodes) claim=P-VALUE-CONVERT
+func (c *valueConverter) convertMap(value reflect.Value, depth int) (Value, error) {
 	if value.Type().Key().Kind() != reflect.String {
 		return NullValue(), fmt.Errorf("%w: %s has keys that are not strings", ErrValueUnsupported, value.Type())
 	}
 	if value.IsNil() {
-		return c.nilContainer(ValueMap), nil
+		return c.nilContainer(ValueMap, depth)
 	}
 	if err := c.checkDepth(depth); err != nil {
 		return NullValue(), err
@@ -721,7 +1005,7 @@ func (c *valueFromAnyConverter) convertMap(value reflect.Value, depth int) (Valu
 		key := iterator.Key().String()
 		converted, err := c.convert(iterator.Value().Interface(), depth+1)
 		if err != nil {
-			return NullValue(), fmt.Errorf("key %q: %w", key, err)
+			return NullValue(), fmt.Errorf(valueKeyErrorFormat, key, err)
 		}
 		entries[key] = converted
 	}
@@ -734,54 +1018,47 @@ func (c *valueFromAnyConverter) convertMap(value reflect.Value, depth int) (Valu
 //
 // Returns Value which uses ValueInt if uintAsInt is set and value fits in int64,
 // or ValueUint otherwise.
-func (c *valueFromAnyConverter) convertUint(value uint64) Value {
+//
+//rocq:inline callers=(*valueConverter).convertReflected claim=P-PERF-INLINE
+//rocq:allocates 0 claim=P-PERF-ZEROALLOC
+//rocq:ensures result.bits == value claim=P-VALUE-CONVERT
+//rocq:ensures self.options.uintAsInt && value <= 9223372036854775807 ==> result.kind == ValueInt claim=P-VALUE-CONVERT
+//rocq:ensures !self.options.uintAsInt || value > 9223372036854775807 ==> result.kind == ValueUint claim=P-VALUE-CONVERT
+func (c *valueConverter) convertUint(value uint64) Value {
 	if c.options.uintAsInt && value <= math.MaxInt64 {
 		return IntValue(int64(value))
 	}
 	return UintValue(value)
 }
 
-// nilContainer converts a nil slice or map.
+// nilContainer converts a nil slice or map to null or to an empty container.
 //
-// Takes kind (ValueKind) which selects ValueList, ValueMap or ValueBytes.
+// An empty list or map still counts as a level of nesting. A byte payload does not.
 //
-// Returns Value which holds null by default or an empty container of the requested kind.
-func (c *valueFromAnyConverter) nilContainer(kind ValueKind) Value {
-	if c.options.nilAsNull {
-		return NullValue()
-	}
-	switch kind {
-	case ValueMap:
-		return MapValue(map[string]Value{})
-	case ValueBytes:
-		return BytesValue([]byte{})
-	default:
-		return ListValue()
-	}
-}
-
-// checkDepth checks whether another list or map can nest at depth.
-//
+// Takes kind (ValueKind) which is the container kind.
 // Takes depth (int) which counts the enclosing lists and maps.
 //
-// Returns error which wraps ErrValueTooDeep when the limit is reached.
-func (c *valueFromAnyConverter) checkDepth(depth int) error {
-	if depth >= c.options.maxDepth {
-		return fmt.Errorf("%w: limit %d", ErrValueTooDeep, c.options.maxDepth)
-	}
-	return nil
-}
-
-// checkChildCount verifies count child nodes fit in the remaining budget before allocating.
+// Returns Value which is a null or empty container.
+// Returns error which reports an excessive nesting depth.
 //
-// Takes count (int) which gives the number of direct children in a list or map.
-//
-// Returns error which wraps ErrValueTooManyNodes when count exceeds the remaining budget.
-func (c *valueFromAnyConverter) checkChildCount(count int) error {
-	if count > c.options.maxNodes-c.nodes {
-		return fmt.Errorf(valueTooManyNodesFormat, ErrValueTooManyNodes, c.options.maxNodes)
+//rocq:ensures self.options.nilAsNull ==> result.0.kind == ValueNull && result.1 == nil claim=P-VALUE-CONVERT
+//rocq:ensures !self.options.nilAsNull && kind == ValueBytes ==> result.0.kind == ValueBytes && result.1 == nil claim=P-VALUE-CONVERT
+//rocq:ensures !self.options.nilAsNull && kind != ValueBytes ==> (result.1 != nil) == (depth >= self.options.maxDepth) claim=P-VALUE-CONVERT
+//rocq:ensures !self.options.nilAsNull && depth < self.options.maxDepth && (kind == ValueMap || kind == ValueList) ==> result.0.kind == kind && result.1 == nil claim=P-VALUE-CONVERT
+func (c *valueConverter) nilContainer(kind ValueKind, depth int) (Value, error) {
+	if c.options.nilAsNull {
+		return NullValue(), nil
 	}
-	return nil
+	if kind == ValueBytes {
+		return BytesValue([]byte{}), nil
+	}
+	if err := c.checkDepth(depth); err != nil {
+		return NullValue(), err
+	}
+	if kind == ValueMap {
+		return MapValue(map[string]Value{}), nil
+	}
+	return ListValue(), nil
 }
 
 // validateOwnedValue checks an already-built Value and its descendants against the
@@ -793,7 +1070,12 @@ func (c *valueFromAnyConverter) checkChildCount(count int) error {
 // Returns Value which holds value unchanged on success.
 // Returns bool which is always true because Value is handled directly.
 // Returns error which reports limit violations or invalid value kinds and time offsets.
-func (c *valueFromAnyConverter) validateOwnedValue(value Value, depth int) (Value, bool, error) {
+//
+//rocq:ensures result.1 claim=P-VALUE-CONVERT
+//rocq:ensures result.2 == nil ==> result.0.kind == value.kind claim=P-VALUE-CONVERT
+//rocq:ensures result.2 != nil ==> result.0.kind == ValueNull claim=P-VALUE-CONVERT
+//rocq:ensures value.kind > ValueTime ==> result.2 != nil claim=P-VALUE-CONVERT
+func (c *valueConverter) validateOwnedValue(value Value, depth int) (Value, bool, error) {
 	switch value.kind {
 	case ValueNull, ValueBool, ValueInt, ValueUint, ValueFloat, ValueString, ValueBytes:
 		return value, true, nil
@@ -823,7 +1105,13 @@ func (c *valueFromAnyConverter) validateOwnedValue(value Value, depth int) (Valu
 // Takes depth (int) which counts the enclosing lists and maps.
 //
 // Returns error which reports depth, node count or element validity failures.
-func (c *valueFromAnyConverter) validateOwnedList(items []Value, depth int) error {
+//
+//rocq:codegen boundschecks == 0 claim=P-VALUE-CONVERT
+//rocq:ensures depth >= self.options.maxDepth ==> result != nil claim=P-VALUE-CONVERT
+//rocq:ensures self.nodes >= old(self.nodes) claim=P-VALUE-CONVERT
+//rocq:ensures self.nodes <= max(old(self.nodes), self.options.maxNodes) claim=P-VALUE-CONVERT
+//rocq:ensures result == nil ==> self.nodes - old(self.nodes) >= len(items) claim=P-VALUE-CONVERT
+func (c *valueConverter) validateOwnedList(items []Value, depth int) error {
 	if err := c.checkDepth(depth); err != nil {
 		return err
 	}
@@ -831,12 +1119,12 @@ func (c *valueFromAnyConverter) validateOwnedList(items []Value, depth int) erro
 		return err
 	}
 	for index := range items {
-		c.nodes++
-		if c.nodes > c.options.maxNodes {
-			return fmt.Errorf(valueTooManyNodesFormat, ErrValueTooManyNodes, c.options.maxNodes)
+		err := c.countNode()
+		if err == nil {
+			_, _, err = c.validateOwnedValue(items[index], depth+1)
 		}
-		if _, _, err := c.validateOwnedValue(items[index], depth+1); err != nil {
-			return fmt.Errorf("index %d: %w", index, err)
+		if err != nil {
+			return fmt.Errorf(valueIndexErrorFormat, index, err)
 		}
 	}
 	return nil
@@ -848,7 +1136,11 @@ func (c *valueFromAnyConverter) validateOwnedList(items []Value, depth int) erro
 // Takes depth (int) which counts the enclosing lists and maps.
 //
 // Returns error which reports depth, node count or entry validity failures.
-func (c *valueFromAnyConverter) validateOwnedMap(entries map[string]Value, depth int) error {
+//
+//rocq:ensures depth >= self.options.maxDepth ==> result != nil claim=P-VALUE-CONVERT
+//rocq:ensures self.nodes >= old(self.nodes) claim=P-VALUE-CONVERT
+//rocq:ensures self.nodes <= max(old(self.nodes), self.options.maxNodes) claim=P-VALUE-CONVERT
+func (c *valueConverter) validateOwnedMap(entries map[string]Value, depth int) error {
 	if err := c.checkDepth(depth); err != nil {
 		return err
 	}
@@ -856,12 +1148,12 @@ func (c *valueFromAnyConverter) validateOwnedMap(entries map[string]Value, depth
 		return err
 	}
 	for key, item := range entries {
-		c.nodes++
-		if c.nodes > c.options.maxNodes {
-			return fmt.Errorf(valueTooManyNodesFormat, ErrValueTooManyNodes, c.options.maxNodes)
+		err := c.countNode()
+		if err == nil {
+			_, _, err = c.validateOwnedValue(item, depth+1)
 		}
-		if _, _, err := c.validateOwnedValue(item, depth+1); err != nil {
-			return fmt.Errorf("key %q: %w", key, err)
+		if err != nil {
+			return fmt.Errorf(valueKeyErrorFormat, key, err)
 		}
 	}
 	return nil
@@ -870,7 +1162,8 @@ func (c *valueFromAnyConverter) validateOwnedMap(entries map[string]Value, depth
 // ValueFromAny converts a Go value into a dynamic Value.
 //
 // ValueFromAny follows pointers and interfaces. By default, nil pointers, interfaces,
-// slices and string-keyed maps become ValueNull.
+// slices and string-keyed maps become ValueNull. Nil slices and string-keyed maps
+// follow WithValueNilAsNull even if their type also implements encoding.TextMarshaler.
 //
 // Booleans and strings keep their values. Signed integers and unsigned integers that fit
 // in int64 become ValueInt. Larger unsigned integers become ValueUint. Both float types
@@ -897,10 +1190,16 @@ func (c *valueFromAnyConverter) validateOwnedMap(entries map[string]Value, depth
 // Takes options (...ValueOption) which change conversion rules and limits.
 //
 // Returns Value which holds the converted data, or ValueNull on error.
-// Returns error which wraps ErrValueUnsupported, ErrValueStruct, ErrValueTooDeep or
-// ErrValueTooManyNodes.
+// Returns error which reports ErrValueUnsupported, ErrValueStruct, ErrValueTooDeep,
+// ErrValueTooManyNodes or ErrInvalidValue.
+//
+//rocq:generator any generateConversionInput inputs=all
+//rocq:borrows options claim=P-VALUE-CONVERT
+//rocq:ensures result.1 != nil ==> result.0.kind == ValueNull claim=P-VALUE-CONVERT
+//rocq:ensures result.1 == nil ==> result.0.kind <= ValueTime claim=P-VALUE-CONVERT
+//rocq:ensures value == nil ==> result.0.kind == ValueNull && result.1 == nil claim=P-VALUE-CONVERT
 func ValueFromAny(value any, options ...ValueOption) (Value, error) {
-	converter := valueFromAnyConverter{options: resolveValueOptions(options), nodes: 0}
+	converter := valueConverter{options: resolveValueOptions(options), nodes: 0}
 	return converter.convert(value, 0)
 }
 
@@ -911,6 +1210,8 @@ func ValueFromAny(value any, options ...ValueOption) (Value, error) {
 // Takes depth (int) which sets the nesting limit, capped at MaxValueMaxDepth.
 //
 // Returns ValueOption which applies the depth limit.
+//
+//rocq:inline claim=P-PERF-INLINE
 func WithValueMaxDepth(depth int) ValueOption {
 	return func(options *valueOptions) {
 		if depth > 0 {
@@ -928,6 +1229,8 @@ func WithValueMaxDepth(depth int) ValueOption {
 // Takes count (int) which sets the node limit, capped at MaxValueMaxNodes.
 //
 // Returns ValueOption which applies the node limit.
+//
+//rocq:inline claim=P-PERF-INLINE
 func WithValueMaxNodes(count int) ValueOption {
 	return func(options *valueOptions) {
 		if count > 0 {
@@ -944,6 +1247,8 @@ func WithValueMaxNodes(count int) ValueOption {
 // Takes enabled (bool) which selects text when true and conversion by kind when false.
 //
 // Returns ValueOption which sets the text conversion rule.
+//
+//rocq:inline claim=P-PERF-INLINE
 func WithValueTextMarshaler(enabled bool) ValueOption {
 	return func(options *valueOptions) {
 		options.textMarshaler = enabled
@@ -959,13 +1264,15 @@ func WithValueTextMarshaler(enabled bool) ValueOption {
 // Takes handler (func(reflect.Value) (any, error)) which supplies the replacement.
 //
 // Returns ValueOption which sets the struct handler.
+//
+//rocq:inline claim=P-PERF-INLINE
 func WithValueStructHandler(handler func(reflect.Value) (any, error)) ValueOption {
 	return func(options *valueOptions) {
 		options.structHandler = handler
 	}
 }
 
-// WithValueNilAsNull controls how ValueFromAny converts nil slices and maps.
+// WithValueNilAsNull controls how ValueFromAny converts nil slices and string-keyed maps.
 //
 // Nil pointers and interfaces always become ValueNull.
 //
@@ -973,6 +1280,8 @@ func WithValueStructHandler(handler func(reflect.Value) (any, error)) ValueOptio
 // and to empty containers when false.
 //
 // Returns ValueOption which sets the nil container rule.
+//
+//rocq:inline claim=P-PERF-INLINE
 func WithValueNilAsNull(enabled bool) ValueOption {
 	return func(options *valueOptions) {
 		options.nilAsNull = enabled
@@ -987,6 +1296,8 @@ func WithValueNilAsNull(enabled bool) ValueOption {
 // (the default) and ValueUint for all inputs when false.
 //
 // Returns ValueOption which sets the unsigned integer rule.
+//
+//rocq:inline claim=P-PERF-INLINE
 func WithValueUintAsInt(enabled bool) ValueOption {
 	return func(options *valueOptions) {
 		options.uintAsInt = enabled
@@ -999,6 +1310,8 @@ func WithValueUintAsInt(enabled bool) ValueOption {
 // time.Duration.String when false.
 //
 // Returns ValueOption which sets the duration rule.
+//
+//rocq:inline claim=P-PERF-INLINE
 func WithValueDurationAsInt(enabled bool) ValueOption {
 	return func(options *valueOptions) {
 		options.durationAsInt = enabled
@@ -1013,6 +1326,8 @@ func WithValueDurationAsInt(enabled bool) ValueOption {
 // Takes enabled (bool) which enables sharing when true and defaults to false.
 //
 // Returns ValueOption which controls whether ToAny may share storage.
+//
+//rocq:inline claim=P-PERF-INLINE
 func WithValueZeroCopy(enabled bool) ValueOption {
 	return func(options *valueOptions) {
 		options.zeroCopy = enabled
@@ -1023,9 +1338,33 @@ func WithValueZeroCopy(enabled bool) ValueOption {
 //
 // Takes options ([]ValueOption) which override the conversion defaults.
 //
-// Returns *valueOptions which holds the settings.
-func resolveValueOptions(options []ValueOption) *valueOptions {
-	resolved := &valueOptions{
+// Returns valueOptions which holds the settings.
+//
+//rocq:ensures result.maxDepth > 0 && result.maxDepth <= MaxValueMaxDepth claim=P-VALUE-CONVERT
+//rocq:ensures result.maxNodes > 0 && result.maxNodes <= MaxValueMaxNodes claim=P-VALUE-CONVERT
+func resolveValueOptions(options []ValueOption) valueOptions {
+	if len(options) == 0 {
+		return defaultValueOptions()
+	}
+	resolved := defaultValueOptions()
+	for _, option := range options {
+		if option != nil {
+			option(&resolved)
+		}
+	}
+	return resolved
+}
+
+// defaultValueOptions returns the settings of a conversion without options.
+//
+// Returns valueOptions which holds the default limits and conversion rules.
+//
+//rocq:inline callers=resolveValueOptions claim=P-PERF-INLINE
+//rocq:allocates 0 claim=P-PERF-ZEROALLOC
+//rocq:ensures result.maxDepth == DefaultValueMaxDepth && result.maxNodes == DefaultValueMaxNodes claim=P-VALUE-CONVERT
+//rocq:ensures result.textMarshaler && result.nilAsNull && result.uintAsInt && result.durationAsInt && !result.zeroCopy claim=P-VALUE-CONVERT
+func defaultValueOptions() valueOptions {
+	return valueOptions{
 		structHandler: nil,
 		maxDepth:      DefaultValueMaxDepth,
 		maxNodes:      DefaultValueMaxNodes,
@@ -1035,12 +1374,6 @@ func resolveValueOptions(options []ValueOption) *valueOptions {
 		durationAsInt: true,
 		zeroCopy:      false,
 	}
-	for _, option := range options {
-		if option != nil {
-			option(resolved)
-		}
-	}
-	return resolved
 }
 
 // convertTime checks that a time and its zone offset fit in a ValueTime.
@@ -1049,11 +1382,15 @@ func resolveValueOptions(options []ValueOption) *valueOptions {
 //
 // Returns Value which holds the time, or ValueNull on error.
 // Returns error which wraps ErrValueUnsupported if either component is out of range.
+//
+//rocq:ensures result.1 == nil ==> result.0.kind == ValueTime && result.0.offset >= -MaxValueTimeOffset && result.0.offset <= MaxValueTimeOffset claim=P-VALUE-CONVERT
+//rocq:ensures result.1 != nil ==> result.0.kind == ValueNull claim=P-VALUE-CONVERT
 func convertTime(value time.Time) (Value, error) {
-	if _, _, ok := valueTimeParts(value); !ok {
+	converted := TimeValue(value)
+	if !validValueTimeOffset(converted.offset) {
 		return NullValue(), fmt.Errorf("%w: time %s is outside the years 1678 to 2262 or its offset is too large", ErrValueUnsupported, value)
 	}
-	return TimeValue(value), nil
+	return converted, nil
 }
 
 // scalarToAny returns the Go value of a scalar kind.
@@ -1064,6 +1401,10 @@ func convertTime(value time.Time) (Value, error) {
 //
 // Returns any which holds the converted Go value.
 // Returns error which is ErrInvalidValue for an unknown kind.
+//
+//rocq:inline callers=(*valueConverter).fromValue,(*valueConverter).fromView claim=P-PERF-INLINE
+//rocq:ensures (result.1 == nil) == (kind <= ValueString) claim=P-VALUE-CONVERT
+//rocq:ensures kind == ValueNull ==> result.0 == nil claim=P-VALUE-CONVERT
 func scalarToAny(kind ValueKind, bits uint64, text string) (any, error) {
 	switch kind {
 	case ValueNull:
@@ -1092,7 +1433,17 @@ func scalarToAny(kind ValueKind, bits uint64, text string) (any, error) {
 // Returns bool which is false for nil pointers, inaccessible values and types without the
 // method.
 func valueTextMarshaler(value reflect.Value) (encoding.TextMarshaler, bool) {
-	if value.Kind() == reflect.Pointer && value.IsNil() || !value.CanInterface() {
+	if !value.IsValid() || !value.CanInterface() {
+		return nil, false
+	}
+	container := value
+	if value.Kind() == reflect.Pointer {
+		container = value.Elem()
+	}
+	if !container.IsValid() || container.Kind() == reflect.Slice && container.IsNil() {
+		return nil, false
+	}
+	if container.Kind() == reflect.Map && container.IsNil() && container.Type().Key().Kind() == reflect.String {
 		return nil, false
 	}
 	return reflect.TypeAssert[encoding.TextMarshaler](value)
@@ -1103,6 +1454,8 @@ func valueTextMarshaler(value reflect.Value) (encoding.TextMarshaler, bool) {
 // Takes value (reflect.Value) which holds a slice or array with element kind uint8.
 //
 // Returns []byte which shares a plain []byte input and copies all other inputs.
+//
+//rocq:codegen boundschecks == 0 claim=P-VALUE-CONVERT
 func valueByteContents(value reflect.Value) []byte {
 	if value.Kind() == reflect.Slice {
 		if value.Type() == reflect.TypeFor[[]byte]() {
@@ -1111,6 +1464,12 @@ func valueByteContents(value reflect.Value) []byte {
 		return bytes.Clone(value.Bytes())
 	}
 	contents := make([]byte, value.Len())
-	reflect.Copy(reflect.ValueOf(contents), value)
+	if value.Type().Elem() == reflect.TypeFor[byte]() {
+		reflect.Copy(reflect.ValueOf(contents), value)
+		return contents
+	}
+	for index := range contents {
+		contents[index] = byte(value.Index(index).Uint() & math.MaxUint8)
+	}
 	return contents
 }

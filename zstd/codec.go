@@ -318,8 +318,9 @@ func (c *Codec) Close() error {
 // releaseScratch drops the scratch buffer when its capacity exceeds the retention limit.
 //
 //rocq:inline claim=P-PERF-INLINE
-//rocq:allocates 0 claim=P-ZSTD-LIFECYCLE
-//rocq:nopanic claim=P-ZSTD-LIFECYCLE
+//rocq:allocates 0 claim=P-ZSTD-LIFECYCLE,P-ZSTD-SCRATCH
+//rocq:nopanic claim=P-ZSTD-LIFECYCLE,P-ZSTD-SCRATCH
+//rocq:ensures self.maxRetainedScratch >= 0 ==> cap(self.scratch) <= self.maxRetainedScratch claim=P-ZSTD-SCRATCH
 func (c *Codec) releaseScratch() {
 	if cap(c.scratch) > c.maxRetainedScratch {
 		c.scratch = nil
@@ -335,7 +336,7 @@ func (c *Codec) releaseScratch() {
 // Returns []byte which holds the prefix and PWK1 frame, or nil on failure.
 // Returns error which reports a limit, decompression, header or checksum failure.
 func (c *Codec) decompressPlain(destination, compressed []byte) ([]byte, error) {
-	result, err := c.decodeStream(destination, compressed, false)
+	result, err := c.decodePlainStream(destination, compressed)
 	if err != nil {
 		return nil, err
 	}
@@ -359,57 +360,91 @@ func (c *Codec) decompressPlain(destination, compressed []byte) ([]byte, error) 
 // Returns error which reports a limit, decompression, header, directory or checksum
 // failure.
 func (c *Codec) decompressShuffled(destination, compressed []byte) ([]byte, error) {
-	decoded, err := c.decodeStream(c.scratch[:0], compressed, true)
-	c.scratch = decoded
+	prefixLen := len(destination)
+	result, switched, err := c.decodeShuffledStream(destination, compressed)
+	if switched {
+		c.scratch = result
+	}
 	if err != nil {
 		return nil, err
 	}
-	if hasShuffledMagic(decoded) {
-		return c.restore(destination, decoded)
+	if switched {
+		return c.restore(destination, result)
 	}
-	if len(decoded) >= len(frameMagic) && string(decoded[:len(frameMagic)]) != frameMagic {
+	frame := result[prefixLen:]
+	if len(frame) >= len(frameMagic) && string(frame[:len(frameMagic)]) != frameMagic {
 		return nil, wire.ErrInvalidMagic
 	}
 	var header wire.Header
-	if err := wire.OpenHeaderAndVerifyChecksumInto(decoded, &c.limits, &header); err != nil {
+	if err := wire.OpenHeaderAndVerifyChecksumInto(frame, &c.limits, &header); err != nil {
 		return nil, err
 	}
-	if uint64(len(decoded)) > math.MaxInt-uint64(len(destination)) {
-		return nil, wire.ErrLimitExceeded
-	}
-	return append(destination, decoded...), nil
+	return result, nil
 }
 
-// decodeStream streams Zstandard blocks into target with bounded output length.
+// decodeShuffledStream decodes PWK1 bytes into destination and PWS1 bytes into scratch.
 //
-// Takes target ([]byte) which supplies the prefix and optional spare capacity.
+// Takes destination ([]byte) which supplies the prefix and optional spare capacity.
 // Takes compressed ([]byte) which holds the complete Zstandard stream.
-// Takes allowShuffled (bool) which allows extra framing bytes for a PWS1 stream.
+//
+// Returns []byte which holds the prefix and PWK1 bytes, or the PWS1 bytes alone. It can
+// be partial on failure.
+// Returns bool which is true when the result uses the codec's scratch storage.
+// Returns error which reports a limit violation or Zstandard decoder failure.
+func (c *Codec) decodeShuffledStream(destination, compressed []byte) ([]byte, bool, error) {
+	maxShuffled := min(c.limits.MaxBytes, math.MaxInt)
+	extra := min(pws1Overhead(c.limits.MaxBytes), math.MaxInt-maxShuffled)
+	return c.decodeStream(compressed, frameWriter{
+		data:            destination,
+		scratch:         c.scratch[:0],
+		prefixLen:       len(destination),
+		remaining:       min(c.limits.MaxBytes, math.MaxInt-uint64(len(destination))),
+		shuffledBudget:  maxShuffled + extra,
+		allowShuffled:   true,
+		switchedScratch: false,
+		exceeded:        false,
+	})
+}
+
+// decodePlainStream decodes a stream into destination without looking for PWS1.
+//
+// Takes destination ([]byte) which supplies the prefix and optional spare capacity.
+// Takes compressed ([]byte) which holds the complete Zstandard stream.
 //
 // Returns []byte which holds the prefix and decoded bytes, including partial output on
 // failure.
 // Returns error which reports a limit violation or Zstandard decoder failure.
-func (c *Codec) decodeStream(target, compressed []byte, allowShuffled bool) ([]byte, error) {
+func (c *Codec) decodePlainStream(destination, compressed []byte) ([]byte, error) {
+	result, _, err := c.decodeStream(compressed, frameWriter{
+		data:            destination,
+		scratch:         nil,
+		prefixLen:       len(destination),
+		remaining:       min(c.limits.MaxBytes, math.MaxInt-uint64(len(destination))),
+		shuffledBudget:  0,
+		allowShuffled:   false,
+		switchedScratch: false,
+		exceeded:        false,
+	})
+	return result, err
+}
+
+// decodeStream sends every decoded Zstandard block to output.
+//
+// Takes compressed ([]byte) which holds the complete Zstandard stream.
+// Takes output (frameWriter) which holds the target buffers and size limits.
+//
+// Returns []byte which holds the decoded bytes, including partial output on failure.
+// Returns bool which is true when the bytes went to the scratch storage of output.
+// Returns error which reports a limit violation or Zstandard decoder failure.
+func (c *Codec) decodeStream(compressed []byte, output frameWriter) ([]byte, bool, error) {
 	c.input.Reset(compressed)
 	defer c.input.Reset(nil)
 	if err := c.decoder.Reset(&c.input); err != nil {
-		return target, decoderError(err)
+		return output.data, false, decoderError(err)
 	}
-	maxPlain := min(c.limits.MaxBytes, math.MaxInt-uint64(len(target)))
-	extra := uint64(0)
-	if allowShuffled {
-		extra = min(pws1Overhead(c.limits.MaxBytes), math.MaxInt-uint64(len(target))-maxPlain)
-	}
-	c.output = frameWriter{
-		data:          target,
-		prefixLen:     len(target),
-		remaining:     maxPlain,
-		extraShuffled: extra,
-		allowShuffled: allowShuffled,
-		exceeded:      false,
-	}
+	c.output = output
 	_, err := c.decoder.WriteTo(&c.output)
-	result := c.output.data
+	result, switched := c.output.data, c.output.switchedScratch
 	switch {
 	case c.output.exceeded:
 		err = wire.ErrLimitExceeded
@@ -417,7 +452,7 @@ func (c *Codec) decodeStream(target, compressed []byte, allowShuffled bool) ([]b
 		err = decoderError(err)
 	}
 	c.output = frameWriter{}
-	return result, err
+	return result, switched, err
 }
 
 // codecConfig stores the chosen compression level and dictionary.
@@ -438,17 +473,23 @@ type frameWriter struct {
 	// data holds the prefix and the bytes decoded so far.
 	data []byte
 
+	// scratch supplies fallback scratch storage when a shuffled codec encounters PWS1.
+	scratch []byte
+
 	// remaining counts the bytes that may still be appended.
 	remaining uint64
 
-	// extraShuffled counts extra bytes available only to PWS1 streams.
-	extraShuffled uint64
+	// shuffledBudget holds the total PWS1 decoded byte allowance.
+	shuffledBudget uint64
 
 	// prefixLen counts the bytes preceding the decoded stream.
 	prefixLen int
 
 	// allowShuffled enables the PWS1 check until the magic bytes are available.
 	allowShuffled bool
+
+	// switchedScratch reports that decoding redirected from destination into scratch.
+	switchedScratch bool
 
 	// exceeded records a size failure even when the decoder reports a short write.
 	exceeded bool
@@ -473,7 +514,10 @@ func (w *frameWriter) Write(block []byte) (int, error) {
 	return len(block), nil
 }
 
-// detectShuffledMagic grants the PWS1 framing allowance when the stream starts with PWS1.
+// detectShuffledMagic moves the output to scratch when the stream starts with PWS1.
+//
+// It also grants the PWS1 framing allowance. Any magic bytes from earlier short blocks are
+// cleared, so the caller's buffer never keeps PWS1 bytes.
 //
 // Takes block ([]byte) which holds the next decoded chunk.
 func (w *frameWriter) detectShuffledMagic(block []byte) {
@@ -486,7 +530,16 @@ func (w *frameWriter) detectShuffledMagic(block []byte) {
 	copy(magic[copied:], block)
 	w.allowShuffled = false
 	if string(magic[:]) == shuffledMagic {
-		w.remaining += w.extraShuffled
+		w.scratch = append(w.scratch[:0], decoded...)
+		clear(decoded)
+		w.data = w.scratch
+		w.prefixLen = 0
+		w.switchedScratch = true
+		if w.shuffledBudget >= uint64(len(decoded)) {
+			w.remaining = w.shuffledBudget - uint64(len(decoded))
+		} else {
+			w.remaining = 0
+		}
 	}
 }
 
@@ -650,15 +703,4 @@ func compressedBound(size uint64) uint64 {
 //rocq:proof rocq/proofs/pws1Overhead.v#pws1Overhead_contract
 func pws1Overhead(size uint64) uint64 {
 	return size >> pws1OverheadShift
-}
-
-// hasShuffledMagic reports whether data begins with the four-byte PWS1 marker.
-//
-// Takes data ([]byte) which supplies the decoded stream prefix.
-//
-// Returns bool which is true when data starts with PWS1.
-//
-//rocq:allocates 0 claim=P-ZSTD-FRAMING
-func hasShuffledMagic(data []byte) bool {
-	return len(data) >= len(shuffledMagic) && string(data[:len(shuffledMagic)]) == shuffledMagic
 }

@@ -163,7 +163,21 @@ Proof.
   - intros args heap results finalHeap Hpre Hrun.
     exact (proj1 (proj2 (Hholds args heap results finalHeap Hpre Hrun))).
   - intros args heap results finalHeap Hpre Hrun.
-    exact (proj2 (proj2 (Hholds args heap results finalHeap Hpre Hrun))).
+    intros Hret.
+    pose proof ((proj2 (proj2 (Hholds args heap results finalHeap Hpre Hrun))) Hret) as Hvalid.
+    pose proof (proj1 (proj2 Hpre)) as Hslot.
+    assert (Hlength : forall name zero,
+      RSE.length (Sem.vfield heap args "sections" name zero) =
+      RSE.length (Sem.vseq args "sections")).
+    { intros name zero.
+      unfold Sem.vfield, Sem.vseq, Sem.vfield_of, Sem.vseq_of, RSE.length.
+      destruct (H.lookup "sections" args); [| reflexivity].
+      cbn [RSE.elems]. rewrite SliceOps.length_vfield_elems, repeat_length.
+      reflexivity. }
+    rewrite !Hlength.
+    rewrite rh_wrap_s64_id in Hvalid |- * by lia.
+    destruct Hvalid as [[[Hok Hindex] Hpresent] Hcount].
+    repeat split; assumption || lia.
   - exact Hnopanic.
 Qed.
 
